@@ -6,6 +6,7 @@
 
 - `CockpitOverlay.csproj` / `CockpitOverlay.sln` — решение `.NET 9` (`net9.0-windows`, WPF + WinForms `NotifyIcon`, без внешних NuGet-зависимостей).
 - `app.manifest` — манифест с поддержкой Windows 10/11 (`supportedOS`, нужно для `WS_CHILD | WS_EX_LAYERED` в `Shell_TrayWnd`), `PerMonitorV2` DPI и Common Controls v6.
+- `Assets/app.ico` — общая многоразмерная иконка приложения (16–256 px), встраивается в EXE (`ApplicationIcon`) и используется в трее.
 - `Native/Win32.cs` — P/Invoke-обёртки для layered-окна панели задач, `Shell_TrayWnd`, `TrayNotifyWnd`, перетаскивания, DPI и `WS_EX_NOACTIVATE` для всплывающего окна.
 - `Core/`:
   - `OverlayConfig.cs` — чтение/запись `cockpit-overlay.json` (из `AppContext.BaseDirectory`), нормализация параметров, управление автозапуском в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` с проверкой совпадения пути (`MatchesAutostartValue`).

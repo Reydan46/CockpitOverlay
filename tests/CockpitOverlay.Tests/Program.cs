@@ -23,6 +23,7 @@ internal static class Program
         Run("CockpitProtocol: сериализация запросов и разбор ответов/событий (включая switch)", TestCockpitProtocol);
         Run("OverlayConfig: загрузка, комментарии, нормализация и switchPlatform", TestOverlayConfig);
         Run("OverlayConfig: проверка совпадения пути автозапуска", TestAutostartMatching);
+        Run("Assets: загрузка многоразмерной иконки Assets/app.ico", TestAppIcon);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -441,5 +442,28 @@ internal static class Program
         Assert(!OverlayConfig.MatchesAutostartValue(null, toolsExe), "Null registry value");
         Assert(!OverlayConfig.MatchesAutostartValue("", toolsExe), "Empty registry value");
         Assert(!OverlayConfig.MatchesAutostartValue("\"unclosed", toolsExe), "Malformed quotes");
+    }
+
+    private static void TestAppIcon()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? icoPath = null;
+        for (int depth = 0; dir is not null && depth < 8; depth++, dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "Assets", "app.ico");
+            if (File.Exists(candidate))
+            {
+                icoPath = candidate;
+                break;
+            }
+        }
+
+        Assert(icoPath is not null, "Assets/app.ico должен существовать");
+        foreach (int sz in new[] { 16, 24, 32 })
+        {
+            using var icon = new System.Drawing.Icon(icoPath!, sz, sz);
+            AssertEqual(icon.Width, sz, $"Icon width {sz}");
+            AssertEqual(icon.Height, sz, $"Icon height {sz}");
+        }
     }
 }
