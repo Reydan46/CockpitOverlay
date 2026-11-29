@@ -16,6 +16,21 @@
       "problemMatcher": "$msCompile"
     },
     {
+      "label": "run",
+      "command": "dotnet",
+      "type": "process",
+      "args": [
+        "run",
+        "--project",
+        "${workspaceFolder}/CockpitOverlay.csproj"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    },
+    {
       "label": "build-tests",
       "command": "dotnet",
       "type": "process",

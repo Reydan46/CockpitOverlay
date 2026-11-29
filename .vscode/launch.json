@@ -2,7 +2,14 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "CockpitOverlay",
+      "name": "CockpitOverlay (Run)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "dotnet run --project \"${workspaceFolder}/CockpitOverlay.csproj\"",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "CockpitOverlay (Debug, C#)",
       "type": "coreclr",
       "request": "launch",
       "preLaunchTask": "build",

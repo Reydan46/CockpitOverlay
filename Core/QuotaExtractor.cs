@@ -38,8 +38,8 @@ public static class QuotaExtractor
         var weeklyRaw = FindPreferred(buckets, "gemini-weekly", "gemini:weekly")
             ?? buckets.FirstOrDefault(m => EndsWithPeriod(m.Name, "weekly") && !IsCarbon(m.Name));
 
-        var fiveHour = fiveHourRaw is not null ? ToWindow(fiveHourRaw, "5ч") : null;
-        var weekly = weeklyRaw is not null ? ToWindow(weeklyRaw, "Неделя") : null;
+        var fiveHour = fiveHourRaw is not null ? ToWindow(fiveHourRaw, "5h") : null;
+        var weekly = weeklyRaw is not null ? ToWindow(weeklyRaw, "Week") : null;
 
         var extras = new List<QuotaWindow>();
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -78,7 +78,7 @@ public static class QuotaExtractor
 
         var fiveHour = new QuotaWindow(
             Id: "gemini:legacy",
-            Label: "5ч",
+            Label: "5h",
             Percentage: minPct,
             ResetAt: earliestReset,
             IsExhausted: minPct <= 0);
@@ -90,8 +90,9 @@ public static class QuotaExtractor
     {
         return accounts
             .OrderBy(a => a.Disabled || a.IsForbidden ? 1 : 0)
-            .ThenBy(a => a.FiveHour is null && a.Weekly is null ? 1 : 0)
-            .ThenByDescending(a => Math.Min(a.FiveHour?.Percentage ?? 100, a.Weekly?.Percentage ?? 100))
+            .ThenBy(a => a.Weekly?.ResetAt.HasValue == true ? 0 : 1)
+            .ThenBy(a => a.Weekly?.ResetAt ?? DateTimeOffset.MaxValue)
+            .ThenBy(a => a.FiveHour?.ResetAt ?? DateTimeOffset.MaxValue)
             .ThenByDescending(a => a.Weekly?.Percentage ?? -1)
             .ThenBy(a => a.Email, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -162,7 +163,7 @@ public static class QuotaExtractor
     private static string FormatExtraLabel(RawModelQuota bucket)
     {
         if (IsCarbon(bucket.Name))
-            return EndsWithPeriod(bucket.Name, "5h") ? "Carbon (5ч)" : "Carbon (Нед)";
+            return EndsWithPeriod(bucket.Name, "5h") ? "Carbon (5h)" : "Carbon (Week)";
 
         if (!string.IsNullOrWhiteSpace(bucket.DisplayName))
             return bucket.DisplayName.Trim();

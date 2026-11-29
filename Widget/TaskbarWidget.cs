@@ -1,6 +1,5 @@
 using System;
 using System.Globalization;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
@@ -13,7 +12,7 @@ using Microsoft.Win32;
 namespace CockpitOverlay.Widget;
 
 /// <summary>
-/// Two-line taskbar overlay hosted inside Shell_TrayWnd (with topmost fallback) showing 5h & Weekly quotas.
+/// Two-column taskbar overlay hosted inside Shell_TrayWnd (with topmost fallback) showing 5h & Week quotas.
 /// </summary>
 public sealed class TaskbarWidget : IDisposable
 {
@@ -37,12 +36,14 @@ public sealed class TaskbarWidget : IDisposable
 
     public bool Dragging { get; private set; }
     public bool Pinned { get; set; }
+    public bool ColorLevels { get; set; } = true;
     public int Offset { get; set; }
     public Win32.RECT ScreenRect { get; private set; }
     public double CurrentScale => Scale;
 
     public event Action? Moved;
     public event Action? Clicked;
+    public event Action? RightMouseDown;
     public event Action? RightClicked;
     public event Action? HoverEntered;
     public event Action? HoverLeft;
@@ -193,16 +194,19 @@ public sealed class TaskbarWidget : IDisposable
             Clicked?.Invoke();
     }
 
-    private static Color QuotaColor(int? percentage, bool light, Color muted)
+    private static Color PercentColor(int? percentage, bool colorLevels, bool light, Color fg, Color muted)
     {
         if (percentage is null)
             return muted;
 
+        if (!colorLevels)
+            return fg;
+
         return percentage.Value switch
         {
-            >= 50 => light ? Color.FromRgb(0x15, 0x80, 0x3D) : Color.FromRgb(0x4A, 0xDE, 0x80),
-            >= 20 => light ? Color.FromRgb(0xA1, 0x62, 0x07) : Color.FromRgb(0xFA, 0xCC, 0x15),
-            _ => light ? Color.FromRgb(0xC5, 0x22, 0x22) : Color.FromRgb(0xF8, 0x71, 0x71),
+            >= 50 => fg,
+            >= 20 => light ? Color.FromRgb(0xB4, 0x53, 0x09) : Color.FromRgb(0xFD, 0xE0, 0x47),
+            _ => light ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0xFB, 0x71, 0x85),
         };
     }
 
@@ -212,69 +216,65 @@ public sealed class TaskbarWidget : IDisposable
 
         double s = Scale;
         bool light = LightTaskbar();
-        var fg = light ? Color.FromRgb(0x1A, 0x1C, 0x22) : Color.FromRgb(0xF2, 0xF4, 0xF8);
-        var dim = light ? Color.FromRgb(0x55, 0x5B, 0x6A) : Color.FromRgb(0xA8, 0xB0, 0xC0);
+        var fg = light ? Color.FromRgb(0x11, 0x18, 0x27) : Color.FromRgb(0xF8, 0xFA, 0xFC);
+        var secondary = light ? Color.FromRgb(0x4B, 0x55, 0x63) : Color.FromRgb(0xD6, 0xDC, 0xE8);
+        var muted = light ? Color.FromRgb(0x6B, 0x72, 0x80) : Color.FromRgb(0x94, 0xA3, 0xB8);
 
         var snap = snapshot;
         bool showQuota = snap is not null && snap.State == ConnectionState.Connected && snap.ActiveAccount is not null;
 
-        double padX = 8 * s;
-        double dotR = 3.2 * s;
-        double dotGap = 5 * s;
-        double dotW = 2 * dotR + dotGap;
-        double colGap = 5 * s;
-        double timeGap = 6 * s;
-        double labelFontSize = 11.5 * s;
-        double pctFontSize = 12 * s;
-        double timeFontSize = 11 * s;
-
-        int contentW;
         if (showQuota)
         {
-            var active = snap!.ActiveAccount!;
-            var now = DateTimeOffset.UtcNow;
-
-            var t5 = active.FiveHour is not null
-                ? ResetTimeFormatter.FormatCompact(active.FiveHour.ResetAt, now)
-                : "—";
-            var tW = active.Weekly is not null
-                ? ResetTimeFormatter.FormatCompact(active.Weekly.ResetAt, now)
-                : "—";
-
-            double labelColW = Math.Max(
-                Text("5ч", FontWeights.Medium, labelFontSize, dim).Width,
-                Text("Нед", FontWeights.Medium, labelFontSize, dim).Width);
-            double pctColW = Text("100%", FontWeights.SemiBold, pctFontSize, fg).Width;
-            double timeReserve = Text("7д23ч", FontWeights.Normal, timeFontSize, dim).Width;
-            double timeActual = Math.Max(
-                Text(t5, FontWeights.Normal, timeFontSize, dim).Width,
-                Text(tW, FontWeights.Normal, timeFontSize, dim).Width);
-            double timeColW = Math.Max(timeReserve, timeActual);
-
-            contentW = (int)Math.Ceiling(padX * 2 + dotW + labelColW + colGap + pctColW + timeGap + timeColW);
-            RenderQuotaVisual(
-                s, light, fg, dim, contentW, padX, dotR, dotW, colGap, timeGap,
-                labelFontSize, pctFontSize, timeFontSize,
-                labelColW, pctColW, timeColW,
-                active, t5, tW);
+            RenderTwoColumnQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!);
         }
         else
         {
-            var (title, subtitle, dotColor) = OfflineLines(snap, light, dim);
-            double w1 = dotW + Text(title, FontWeights.SemiBold, 12 * s, fg).Width;
-            double w2 = dotW + Text(subtitle, FontWeights.Normal, 11 * s, dim).Width;
-            contentW = Math.Max((int)Math.Ceiling(padX * 2 + Math.Max(w1, w2)), (int)Math.Ceiling(96 * s));
-            RenderOfflineVisual(s, light, fg, dim, contentW, padX, dotR, dotW, title, subtitle, dotColor);
+            var (title, subtitle, subColor) = OfflineLines(snap, light, secondary, muted);
+            double padX = 10 * s;
+            double w1 = Text(title, FontWeights.SemiBold, 13 * s, fg).Width;
+            double w2 = Text(subtitle, FontWeights.Normal, 11.5 * s, subColor).Width;
+            int contentW = Math.Max((int)Math.Ceiling(padX * 2 + Math.Max(w1, w2)), (int)Math.Ceiling(92 * s));
+            RenderOfflineVisual(s, light, fg, contentW, padX, title, subtitle, subColor);
         }
     }
 
-    private void RenderQuotaVisual(
-        double s, bool light, Color fg, Color dim,
-        int contentW, double padX, double dotR, double dotW, double colGap, double timeGap,
-        double labelSize, double pctSize, double timeSize,
-        double labelColW, double pctColW, double timeColW,
-        AccountQuotaState active, string t5, string tW)
+    private void RenderTwoColumnQuota(
+        double s,
+        bool light,
+        Color fg,
+        Color secondary,
+        Color muted,
+        AccountQuotaState active)
     {
+        var now = DateTimeOffset.UtcNow;
+        var t5 = active.FiveHour is not null
+            ? ResetTimeFormatter.FormatCompact(active.FiveHour.ResetAt, now)
+            : "—";
+        var tW = active.Weekly is not null
+            ? ResetTimeFormatter.FormatCompact(active.Weekly.ResetAt, now)
+            : "—";
+
+        double padX = 10 * s;
+        double colGap = 10 * s;
+        double sepW = Math.Max(1, Math.Round(s));
+
+        double pctSize = 15 * s;
+        double timeSize = 12 * s;
+
+        double pctReserve = Text("100%", FontWeights.SemiBold, pctSize, fg).Width;
+
+        double col1W = Math.Max(
+            pctReserve,
+            Math.Max(
+                Text("23h59m", FontWeights.Normal, timeSize, secondary).Width,
+                Text(t5, FontWeights.Normal, timeSize, secondary).Width));
+        double col2W = Math.Max(
+            pctReserve,
+            Math.Max(
+                Text("6d23h", FontWeights.Normal, timeSize, secondary).Width,
+                Text(tW, FontWeights.Normal, timeSize, secondary).Width));
+
+        int contentW = (int)Math.Ceiling(padX * 2 + col1W + colGap + sepW + colGap + col2W);
         var (x, y, w, h) = Bounds(contentW);
         if (w <= 0 || h <= 0) return;
 
@@ -289,57 +289,77 @@ public sealed class TaskbarWidget : IDisposable
         {
             DrawFrameBackground(dc, s, light, w, h);
 
-            double mid1 = h * 0.31;
-            double mid2 = h * 0.70;
+            double mid1 = h * 0.30;
+            double mid2 = h * 0.74;
 
-            DrawQuotaRow(
-                dc, mid1, padX, dotR, dotW, colGap, timeGap,
-                labelSize, pctSize, timeSize, labelColW, pctColW, timeColW,
-                light, fg, dim,
-                "5ч", active.FiveHour?.Percentage, t5, active.IsStale);
+            DrawColumnBlock(
+                dc, padX, col1W, mid1, mid2,
+                pctSize, timeSize,
+                ColorLevels, light, fg, secondary, muted,
+                active.FiveHour?.Percentage, t5, active.IsStale);
 
-            DrawQuotaRow(
-                dc, mid2, padX, dotR, dotW, colGap, timeGap,
-                labelSize, pctSize, timeSize, labelColW, pctColW, timeColW,
-                light, fg, dim,
-                "Нед", active.Weekly?.Percentage, tW, active.IsStale);
+            double sepX = Math.Round(padX + col1W + colGap);
+            var sepColor = Color.FromArgb(light ? (byte)45 : (byte)55, secondary.R, secondary.G, secondary.B);
+            dc.DrawRectangle(
+                new SolidColorBrush(sepColor),
+                null,
+                new Rect(sepX, Math.Round(h * 0.23), sepW, Math.Round(h * 0.54)));
+
+            double col2X = sepX + sepW + colGap;
+            DrawColumnBlock(
+                dc, col2X, col2W, mid1, mid2,
+                pctSize, timeSize,
+                ColorLevels, light, fg, secondary, muted,
+                active.Weekly?.Percentage, tW, active.IsStale);
         }
 
         CommitVisual(dv, x, y, w, h);
     }
 
-    private static void DrawQuotaRow(
-        DrawingContext dc, double midY,
-        double padX, double dotR, double dotW, double colGap, double timeGap,
-        double labelSize, double pctSize, double timeSize,
-        double labelColW, double pctColW, double timeColW,
-        bool light, Color fg, Color dim,
-        string labelText, int? percentage, string resetText, bool isStale)
+    private static void DrawColumnBlock(
+        DrawingContext dc,
+        double colX,
+        double colW,
+        double mid1,
+        double mid2,
+        double pctSize,
+        double timeSize,
+        bool colorLevels,
+        bool light,
+        Color fg,
+        Color secondary,
+        Color muted,
+        int? percentage,
+        string resetText,
+        bool isStale)
     {
-        var color = QuotaColor(percentage, light, dim);
-        if (isStale && percentage is not null)
-            color = Color.FromArgb(185, color.R, color.G, color.B);
+        var pctColor = PercentColor(percentage, colorLevels, light, fg, muted);
+        var timeColor = secondary;
+        if (isStale)
+        {
+            pctColor = Color.FromArgb(190, pctColor.R, pctColor.G, pctColor.B);
+            timeColor = Color.FromArgb(190, timeColor.R, timeColor.G, timeColor.B);
+        }
 
-        dc.DrawEllipse(new SolidColorBrush(color), null, new Point(padX + dotR, midY), dotR, dotR);
-
-        double cx = padX + dotW;
-        var labelFt = Text(labelText, FontWeights.Medium, labelSize, dim);
-        dc.DrawText(labelFt, new Point(cx, Math.Round(midY - labelFt.Height / 2)));
-
-        cx += labelColW + colGap;
         string pctStr = percentage is not null ? $"{percentage.Value}%" : "—";
-        var pctFt = Text(pctStr, FontWeights.SemiBold, pctSize, percentage is not null ? color : dim);
-        dc.DrawText(pctFt, new Point(cx + pctColW - pctFt.Width, Math.Round(midY - pctFt.Height / 2)));
+        var pctFt = Text(pctStr, FontWeights.SemiBold, pctSize, pctColor);
+        double topStartX = Math.Round(colX + (colW - pctFt.Width) / 2);
+        dc.DrawText(pctFt, new Point(topStartX, Math.Round(mid1 - pctFt.Height / 2)));
 
-        cx += pctColW + timeGap;
-        var timeFt = Text(resetText, FontWeights.Normal, timeSize, dim);
-        dc.DrawText(timeFt, new Point(cx + timeColW - timeFt.Width, Math.Round(midY - timeFt.Height / 2)));
+        var timeFt = Text(resetText, FontWeights.Normal, timeSize, timeColor);
+        double botStartX = Math.Round(colX + (colW - timeFt.Width) / 2);
+        dc.DrawText(timeFt, new Point(botStartX, Math.Round(mid2 - timeFt.Height / 2)));
     }
 
     private void RenderOfflineVisual(
-        double s, bool light, Color fg, Color dim,
-        int contentW, double padX, double dotR, double dotW,
-        string title, string subtitle, Color dotColor)
+        double s,
+        bool light,
+        Color fg,
+        int contentW,
+        double padX,
+        string title,
+        string subtitle,
+        Color subColor)
     {
         var (x, y, w, h) = Bounds(contentW);
         if (w <= 0 || h <= 0) return;
@@ -355,15 +375,14 @@ public sealed class TaskbarWidget : IDisposable
         {
             DrawFrameBackground(dc, s, light, w, h);
 
-            double mid1 = h * 0.31;
-            double mid2 = h * 0.70;
+            double mid1 = h * 0.30;
+            double mid2 = h * 0.72;
 
-            var t1 = Text(title, FontWeights.SemiBold, 12 * s, fg, Math.Max(1, w - padX * 2 - dotW));
-            var t2 = Text(subtitle, FontWeights.Normal, 11 * s, dim, Math.Max(1, w - padX * 2 - dotW));
+            var t1 = Text(title, FontWeights.SemiBold, 13 * s, fg, Math.Max(1, w - padX * 2));
+            var t2 = Text(subtitle, FontWeights.Normal, 11.5 * s, subColor, Math.Max(1, w - padX * 2));
 
-            dc.DrawEllipse(new SolidColorBrush(dotColor), null, new Point(padX + dotR, mid1), dotR, dotR);
-            dc.DrawText(t1, new Point(padX + dotW, Math.Round(mid1 - t1.Height / 2)));
-            dc.DrawText(t2, new Point(padX + dotW, Math.Round(mid2 - t2.Height / 2)));
+            dc.DrawText(t1, new Point(Math.Round((w - t1.Width) / 2), Math.Round(mid1 - t1.Height / 2)));
+            dc.DrawText(t2, new Point(Math.Round((w - t2.Width) / 2), Math.Round(mid2 - t2.Height / 2)));
         }
 
         CommitVisual(dv, x, y, w, h);
@@ -380,22 +399,26 @@ public sealed class TaskbarWidget : IDisposable
         }
     }
 
-    private static (string Title, string Subtitle, Color DotColor) OfflineLines(
+    private static (string Title, string Subtitle, Color SubColor) OfflineLines(
         OverlaySnapshot? snap,
         bool light,
-        Color dim)
+        Color secondary,
+        Color muted)
     {
+        var warn = light ? Color.FromRgb(0xB4, 0x53, 0x09) : Color.FromRgb(0xFD, 0xE0, 0x47);
+        var err = light ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0xFB, 0x71, 0x85);
+
         if (snap is null)
-            return ("Antigravity", "запуск…", Color.FromRgb(0xFA, 0xCC, 0x15));
+            return ("Antigravity", "starting…", warn);
 
         return snap.State switch
         {
-            ConnectionState.Connecting => ("Antigravity", "подключение…", Color.FromRgb(0xFA, 0xCC, 0x15)),
-            ConnectionState.IncompatibleVersion => ("Antigravity", "нужен апдейт", Color.FromRgb(0xF8, 0x71, 0x71)),
-            ConnectionState.Unauthorized => ("Antigravity", "нет доступа", Color.FromRgb(0xF8, 0x71, 0x71)),
-            ConnectionState.Error => ("Antigravity", "ошибка API", Color.FromRgb(0xF8, 0x71, 0x71)),
-            ConnectionState.Connected when snap.ActiveAccount is null => ("Antigravity", "нет аккаунтов", dim),
-            _ => ("Antigravity", "нет связи", light ? Color.FromRgb(0x71, 0x71, 0x7A) : Color.FromRgb(0x94, 0xA3, 0xB8)),
+            ConnectionState.Connecting => ("Antigravity", "connecting…", warn),
+            ConnectionState.IncompatibleVersion => ("Antigravity", "update req.", err),
+            ConnectionState.Unauthorized => ("Antigravity", "auth error", err),
+            ConnectionState.Error => ("Antigravity", "API error", err),
+            ConnectionState.Connected when snap.ActiveAccount is null => ("Antigravity", "no accounts", secondary),
+            _ => ("Antigravity", "offline", muted),
         };
     }
 
@@ -520,13 +543,16 @@ public sealed class TaskbarWidget : IDisposable
                 self.HoverLeft?.Invoke();
                 break;
 
-            case Win32.WM_RBUTTONUP when self is not null:
+            case Win32.WM_RBUTTONDOWN when self is not null:
                 if (self.hover)
                 {
                     self.hover = false;
                     self.Render();
                 }
-                self.HoverLeft?.Invoke();
+                self.RightMouseDown?.Invoke();
+                return IntPtr.Zero;
+
+            case Win32.WM_RBUTTONUP when self is not null:
                 self.RightClicked?.Invoke();
                 return IntPtr.Zero;
         }

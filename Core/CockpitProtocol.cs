@@ -37,6 +37,12 @@ public sealed record AutomationQuotaResult(
     QuotaSnapshotPayload? Quota,
     AutomationError? Error);
 
+public sealed record AutomationSwitchResult(
+    bool IsOk,
+    string? Effect,
+    IReadOnlyList<string> Warnings,
+    AutomationError? Error);
+
 /// <summary>
 /// Builds and parses Cockpit Tools WebSocket messages (WS API + Automation v1).
 /// </summary>
@@ -44,6 +50,7 @@ public static class CockpitProtocol
 {
     public const int AutomationVersion = 1;
     public const string AntigravityPlatform = "antigravity";
+    public const string AntigravityIdePlatform = "antigravity_ide";
 
     public static string BuildPing() => """{"type":"ping"}""";
 
@@ -80,6 +87,30 @@ public static class CockpitProtocol
                     platform,
                     accountId,
                     refresh,
+                },
+            },
+        });
+    }
+
+    public static string BuildAutomationSwitchRequest(
+        string requestId,
+        string authToken,
+        string accountId,
+        string platform = AntigravityIdePlatform)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            type = "request.automation",
+            payload = new
+            {
+                version = AutomationVersion,
+                requestId,
+                authToken,
+                command = new
+                {
+                    operation = "switch",
+                    platform,
+                    accountId,
                 },
             },
         });
@@ -185,35 +216,13 @@ public static class CockpitProtocol
 
     public static AutomationQuotaResult ParseAutomationQuotaResponse(JsonElement payload)
     {
-        var version = TryGetInt32(payload, "version");
-        if (version.HasValue && version.Value != AutomationVersion)
-        {
-            return new AutomationQuotaResult(
-                false,
-                null,
-                new AutomationError("version_mismatch", $"Несовместимая версия протокола: {version.Value}"));
-        }
-
-        var status = TryGetString(payload, "status");
-        if (string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
-        {
-            var code = TryGetString(payload, "code") ?? "operation_failed";
-            var msg = TryGetString(payload, "message") ?? code;
-            return new AutomationQuotaResult(false, null, new AutomationError(code, msg));
-        }
-
-        if (!string.Equals(status, "ok", StringComparison.OrdinalIgnoreCase))
-        {
-            return new AutomationQuotaResult(
-                false,
-                null,
-                new AutomationError("invalid_response", "Некорректный ответ automation"));
-        }
+        if (!TryValidateAutomationReply(payload, out var error))
+            return new AutomationQuotaResult(false, null, error);
 
         if (!payload.TryGetProperty("data", out var outerData) ||
             outerData.ValueKind != JsonValueKind.Object)
         {
-            return new AutomationQuotaResult(false, null, new AutomationError("invalid_response", "Отсутствует data"));
+            return new AutomationQuotaResult(false, null, new AutomationError("invalid_response", "Missing data field"));
         }
 
         var accountId = TryGetString(outerData, "accountId") ?? string.Empty;
@@ -265,6 +274,58 @@ public static class CockpitProtocol
             true,
             new QuotaSnapshotPayload(accountId, quotaStatus, updatedAt, isStale, isForbidden, models),
             null);
+    }
+
+    public static AutomationSwitchResult ParseAutomationSwitchResponse(JsonElement payload)
+    {
+        if (!TryValidateAutomationReply(payload, out var error))
+            return new AutomationSwitchResult(false, null, Array.Empty<string>(), error);
+
+        string? effect = null;
+        var warnings = new List<string>();
+
+        if (payload.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+        {
+            effect = TryGetString(data, "effect");
+            if (data.TryGetProperty("warnings", out var warningsEl) && warningsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var w in warningsEl.EnumerateArray())
+                {
+                    if (w.ValueKind == JsonValueKind.String && w.GetString() is { Length: > 0 } text)
+                        warnings.Add(text);
+                }
+            }
+        }
+
+        return new AutomationSwitchResult(true, effect, warnings, null);
+    }
+
+    private static bool TryValidateAutomationReply(JsonElement payload, out AutomationError? error)
+    {
+        var version = TryGetInt32(payload, "version");
+        if (version.HasValue && version.Value != AutomationVersion)
+        {
+            error = new AutomationError("version_mismatch", $"Incompatible protocol version: {version.Value}");
+            return false;
+        }
+
+        var status = TryGetString(payload, "status");
+        if (string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            var code = TryGetString(payload, "code") ?? "operation_failed";
+            var msg = TryGetString(payload, "message") ?? code;
+            error = new AutomationError(code, msg);
+            return false;
+        }
+
+        if (!string.Equals(status, "ok", StringComparison.OrdinalIgnoreCase))
+        {
+            error = new AutomationError("invalid_response", "Invalid automation response");
+            return false;
+        }
+
+        error = null;
+        return true;
     }
 
     private static string? TryGetString(JsonElement el, string prop)

@@ -17,6 +17,7 @@ public static class Win32
 
     public const uint WM_LBUTTONDOWN = 0x201;
     public const uint WM_LBUTTONUP = 0x202;
+    public const uint WM_RBUTTONDOWN = 0x204;
     public const uint WM_RBUTTONUP = 0x205;
     public const uint WM_MOUSEMOVE = 0x200;
     public const uint WM_MOUSELEAVE = 0x2A3;

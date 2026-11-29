@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using CockpitOverlay.Core;
@@ -21,17 +22,21 @@ public partial class QuotaPopupWindow : Window
         string Tooltip);
 
     public sealed record OtherAccountVM(
+        string AccountId,
         string Email,
         string? BadgeText,
         Visibility BadgeVisibility,
         Brush BadgeBackground,
         Brush BadgeForeground,
+        Visibility SwitchVisibility,
+        bool CanSwitch,
+        string SwitchText,
         IReadOnlyList<QuotaRowVM> Rows);
 
     private static readonly Brush GoodBrush = Freeze(Color.FromRgb(0x4A, 0xDE, 0x80));
     private static readonly Brush WarnBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
     private static readonly Brush BadBrush = Freeze(Color.FromRgb(0xF8, 0x71, 0x71));
-    private static readonly Brush MutedBrush = Freeze(Color.FromRgb(0x8A, 0x92, 0xA6));
+    private static readonly Brush MutedBrush = Freeze(Color.FromRgb(0x9A, 0xA3, 0xB8));
     private static readonly Brush TextBrush = Freeze(Color.FromRgb(0xE7, 0xE9, 0xEE));
     private static readonly Brush AccentBrush = Freeze(Color.FromRgb(0x6E, 0x8B, 0xFF));
     private static readonly Brush AccentSoftBrush = Freeze(Color.FromArgb(0x33, 0x6E, 0x8B, 0xFF));
@@ -43,6 +48,7 @@ public partial class QuotaPopupWindow : Window
     private bool hasAnchor;
 
     public event Action? RefreshRequested;
+    public event Action<string>? SwitchAccountRequested;
 
     public QuotaPopupWindow()
     {
@@ -91,7 +97,7 @@ public partial class QuotaPopupWindow : Window
         double widgetTop = lastAnchorRect.Top / scaleY;
         double widgetBottom = lastAnchorRect.Bottom / scaleY;
 
-        double popupW = ActualWidth > 0 ? ActualWidth : 344;
+        double popupW = ActualWidth > 0 ? ActualWidth : 356;
         double popupH = ActualHeight > 0 ? ActualHeight : 220;
 
         var screen = System.Windows.Forms.Screen.FromPoint(
@@ -120,11 +126,18 @@ public partial class QuotaPopupWindow : Window
         Top = Math.Round(top);
     }
 
-    public void UpdateView(OverlaySnapshot snapshot, bool isRefreshing)
+    public void UpdateView(
+        OverlaySnapshot snapshot,
+        bool isRefreshing,
+        string? switchingAccountId = null,
+        string? switchError = null,
+        bool colorLevels = true)
     {
         var now = DateTimeOffset.UtcNow;
 
-        RefreshButton.IsEnabled = snapshot.State == ConnectionState.Connected && !isRefreshing;
+        RefreshButton.IsEnabled = snapshot.State == ConnectionState.Connected
+            && !isRefreshing
+            && switchingAccountId is null;
         StatusDot.Fill = snapshot.State switch
         {
             ConnectionState.Connected => GoodBrush,
@@ -138,11 +151,11 @@ public partial class QuotaPopupWindow : Window
             ConnectionState.Connected => string.IsNullOrWhiteSpace(snapshot.ServerVersion)
                 ? "Cockpit Tools"
                 : $"v{snapshot.ServerVersion}",
-            ConnectionState.Connecting => "подключение…",
-            ConnectionState.IncompatibleVersion => "несовместимая версия",
-            ConnectionState.Unauthorized => "ошибка токена",
-            ConnectionState.Error => "ошибка",
-            _ => "не подключено",
+            ConnectionState.Connecting => "connecting…",
+            ConnectionState.IncompatibleVersion => "incompatible",
+            ConnectionState.Unauthorized => "auth error",
+            ConnectionState.Error => "error",
+            _ => "offline",
         };
 
         if (snapshot.State != ConnectionState.Connected || snapshot.ActiveAccount is null)
@@ -153,13 +166,13 @@ public partial class QuotaPopupWindow : Window
 
             if (snapshot.State == ConnectionState.Connected)
             {
-                EmptyTitleText.Text = "Нет аккаунтов Antigravity";
-                EmptyBodyText.Text = "Добавьте аккаунт в Cockpit Tools — виджет отобразит квоты автоматически.";
+                EmptyTitleText.Text = "No Antigravity accounts";
+                EmptyBodyText.Text = "Add an account in Cockpit Tools to see quotas here.";
             }
             else
             {
-                EmptyTitleText.Text = snapshot.StatusMessage ?? "Нет связи с Cockpit Tools";
-                EmptyBodyText.Text = "Запустите Cockpit Tools и убедитесь, что локальный WebSocket-сервер включён.";
+                EmptyTitleText.Text = snapshot.StatusMessage ?? "Cockpit Tools is not running";
+                EmptyBodyText.Text = "Start Cockpit Tools and ensure its local WebSocket server is enabled.";
             }
         }
         else
@@ -194,14 +207,14 @@ public partial class QuotaPopupWindow : Window
                 ActiveNoteText.Visibility = Visibility.Collapsed;
             }
 
-            ActiveRowsControl.ItemsSource = BuildRows(active, now);
+            ActiveRowsControl.ItemsSource = BuildRows(active, now, colorLevels);
 
             if (snapshot.OtherAccounts.Count > 0)
             {
                 OthersSection.Visibility = Visibility.Visible;
-                OthersHeaderText.Text = $"Другие аккаунты ({snapshot.OtherAccounts.Count})";
+                OthersHeaderText.Text = $"Other accounts ({snapshot.OtherAccounts.Count})";
                 OtherAccountsControl.ItemsSource = snapshot.OtherAccounts
-                    .Select(acc => ToOtherVm(acc, now))
+                    .Select(acc => ToOtherVm(acc, now, switchingAccountId, colorLevels))
                     .ToList();
             }
             else
@@ -211,15 +224,28 @@ public partial class QuotaPopupWindow : Window
             }
         }
 
-        if (isRefreshing)
-            FooterText.Text = "Обновление квот…";
-        else if (snapshot.LastSyncedAt is { } synced)
-            FooterText.Text = $"Обновлено: {synced.ToLocalTime():HH:mm:ss}";
+        if (!string.IsNullOrWhiteSpace(switchError))
+        {
+            FooterText.Foreground = BadBrush;
+            FooterText.Text = switchError;
+            FooterText.ToolTip = switchError;
+        }
         else
-            FooterText.Text = "Ожидание данных…";
+        {
+            FooterText.Foreground = MutedBrush;
+            FooterText.ToolTip = null;
+            if (switchingAccountId is not null)
+                FooterText.Text = "Switching account…";
+            else if (isRefreshing)
+                FooterText.Text = "Refreshing quotas…";
+            else if (snapshot.LastSyncedAt is { } synced)
+                FooterText.Text = $"Updated: {synced.ToLocalTime():HH:mm:ss}";
+            else
+                FooterText.Text = "Waiting for data…";
+        }
     }
 
-    private static OtherAccountVM ToOtherVm(AccountQuotaState acc, DateTimeOffset now)
+    private static OtherAccountVM ToOtherVm(AccountQuotaState acc, DateTimeOffset now, string? switchingAccountId, bool colorLevels)
     {
         string? badge = null;
         Brush badgeBg = AccentSoftBrush;
@@ -227,19 +253,19 @@ public partial class QuotaPopupWindow : Window
 
         if (acc.Disabled)
         {
-            badge = "отключён";
+            badge = "Disabled";
             badgeBg = BadSoftBrush;
             badgeFg = BadBrush;
         }
         else if (acc.IsForbidden)
         {
-            badge = "ограничен";
+            badge = "Restricted";
             badgeBg = BadSoftBrush;
             badgeFg = BadBrush;
         }
         else if (acc.IsStale)
         {
-            badge = "устарело";
+            badge = "Stale";
             badgeBg = WarnSoftBrush;
             badgeFg = WarnBrush;
         }
@@ -248,30 +274,37 @@ public partial class QuotaPopupWindow : Window
             badge = acc.SubscriptionTier;
         }
 
+        bool isSwitchingThis = string.Equals(switchingAccountId, acc.Id, StringComparison.Ordinal);
+        bool canSwitch = !acc.Disabled && switchingAccountId is null;
+
         return new OtherAccountVM(
+            AccountId: acc.Id,
             Email: acc.Email,
             BadgeText: badge,
             BadgeVisibility: badge is not null ? Visibility.Visible : Visibility.Collapsed,
             BadgeBackground: badgeBg,
             BadgeForeground: badgeFg,
-            Rows: BuildRows(acc, now));
+            SwitchVisibility: acc.Disabled ? Visibility.Collapsed : Visibility.Visible,
+            CanSwitch: canSwitch,
+            SwitchText: isSwitchingThis ? "Switching…" : "Switch",
+            Rows: BuildRows(acc, now, colorLevels));
     }
 
-    private static IReadOnlyList<QuotaRowVM> BuildRows(AccountQuotaState acc, DateTimeOffset now)
+    private static IReadOnlyList<QuotaRowVM> BuildRows(AccountQuotaState acc, DateTimeOffset now, bool colorLevels)
     {
         var list = new List<QuotaRowVM>(2 + acc.ExtraWindows.Count)
         {
-            ToRow("5ч", acc.FiveHour, now),
-            ToRow("Неделя", acc.Weekly, now),
+            ToRow("5h", acc.FiveHour, now, colorLevels),
+            ToRow("Week", acc.Weekly, now, colorLevels),
         };
 
         foreach (var extra in acc.ExtraWindows)
-            list.Add(ToRow(extra.Label, extra, now));
+            list.Add(ToRow(extra.Label, extra, now, colorLevels));
 
         return list;
     }
 
-    private static QuotaRowVM ToRow(string fallbackLabel, QuotaWindow? window, DateTimeOffset now)
+    private static QuotaRowVM ToRow(string fallbackLabel, QuotaWindow? window, DateTimeOffset now, bool colorLevels)
     {
         if (window is null)
         {
@@ -282,32 +315,35 @@ public partial class QuotaPopupWindow : Window
                 PercentText: "—",
                 TextBrush: MutedBrush,
                 CountdownText: "—",
-                Tooltip: "Данные отсутствуют");
+                Tooltip: "No data");
         }
 
         var pct = Math.Clamp(window.Percentage, 0, 100);
-        var color = pct switch
-        {
-            >= 50 => GoodBrush,
-            >= 20 => WarnBrush,
-            _ => BadBrush,
-        };
+        var barColor = !colorLevels
+            ? AccentBrush
+            : pct switch
+            {
+                >= 50 => GoodBrush,
+                >= 20 => WarnBrush,
+                _ => BadBrush,
+            };
+        var textColor = colorLevels && pct < 20 ? BadBrush : TextBrush;
 
         return new QuotaRowVM(
             Label: window.Label,
             BarValue: pct,
-            BarBrush: color,
+            BarBrush: barColor,
             PercentText: $"{pct}%",
-            TextBrush: pct < 20 ? BadBrush : TextBrush,
+            TextBrush: textColor,
             CountdownText: ResetTimeFormatter.FormatCompact(window.ResetAt, now),
             Tooltip: ResetTimeFormatter.FormatLocalTimeTooltip(window.ResetAt));
     }
 
     private static string? FormatAccountNote(AccountQuotaState acc)
     {
-        if (acc.Disabled) return "Аккаунт отключён в Cockpit Tools";
-        if (acc.IsForbidden) return "Доступ к квотам ограничен (403)";
-        if (acc.IsStale) return "Показаны кэшированные данные (ошибка обновления)";
+        if (acc.Disabled) return "Account disabled in Cockpit Tools";
+        if (acc.IsForbidden) return "Quota access restricted (403)";
+        if (acc.IsStale) return "Showing cached data (refresh failed)";
         return null;
     }
 
@@ -321,5 +357,11 @@ public partial class QuotaPopupWindow : Window
     private void RefreshButton_Click(object sender, RoutedEventArgs e)
     {
         RefreshRequested?.Invoke();
+    }
+
+    private void SwitchAccountButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string accountId } && !string.IsNullOrWhiteSpace(accountId))
+            SwitchAccountRequested?.Invoke(accountId);
     }
 }

@@ -58,7 +58,7 @@ public partial class App : Application
             }
             catch { }
 
-            MessageBox.Show(ex.Exception.Message, "CockpitOverlay: ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(ex.Exception.Message, "CockpitOverlay: Error", MessageBoxButton.OK, MessageBoxImage.Error);
             ex.Handled = true;
         };
 
@@ -66,12 +66,17 @@ public partial class App : Application
         config = OverlayConfig.Load(configPath);
         autostartEnabled = OverlayConfig.IsAutostartEnabled();
 
-        monitor = new QuotaMonitorService(() => config.CockpitDataDir, () => config.PollIntervalSeconds);
+        monitor = new QuotaMonitorService(
+            () => config.CockpitDataDir,
+            () => config.PollIntervalSeconds,
+            () => config.SwitchPlatform);
         monitor.SnapshotChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
         monitor.RefreshingChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
+        monitor.SwitchingChanged += () => Dispatcher.BeginInvoke(RefreshViews);
 
         popup = new QuotaPopupWindow();
         popup.RefreshRequested += () => _ = monitor.RefreshAsync(forceRefresh: true);
+        popup.SwitchAccountRequested += id => _ = monitor.SwitchAccountAsync(id);
         popup.MouseEnter += (_, _) => closeHoverTimer?.Stop();
         popup.MouseLeave += (_, _) => ScheduleClosePopup();
 
@@ -79,6 +84,7 @@ public partial class App : Application
         openHoverTimer.Tick += (_, _) =>
         {
             openHoverTimer.Stop();
+            if (tray?.IsMenuOpen == true) return;
             ShowPopup();
         };
 
@@ -90,7 +96,6 @@ public partial class App : Application
                 HidePopup();
         };
 
-        // Re-render countdowns (e.g. "2ч15м" -> "2ч14м") smoothly every 30s without querying API.
         uiTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
         uiTickTimer.Tick += (_, _) => RefreshViews();
         uiTickTimer.Start();
@@ -112,12 +117,25 @@ public partial class App : Application
                 widget.Pinned = config.WidgetPinned;
             RefreshViews();
         };
+        tray.ToggleColorLevels += () =>
+        {
+            config.ColorLevels = !config.ColorLevels;
+            config.Save(configPath);
+            if (widget is not null)
+                widget.ColorLevels = config.ColorLevels;
+            RefreshViews();
+        };
         tray.ToggleAutostart += () =>
         {
             var next = !autostartEnabled;
             if (OverlayConfig.SetAutostart(next))
                 autostartEnabled = next;
             RefreshViews();
+        };
+        tray.MenuOpened += () =>
+        {
+            openHoverTimer?.Stop();
+            HidePopup();
         };
         tray.Exit += Quit;
 
@@ -134,6 +152,7 @@ public partial class App : Application
             {
                 Offset = config.WidgetOffset,
                 Pinned = config.WidgetPinned,
+                ColorLevels = config.ColorLevels,
             };
             widget.Moved += () =>
             {
@@ -149,6 +168,11 @@ public partial class App : Application
                 else
                     ShowPopup();
             };
+            widget.RightMouseDown += () =>
+            {
+                openHoverTimer?.Stop();
+                HidePopup();
+            };
             widget.RightClicked += () =>
             {
                 openHoverTimer?.Stop();
@@ -157,6 +181,7 @@ public partial class App : Application
             };
             widget.HoverEntered += () =>
             {
+                if (tray?.IsMenuOpen == true) return;
                 closeHoverTimer?.Stop();
                 if (popup is not null && !popup.IsVisible)
                     openHoverTimer?.Start();
@@ -190,8 +215,14 @@ public partial class App : Application
     private void ShowPopup()
     {
         if (popup is null || monitor is null) return;
+        if (tray?.IsMenuOpen == true) return;
 
-        popup.UpdateView(monitor.Current, monitor.IsRefreshing);
+        popup.UpdateView(
+            monitor.Current,
+            monitor.IsRefreshing,
+            monitor.SwitchingAccountId,
+            monitor.LastErrorMessage,
+            config.ColorLevels);
 
         if (widget is not null && widget.Visible)
         {
@@ -240,9 +271,15 @@ public partial class App : Application
 
         widget?.Update(snap);
         if (popup is not null && popup.IsVisible)
-            popup.UpdateView(snap, monitor.IsRefreshing);
+            popup.UpdateView(snap, monitor.IsRefreshing, monitor.SwitchingAccountId, monitor.LastErrorMessage, config.ColorLevels);
 
-        tray?.UpdateState(snap, monitor.IsRefreshing, widget is not null, config.WidgetPinned, autostartEnabled);
+        tray?.UpdateState(
+            snap,
+            monitor.IsRefreshing,
+            widget is not null,
+            config.WidgetPinned,
+            config.ColorLevels,
+            autostartEnabled);
     }
 
     private void Quit()

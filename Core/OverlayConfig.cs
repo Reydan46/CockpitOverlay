@@ -21,8 +21,10 @@ public sealed class OverlayConfig
     public bool WidgetEnabled { get; set; } = true;
     public int WidgetOffset { get; set; } = 0;
     public bool WidgetPinned { get; set; } = false;
+    public bool ColorLevels { get; set; } = true;
     public int PollIntervalSeconds { get; set; } = DefaultPollIntervalSeconds;
     public string? CockpitDataDir { get; set; } = null;
+    public string SwitchPlatform { get; set; } = CockpitProtocol.AntigravityIdePlatform;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -61,6 +63,9 @@ public sealed class OverlayConfig
         if (WidgetOffset < 0) WidgetOffset = 0;
         PollIntervalSeconds = Math.Clamp(PollIntervalSeconds, MinPollIntervalSeconds, MaxPollIntervalSeconds);
         CockpitDataDir = string.IsNullOrWhiteSpace(CockpitDataDir) ? null : CockpitDataDir.Trim();
+        SwitchPlatform = string.IsNullOrWhiteSpace(SwitchPlatform)
+            ? CockpitProtocol.AntigravityIdePlatform
+            : SwitchPlatform.Trim();
     }
 
     public void Save(string path)
@@ -72,12 +77,43 @@ public sealed class OverlayConfig
         File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOptions));
     }
 
-    public static bool IsAutostartEnabled()
+    public static bool IsAutostartEnabled(string? executablePath = null)
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(StartupRegistryPath, writable: false);
-            return key?.GetValue(StartupValueName) is string value && !string.IsNullOrWhiteSpace(value);
+            var value = key?.GetValue(StartupValueName) as string;
+            return MatchesAutostartValue(value, executablePath ?? Environment.ProcessPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool MatchesAutostartValue(string? registryValue, string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(registryValue) || string.IsNullOrWhiteSpace(executablePath))
+            return false;
+
+        var trimmed = registryValue.Trim();
+        string registeredExe;
+        if (trimmed.StartsWith('"'))
+        {
+            var endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote <= 1) return false;
+            registeredExe = trimmed[1..endQuote];
+        }
+        else
+        {
+            registeredExe = trimmed;
+        }
+
+        try
+        {
+            var left = Path.GetFullPath(registeredExe);
+            var right = Path.GetFullPath(executablePath.Trim());
+            return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {

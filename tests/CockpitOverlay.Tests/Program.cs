@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text.Json;
 using CockpitOverlay.Core;
 
@@ -19,10 +18,11 @@ internal static class Program
         Run("QuotaExtractor: fallback для старого формата без 5h/weekly бакетов", TestQuotaExtractorLegacyFallback);
         Run("QuotaExtractor: сортировка остальных аккаунтов", TestSortOtherAccounts);
         Run("ResetTimeFormatter: парсинг RFC3339, naive UTC и epoch (сек/мс)", TestResetTimeParsing);
-        Run("ResetTimeFormatter: компактное форматирование обратного отсчёта", TestResetTimeFormatting);
+        Run("ResetTimeFormatter: компактное форматирование обратного отсчёта на английском", TestResetTimeFormatting);
         Run("ServerDiscovery: выбор свежего server.json, .data-root и переопределения", TestServerDiscovery);
-        Run("CockpitProtocol: сериализация запросов и разбор ответов/событий", TestCockpitProtocol);
-        Run("OverlayConfig: загрузка, комментарии, нормализация и сохранение", TestOverlayConfig);
+        Run("CockpitProtocol: сериализация запросов и разбор ответов/событий (включая switch)", TestCockpitProtocol);
+        Run("OverlayConfig: загрузка, комментарии, нормализация и switchPlatform", TestOverlayConfig);
+        Run("OverlayConfig: проверка совпадения пути автозапуска", TestAutostartMatching);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -75,16 +75,16 @@ internal static class Program
 
         Assert(five is not null, "FiveHour должен быть найден");
         AssertEqual(five!.Percentage, 85, "FiveHour.Percentage");
-        AssertEqual(five.Label, "5ч", "FiveHour.Label");
+        AssertEqual(five.Label, "5h", "FiveHour.Label");
         Assert(five.ResetAt.HasValue, "FiveHour.ResetAt должен быть распарсен");
 
         Assert(weekly is not null, "Weekly должен быть найден");
         AssertEqual(weekly!.Percentage, 62, "Weekly.Percentage");
-        AssertEqual(weekly.Label, "Неделя", "Weekly.Label");
+        AssertEqual(weekly.Label, "Week", "Weekly.Label");
 
         AssertEqual(extras.Count, 1, "ExtraWindows.Count");
         AssertEqual(extras[0].Id, "gemini-carbon-wtu-weekly", "ExtraWindows[0].Id");
-        AssertEqual(extras[0].Label, "Carbon (Нед)", "ExtraWindows[0].Label");
+        AssertEqual(extras[0].Label, "Carbon (Week)", "ExtraWindows[0].Label");
         AssertEqual(extras[0].Percentage, 91, "ExtraWindows[0].Percentage");
     }
 
@@ -115,7 +115,7 @@ internal static class Program
         };
 
         var (five, weekly, extras) = QuotaExtractor.Extract(raw);
-        Assert(five is not null, "Legacy fallback должен вернуть 5ч");
+        Assert(five is not null, "Legacy fallback должен вернуть 5h");
         AssertEqual(five!.Percentage, 40, "Минимум среди Gemini моделей");
         AssertEqual(five.ResetAt, new DateTimeOffset(2099, 1, 1, 2, 30, 0, TimeSpan.Zero), "Самый ранний сброс");
         Assert(weekly is null, "Weekly отсутствует в legacy данных");
@@ -124,26 +124,35 @@ internal static class Program
 
     private static void TestSortOtherAccounts()
     {
+        var now = new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero);
         var list = new[]
         {
-            MakeAcc("low@test", false, false, 10, 50),
-            MakeAcc("disabled@test", true, false, 100, 100),
-            MakeAcc("high@test", false, false, 90, 80),
-            MakeAcc("empty@test", false, false, null, null),
+            MakeAcc("later@test", false, false, 90, 90, now.AddDays(6)),
+            MakeAcc("disabled@test", true, false, 100, 100, now.AddHours(2)),
+            MakeAcc("soonest@test", false, false, 20, 40, now.AddDays(1)),
+            MakeAcc("no-reset@test", false, false, 80, 75, null),
+            MakeAcc("mid@test", false, false, 60, 70, now.AddDays(3)),
         };
 
         var sorted = QuotaExtractor.SortOtherAccounts(list);
-        AssertEqual(sorted[0].Email, "high@test", "Первый — с наибольшим минимумом");
-        AssertEqual(sorted[1].Email, "low@test", "Второй — с меньшей квотой");
-        AssertEqual(sorted[2].Email, "empty@test", "Третий — без данных");
-        AssertEqual(sorted[3].Email, "disabled@test", "Последний — отключённый");
+        AssertEqual(sorted[0].Email, "soonest@test", "Первый — с самым близким сбросом Week");
+        AssertEqual(sorted[1].Email, "mid@test", "Второй — со средним временем до сброса Week");
+        AssertEqual(sorted[2].Email, "later@test", "Третий — с самым поздним сбросом Week");
+        AssertEqual(sorted[3].Email, "no-reset@test", "Четвёртый — без времени сброса Week");
+        AssertEqual(sorted[4].Email, "disabled@test", "Последний — отключённый");
     }
 
-    private static AccountQuotaState MakeAcc(string email, bool disabled, bool forbidden, int? p5, int? pW) =>
+    private static AccountQuotaState MakeAcc(
+        string email,
+        bool disabled,
+        bool forbidden,
+        int? p5,
+        int? pW,
+        DateTimeOffset? weeklyReset = null) =>
         new(
             email, email, null, false, disabled, null, "available", null, false, forbidden,
-            p5.HasValue ? new QuotaWindow("gemini:5h", "5ч", p5.Value, null, p5.Value == 0) : null,
-            pW.HasValue ? new QuotaWindow("gemini:weekly", "Неделя", pW.Value, null, pW.Value == 0) : null,
+            p5.HasValue ? new QuotaWindow("gemini:5h", "5h", p5.Value, null, p5.Value == 0) : null,
+            pW.HasValue ? new QuotaWindow("gemini:weekly", "Week", pW.Value, weeklyReset, pW.Value == 0) : null,
             Array.Empty<QuotaWindow>());
 
     private static void TestResetTimeParsing()
@@ -170,13 +179,13 @@ internal static class Program
         var now = new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero);
 
         AssertEqual(ResetTimeFormatter.FormatCompact(null, now), "—", "null");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddSeconds(-1), now), "сброс", "past");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddSeconds(30), now), "<1м", "<1m");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddMinutes(42), now), "42м", "minutes");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddHours(2).AddMinutes(15), now), "2ч15м", "hours+min");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddHours(3), now), "3ч", "exact hours");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddDays(4).AddHours(12), now), "4д12ч", "days+hours");
-        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddDays(2), now), "2д", "exact days");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddSeconds(-1), now), "reset", "past");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddSeconds(30), now), "<1m", "<1m");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddMinutes(42), now), "42m", "minutes");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddHours(2).AddMinutes(15), now), "2h15m", "hours+min");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddHours(3), now), "3h", "exact hours");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddDays(4).AddHours(12), now), "4d12h", "days+hours");
+        AssertEqual(ResetTimeFormatter.FormatCompact(now.AddDays(2), now), "2d", "exact days");
     }
 
     private static void TestServerDiscovery()
@@ -206,7 +215,6 @@ internal static class Program
             AssertEqual(autoFound!.Status.WsPort, 19529, "Picks newer started_at");
             AssertEqual(autoFound.Status.AuthToken, "tok-pri", "Primary token");
 
-            // Preference file .cockpit_tools-data-root.json overrides auto directories
             File.WriteAllText(
                 Path.Combine(custom, "server.json"),
                 """{"ws_port":19530,"version":"4.2.0","pid":3,"started_at":300,"auth_token":"tok-cus","automation_version":1}""");
@@ -217,7 +225,6 @@ internal static class Program
             var prefFound = ServerDiscovery.Discover(home, null, null);
             AssertEqual(prefFound?.Status.WsPort, 19530, "Preference file wins over default dirs");
 
-            // Env var overrides preference file
             var envDir = Path.Combine(root, "env");
             Directory.CreateDirectory(envDir);
             File.WriteAllText(
@@ -226,7 +233,6 @@ internal static class Program
             var envFound = ServerDiscovery.Discover(home, envDir, null);
             AssertEqual(envFound?.Status.WsPort, 19531, "Env var wins over preference file");
 
-            // Explicit config override wins over everything
             File.WriteAllText(
                 Path.Combine(explicitDir, "server.json"),
                 """{"ws_port":19532,"version":"4.4.0","pid":5,"started_at":500,"auth_token":"tok-exp","automation_version":1}""");
@@ -261,6 +267,19 @@ internal static class Program
             AssertEqual(cmd.GetProperty("platform").GetString(), "antigravity", "platform");
             AssertEqual(cmd.GetProperty("accountId").GetString(), "acc-1", "accountId");
             AssertEqual(cmd.GetProperty("refresh").GetBoolean(), true, "refresh");
+        }
+
+        var reqSwitchJson = CockpitProtocol.BuildAutomationSwitchRequest("r-sw", "secret", "acc-2");
+        using (var doc = JsonDocument.Parse(reqSwitchJson))
+        {
+            var payload = doc.RootElement.GetProperty("payload");
+            AssertEqual(doc.RootElement.GetProperty("type").GetString(), "request.automation", "switch type");
+            AssertEqual(payload.GetProperty("requestId").GetString(), "r-sw", "switch requestId");
+            AssertEqual(payload.GetProperty("authToken").GetString(), "secret", "switch authToken");
+            var cmd = payload.GetProperty("command");
+            AssertEqual(cmd.GetProperty("operation").GetString(), "switch", "switch operation");
+            AssertEqual(cmd.GetProperty("platform").GetString(), "antigravity_ide", "switch platform");
+            AssertEqual(cmd.GetProperty("accountId").GetString(), "acc-2", "switch accountId");
         }
 
         const string accountsRespJson = """
@@ -316,6 +335,29 @@ internal static class Program
         AssertEqual(parsedQuota.Quota!.Models.Count, 2, "Models count");
         AssertEqual(parsedQuota.Quota.UpdatedAt, DateTimeOffset.FromUnixTimeSeconds(1795982400), "UpdatedAt");
 
+        const string switchOkJson = """
+            {
+              "type": "response.automation",
+              "payload": {
+                "version": 1,
+                "requestId": "r-sw",
+                "status": "ok",
+                "data": {
+                  "platform": "antigravity_ide",
+                  "accountId": "a2",
+                  "effect": "client_credentials_applied",
+                  "warnings": ["client_launch_failed"]
+                }
+              }
+            }
+            """;
+        var envSwitch = CockpitProtocol.ParseEnvelope(switchOkJson);
+        var parsedSwitch = CockpitProtocol.ParseAutomationSwitchResponse(envSwitch.Payload);
+        Assert(parsedSwitch.IsOk, "Switch ok");
+        AssertEqual(parsedSwitch.Effect, "client_credentials_applied", "Switch effect");
+        AssertEqual(parsedSwitch.Warnings.Count, 1, "Switch warnings count");
+        AssertEqual(parsedSwitch.Warnings[0], "client_launch_failed", "Switch warning");
+
         const string quotaErrJson = """
             {
               "type": "response.automation",
@@ -325,6 +367,9 @@ internal static class Program
         var envErr = CockpitProtocol.ParseEnvelope(quotaErrJson);
         var parsedErr = CockpitProtocol.ParseAutomationQuotaResponse(envErr.Payload);
         Assert(!parsedErr.IsOk && parsedErr.Error?.Code == "unauthorized", "Unauthorized parsed");
+
+        var parsedSwitchErr = CockpitProtocol.ParseAutomationSwitchResponse(envErr.Payload);
+        Assert(!parsedSwitchErr.IsOk && parsedSwitchErr.Error?.Code == "unauthorized", "Switch unauthorized parsed");
 
         var readyEnv = CockpitProtocol.ParseEnvelope("""{"type":"event.ready","payload":{"version":"4.2.1"}}""");
         AssertEqual(readyEnv.Kind, WsEventKind.Ready, "Ready kind");
@@ -353,6 +398,7 @@ internal static class Program
                   "widgetPinned": true,
                   "pollIntervalSeconds": 2,
                   "cockpitDataDir": "  C:\\data  ",
+                  "switchPlatform": "   ",
                 }
                 """);
 
@@ -360,20 +406,40 @@ internal static class Program
             AssertEqual(cfg.WidgetEnabled, false, "WidgetEnabled");
             AssertEqual(cfg.WidgetOffset, 0, "WidgetOffset clamped to >= 0");
             AssertEqual(cfg.WidgetPinned, true, "WidgetPinned");
+            AssertEqual(cfg.ColorLevels, true, "ColorLevels default");
             AssertEqual(cfg.PollIntervalSeconds, OverlayConfig.MinPollIntervalSeconds, "PollInterval clamped");
             AssertEqual(cfg.CockpitDataDir, @"C:\data", "CockpitDataDir trimmed");
+            AssertEqual(cfg.SwitchPlatform, CockpitProtocol.AntigravityIdePlatform, "SwitchPlatform default");
 
             cfg.WidgetOffset = 120;
             cfg.PollIntervalSeconds = 45;
+            cfg.ColorLevels = false;
+            cfg.SwitchPlatform = "antigravity";
             cfg.Save(path);
 
             var reloaded = OverlayConfig.Load(path);
             AssertEqual(reloaded.WidgetOffset, 120, "Saved WidgetOffset");
             AssertEqual(reloaded.PollIntervalSeconds, 45, "Saved PollIntervalSeconds");
+            AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
+            AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
         }
         finally
         {
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
+    }
+
+    private static void TestAutostartMatching()
+    {
+        const string toolsExe = @"C:\Tools\CockpitOverlay\CockpitOverlay.exe";
+        const string debugExe = @"D:\Programming\CCharp\CockpitOverlay\bin\Debug\net9.0-windows\win-x64\CockpitOverlay.exe";
+
+        Assert(OverlayConfig.MatchesAutostartValue($"\"{toolsExe}\"", toolsExe), "Exact quoted match");
+        Assert(OverlayConfig.MatchesAutostartValue($"\"{toolsExe.ToLowerInvariant()}\"", toolsExe), "Case-insensitive quoted match");
+        Assert(OverlayConfig.MatchesAutostartValue(toolsExe, toolsExe), "Unquoted match");
+        Assert(!OverlayConfig.MatchesAutostartValue($"\"{debugExe}\"", toolsExe), "Different path must return false");
+        Assert(!OverlayConfig.MatchesAutostartValue(null, toolsExe), "Null registry value");
+        Assert(!OverlayConfig.MatchesAutostartValue("", toolsExe), "Empty registry value");
+        Assert(!OverlayConfig.MatchesAutostartValue("\"unclosed", toolsExe), "Malformed quotes");
     }
 }

@@ -15,36 +15,47 @@ public sealed class TrayIcon : IDisposable
     private readonly ToolStripMenuItem refreshItem;
     private readonly ToolStripMenuItem widgetItem;
     private readonly ToolStripMenuItem pinItem;
+    private readonly ToolStripMenuItem colorItem;
     private readonly ToolStripMenuItem autostartItem;
     private readonly NativeWindow anchor = new();
+
+    public bool IsMenuOpen { get; private set; }
 
     public event Action? TogglePopup;
     public event Action? ForceRefresh;
     public event Action? ToggleWidget;
     public event Action? TogglePin;
+    public event Action? ToggleColorLevels;
     public event Action? ToggleAutostart;
     public event Action? Exit;
+    public event Action? MenuOpened;
+    public event Action? MenuClosed;
 
     public TrayIcon()
     {
         var menu = new ContextMenuStrip
         {
             ShowImageMargin = false,
+            ShowCheckMargin = true,
             RenderMode = ToolStripRenderMode.System,
         };
 
         accountItem = new ToolStripMenuItem("Antigravity: —") { Enabled = false };
-        quotaItem = new ToolStripMenuItem("Квоты: —") { Enabled = false };
-        refreshItem = new ToolStripMenuItem("Обновить квоты", null, (_, _) => ForceRefresh?.Invoke());
-        widgetItem = new ToolStripMenuItem("Виджет на панели задач", null, (_, _) => ToggleWidget?.Invoke())
+        quotaItem = new ToolStripMenuItem("Quotas: —") { Enabled = false };
+        refreshItem = new ToolStripMenuItem("Refresh quotas", null, (_, _) => ForceRefresh?.Invoke());
+        widgetItem = new ToolStripMenuItem("Taskbar widget", null, (_, _) => ToggleWidget?.Invoke())
         {
             CheckOnClick = false,
         };
-        pinItem = new ToolStripMenuItem("Закрепить на месте", null, (_, _) => TogglePin?.Invoke())
+        pinItem = new ToolStripMenuItem("Pin position", null, (_, _) => TogglePin?.Invoke())
         {
             CheckOnClick = false,
         };
-        autostartItem = new ToolStripMenuItem("Автозапуск с Windows", null, (_, _) => ToggleAutostart?.Invoke())
+        colorItem = new ToolStripMenuItem("Color levels", null, (_, _) => ToggleColorLevels?.Invoke())
+        {
+            CheckOnClick = false,
+        };
+        autostartItem = new ToolStripMenuItem("Start with Windows", null, (_, _) => ToggleAutostart?.Invoke())
         {
             CheckOnClick = false,
         };
@@ -55,12 +66,21 @@ public sealed class TrayIcon : IDisposable
         menu.Items.Add(refreshItem);
         menu.Items.Add(widgetItem);
         menu.Items.Add(pinItem);
+        menu.Items.Add(colorItem);
         menu.Items.Add(autostartItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Выход", null, (_, _) => Exit?.Invoke());
+        menu.Items.Add("Exit", null, (_, _) => Exit?.Invoke());
+
+        menu.Opening += (_, _) =>
+        {
+            IsMenuOpen = true;
+            MenuOpened?.Invoke();
+        };
 
         menu.Closed += (_, _) =>
         {
+            IsMenuOpen = false;
+            MenuClosed?.Invoke();
             if (anchor.Handle != IntPtr.Zero)
                 PostMessage(anchor.Handle, 0, IntPtr.Zero, IntPtr.Zero);
         };
@@ -84,19 +104,21 @@ public sealed class TrayIcon : IDisposable
         bool isRefreshing,
         bool widgetOn,
         bool pinned,
+        bool colorLevels,
         bool autostart)
     {
         widgetItem.Checked = widgetOn;
         pinItem.Checked = pinned;
         pinItem.Enabled = widgetOn;
+        colorItem.Checked = colorLevels;
         autostartItem.Checked = autostart;
         refreshItem.Enabled = snapshot.State == ConnectionState.Connected && !isRefreshing;
 
         if (snapshot.State != ConnectionState.Connected)
         {
-            accountItem.Text = "Antigravity: нет связи";
-            quotaItem.Text = (snapshot.StatusMessage ?? "Ожидание Cockpit Tools").Replace("&", "&&");
-            icon.Text = TruncateTooltip($"CockpitOverlay — {snapshot.StatusMessage ?? "нет связи"}");
+            accountItem.Text = "Antigravity: offline";
+            quotaItem.Text = (snapshot.StatusMessage ?? "Waiting for Cockpit Tools").Replace("&", "&&");
+            icon.Text = TruncateTooltip($"CockpitOverlay — {snapshot.StatusMessage ?? "offline"}");
             return;
         }
 
@@ -107,20 +129,20 @@ public sealed class TrayIcon : IDisposable
 
             var now = DateTimeOffset.UtcNow;
             var s5 = active.FiveHour is { } fh
-                ? $"5ч: {fh.Percentage}% ({ResetTimeFormatter.FormatCompact(fh.ResetAt, now)})"
-                : "5ч: —";
+                ? $"5h: {fh.Percentage}% ({ResetTimeFormatter.FormatCompact(fh.ResetAt, now)})"
+                : "5h: —";
             var sW = active.Weekly is { } wk
-                ? $"Нед: {wk.Percentage}% ({ResetTimeFormatter.FormatCompact(wk.ResetAt, now)})"
-                : "Нед: —";
+                ? $"Week: {wk.Percentage}% ({ResetTimeFormatter.FormatCompact(wk.ResetAt, now)})"
+                : "Week: —";
 
             quotaItem.Text = $"{s5}  •  {sW}".Replace("&", "&&");
             icon.Text = TruncateTooltip($"{active.Email}\n{s5} | {sW}");
         }
         else
         {
-            accountItem.Text = "Antigravity: нет аккаунтов";
-            quotaItem.Text = "Квоты: —";
-            icon.Text = "CockpitOverlay — нет аккаунтов";
+            accountItem.Text = "Antigravity: no accounts";
+            quotaItem.Text = "Quotas: —";
+            icon.Text = "CockpitOverlay — no accounts";
         }
     }
 
@@ -164,7 +186,6 @@ public sealed class TrayIcon : IDisposable
                 g.FillPath(bg, p);
             }
 
-            // Two horizontal quota bars representing 5h and Weekly windows.
             using var track = new SolidBrush(Color.FromArgb(90, 255, 255, 255));
             using var white = new SolidBrush(Color.White);
             float x0 = 6.5f * s;

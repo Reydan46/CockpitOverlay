@@ -8,13 +8,15 @@ using System.Threading.Tasks;
 namespace CockpitOverlay.Core;
 
 /// <summary>
-/// Coordinates WebSocket polling, event-driven refreshes, and immutable OverlaySnapshot publication.
+/// Coordinates WebSocket polling, event-driven refreshes, account switching, and OverlaySnapshot publication.
 /// </summary>
 public sealed class QuotaMonitorService : IDisposable
 {
     private readonly CockpitWsClient client;
     private readonly Func<int> getPollIntervalSeconds;
+    private readonly Func<string> getSwitchPlatform;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
+    private readonly SemaphoreSlim switchGate = new(1, 1);
     private readonly CancellationTokenSource cts = new();
     private readonly ConcurrentDictionary<string, AccountQuotaState> cache = new();
 
@@ -22,23 +24,32 @@ public sealed class QuotaMonitorService : IDisposable
     private readonly object debounceLock = new();
     private Task? pollTask;
     private volatile bool isRefreshing;
+    private string? switchingAccountId;
+    private string? lastErrorMessage;
     private OverlaySnapshot current = new(
         ConnectionState.Connecting,
         null,
-        "Подключение к Cockpit Tools…",
+        "Connecting to Cockpit Tools…",
         null,
         null,
         Array.Empty<AccountQuotaState>());
 
     public event Action<OverlaySnapshot>? SnapshotChanged;
     public event Action<bool>? RefreshingChanged;
+    public event Action? SwitchingChanged;
 
     public OverlaySnapshot Current => current;
     public bool IsRefreshing => isRefreshing;
+    public string? SwitchingAccountId => switchingAccountId;
+    public string? LastErrorMessage => lastErrorMessage;
 
-    public QuotaMonitorService(Func<string?> getOverrideDir, Func<int> getPollIntervalSeconds)
+    public QuotaMonitorService(
+        Func<string?> getOverrideDir,
+        Func<int> getPollIntervalSeconds,
+        Func<string>? getSwitchPlatform = null)
     {
         this.getPollIntervalSeconds = getPollIntervalSeconds;
+        this.getSwitchPlatform = getSwitchPlatform ?? (() => CockpitProtocol.AntigravityIdePlatform);
         client = new CockpitWsClient(getOverrideDir);
         client.Connected += OnConnected;
         client.Disconnected += OnDisconnected;
@@ -52,6 +63,61 @@ public sealed class QuotaMonitorService : IDisposable
         pollTask ??= Task.Run(RunPollLoopAsync);
     }
 
+    public async Task<(bool Ok, string? Error)> SwitchAccountAsync(
+        string accountId,
+        CancellationToken externalCt = default)
+    {
+        if (string.IsNullOrWhiteSpace(accountId))
+            return (false, "Invalid account ID");
+
+        if (!client.IsConnected)
+            return (false, "Not connected to Cockpit Tools");
+
+        if (!await switchGate.WaitAsync(0, externalCt).ConfigureAwait(false))
+            return (false, "Account switch already in progress");
+
+        switchingAccountId = accountId;
+        lastErrorMessage = null;
+        SwitchingChanged?.Invoke();
+
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, externalCt);
+            var platform = getSwitchPlatform();
+            if (string.IsNullOrWhiteSpace(platform))
+                platform = CockpitProtocol.AntigravityIdePlatform;
+
+            var res = await client.SwitchAccountAsync(accountId, platform, linked.Token).ConfigureAwait(false);
+            if (!res.IsOk)
+            {
+                if (res.Error?.Code == "unauthorized")
+                    client.RequestReconnect();
+
+                lastErrorMessage = res.Error?.Message ?? "Account switch failed";
+                return (false, lastErrorMessage);
+            }
+
+            lastErrorMessage = null;
+            await RefreshAsync(forceRefresh: false, linked.Token).ConfigureAwait(false);
+            return (true, null);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "Switch cancelled");
+        }
+        catch (Exception ex)
+        {
+            lastErrorMessage = ex.Message;
+            return (false, lastErrorMessage);
+        }
+        finally
+        {
+            switchingAccountId = null;
+            SwitchingChanged?.Invoke();
+            switchGate.Release();
+        }
+    }
+
     public async Task RefreshAsync(bool forceRefresh, CancellationToken externalCt = default)
     {
         if (!client.IsConnected)
@@ -59,7 +125,6 @@ public sealed class QuotaMonitorService : IDisposable
 
         if (!await refreshGate.WaitAsync(0, externalCt).ConfigureAwait(false))
         {
-            // If a manual force refresh was requested while a background refresh is running, wait and run it.
             if (!forceRefresh) return;
             await refreshGate.WaitAsync(externalCt).ConfigureAwait(false);
         }
@@ -79,14 +144,13 @@ public sealed class QuotaMonitorService : IDisposable
                 Publish(new OverlaySnapshot(
                     ConnectionState.Connected,
                     client.CurrentServer?.Version,
-                    "В Cockpit Tools нет аккаунтов Antigravity",
+                    "No Antigravity accounts in Cockpit Tools",
                     DateTimeOffset.Now,
                     null,
                     Array.Empty<AccountQuotaState>()));
                 return;
             }
 
-            // Drop accounts no longer present in Cockpit Tools.
             var activeIds = accounts.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
             foreach (var existingId in cache.Keys.ToList())
             {
@@ -97,7 +161,6 @@ public sealed class QuotaMonitorService : IDisposable
             var currentAcc = accounts.FirstOrDefault(a => a.IsCurrent)
                 ?? accounts.FirstOrDefault(a => a.Id == accountsResp.CurrentAccountId);
 
-            // Fetch active account first for instant taskbar responsiveness.
             if (currentAcc is not null)
             {
                 var updated = await FetchAccountQuotaAsync(currentAcc, forceRefresh, ct).ConfigureAwait(false);
@@ -129,6 +192,7 @@ public sealed class QuotaMonitorService : IDisposable
                 await Task.WhenAll(tasks).ConfigureAwait(false);
             }
 
+            lastErrorMessage = null;
             PublishFromCache(accounts, currentAcc?.Id, DateTimeOffset.Now);
         }
         catch (OperationCanceledException) { }
@@ -148,7 +212,7 @@ public sealed class QuotaMonitorService : IDisposable
                 Publish(current with
                 {
                     State = ConnectionState.Error,
-                    StatusMessage = $"Ошибка опроса: {ex.Message}",
+                    StatusMessage = $"Poll error: {ex.Message}",
                 });
             }
         }
@@ -174,7 +238,7 @@ public sealed class QuotaMonitorService : IDisposable
                     Publish(current with
                     {
                         State = ConnectionState.Unauthorized,
-                        StatusMessage = "Сессия устарела — переподключение…",
+                        StatusMessage = "Session expired — reconnecting…",
                     });
                     client.RequestReconnect();
                     return null;
@@ -190,7 +254,6 @@ public sealed class QuotaMonitorService : IDisposable
                     return null;
                 }
 
-                // For transient per-account errors (e.g. quota_refresh_failed), fall back to cached read if force failed.
                 if (forceRefresh)
                 {
                     var cachedRes = await client.GetQuotaAsync(acc.Id, refresh: false, ct).ConfigureAwait(false);
@@ -301,6 +364,7 @@ public sealed class QuotaMonitorService : IDisposable
 
     private void OnConnected(ServerStatus server)
     {
+        lastErrorMessage = null;
         Publish(current with
         {
             State = ConnectionState.Connected,
@@ -386,6 +450,7 @@ public sealed class QuotaMonitorService : IDisposable
         }
         client.Dispose();
         refreshGate.Dispose();
+        switchGate.Dispose();
         cts.Dispose();
     }
 }

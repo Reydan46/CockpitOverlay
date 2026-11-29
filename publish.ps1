@@ -1,5 +1,5 @@
-﻿# Сборка релиза CockpitOverlay: единый CockpitOverlay.exe (нужен .NET 9 Desktop Runtime)
-# и README.md, упакованные в publish\CockpitOverlay-<версия>.zip.
+# Release packaging for CockpitOverlay: single-file CockpitOverlay.exe (.NET 9 Desktop Runtime required)
+# and README.md packed into publish\CockpitOverlay-<version>.zip.
 #   powershell -ExecutionPolicy Bypass -File publish.ps1
 param(
     [string]$ConfigFile = "",
@@ -18,7 +18,7 @@ $stage = Join-Path $publishRoot "CockpitOverlay-$version"
 $zip = "$stage.zip"
 
 if (Get-Process CockpitOverlay -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$publishRoot*" }) {
-    throw "Закройте CockpitOverlay, запущенный из $publishRoot"
+    throw "Close CockpitOverlay running from $publishRoot first."
 }
 
 if (Test-Path $stage) {
@@ -35,13 +35,13 @@ if ($NoAudit) {
 
 & dotnet publish @publishArgs
 if ($LASTEXITCODE -ne 0) {
-    throw "dotnet publish завершился с кодом $LASTEXITCODE"
+    throw "dotnet publish exited with code $LASTEXITCODE"
 }
 
-# Отладочные данные уже встроены в exe (DebugType=embedded), лишние файлы удаляем
+# Debug symbols are embedded in exe (DebugType=embedded), remove extra files
 Get-ChildItem $stage -Exclude CockpitOverlay.exe | Remove-Item -Recurse -Force
 
-# README — UTF-8 без BOM с CRLF
+# README - UTF-8 without BOM with CRLF
 $readmeText = (Get-Content "$root\README.md" -Raw -Encoding UTF8) -replace "`r?`n", "`r`n"
 [IO.File]::WriteAllText("$stage\README.md", $readmeText, (New-Object Text.UTF8Encoding $false))
 
@@ -53,4 +53,4 @@ if (Test-Path $zip) {
 Compress-Archive -Path "$stage\*" -DestinationPath $zip
 
 $sizeKb = (Get-Item "$stage\CockpitOverlay.exe").Length / 1KB
-"Готово: $zip (CockpitOverlay.exe {0:0} КБ)" -f $sizeKb
+"Done: $zip (CockpitOverlay.exe {0:0} KB)" -f $sizeKb

@@ -66,15 +66,32 @@ public sealed class CockpitWsClient : IDisposable
         bool refresh,
         CancellationToken ct = default)
     {
-        var server = currentServer ?? throw new InvalidOperationException("Нет подключения к Cockpit Tools");
-        if (string.IsNullOrWhiteSpace(server.AuthToken))
-            throw new UnauthorizedAccessException("Отсутствует auth_token в server.json");
-
+        var server = RequireServerWithAuth();
         var reqId = Guid.NewGuid().ToString("N");
-        var json = CockpitProtocol.BuildAutomationQuotaRequest(reqId, server.AuthToken, accountId, refresh);
+        var json = CockpitProtocol.BuildAutomationQuotaRequest(reqId, server.AuthToken!, accountId, refresh);
         var timeout = refresh ? TimeSpan.FromSeconds(45) : TimeSpan.FromSeconds(10);
         var payload = await SendRequestAsync(reqId, json, timeout, ct).ConfigureAwait(false);
         return CockpitProtocol.ParseAutomationQuotaResponse(payload);
+    }
+
+    public async Task<AutomationSwitchResult> SwitchAccountAsync(
+        string accountId,
+        string platform,
+        CancellationToken ct = default)
+    {
+        var server = RequireServerWithAuth();
+        var reqId = Guid.NewGuid().ToString("N");
+        var json = CockpitProtocol.BuildAutomationSwitchRequest(reqId, server.AuthToken!, accountId, platform);
+        var payload = await SendRequestAsync(reqId, json, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        return CockpitProtocol.ParseAutomationSwitchResponse(payload);
+    }
+
+    private ServerStatus RequireServerWithAuth()
+    {
+        var server = currentServer ?? throw new InvalidOperationException("Not connected to Cockpit Tools");
+        if (string.IsNullOrWhiteSpace(server.AuthToken))
+            throw new UnauthorizedAccessException("Missing auth_token in server.json");
+        return server;
     }
 
     private async Task<JsonElement> SendRequestAsync(
@@ -85,11 +102,11 @@ public sealed class CockpitWsClient : IDisposable
     {
         var ws = socket;
         if (ws is null || ws.State != WebSocketState.Open)
-            throw new InvalidOperationException("Нет активного WebSocket-соединения");
+            throw new InvalidOperationException("No active WebSocket connection");
 
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.TryAdd(requestId, tcs))
-            throw new InvalidOperationException("Конфликт request_id");
+            throw new InvalidOperationException("Duplicate request_id");
 
         try
         {
@@ -113,7 +130,7 @@ public sealed class CockpitWsClient : IDisposable
         try
         {
             if (ws.State != WebSocketState.Open)
-                throw new InvalidOperationException("Соединение закрыто");
+                throw new InvalidOperationException("Connection closed");
             await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
         }
         finally
@@ -132,7 +149,7 @@ public sealed class CockpitWsClient : IDisposable
             var discovered = ServerDiscovery.Discover(getOverrideDir());
             if (discovered is null)
             {
-                Disconnected?.Invoke(ConnectionState.Disconnected, "Cockpit Tools не запущен");
+                Disconnected?.Invoke(ConnectionState.Disconnected, "Cockpit Tools is not running");
                 await DelayReconnectAsync(failCount++, lifetimeCts.Token).ConfigureAwait(false);
                 continue;
             }
@@ -142,14 +159,14 @@ public sealed class CockpitWsClient : IDisposable
             {
                 Disconnected?.Invoke(
                     ConnectionState.IncompatibleVersion,
-                    $"Несовместимая версия Automation API ({server.AutomationVersion})");
+                    $"Incompatible Automation API version ({server.AutomationVersion})");
                 await DelayReconnectAsync(failCount++, lifetimeCts.Token).ConfigureAwait(false);
                 continue;
             }
 
             if (string.IsNullOrWhiteSpace(server.AuthToken))
             {
-                Disconnected?.Invoke(ConnectionState.Unauthorized, "В server.json отсутствует auth_token");
+                Disconnected?.Invoke(ConnectionState.Unauthorized, "Missing auth_token in server.json");
                 await DelayReconnectAsync(failCount++, lifetimeCts.Token).ConfigureAwait(false);
                 continue;
             }
@@ -182,11 +199,11 @@ public sealed class CockpitWsClient : IDisposable
             }
             catch (Exception ex)
             {
-                Disconnected?.Invoke(ConnectionState.Disconnected, $"Нет связи: {ex.Message}");
+                Disconnected?.Invoke(ConnectionState.Disconnected, $"Connection lost: {ex.Message}");
             }
             finally
             {
-                RejectAllPending("Соединение с Cockpit Tools закрыто");
+                RejectAllPending("Cockpit Tools connection closed");
                 socket = null;
                 currentServer = null;
                 ws.Dispose();
@@ -197,7 +214,7 @@ public sealed class CockpitWsClient : IDisposable
 
             if (!forceReconnect)
             {
-                Disconnected?.Invoke(ConnectionState.Disconnected, "Переподключение к Cockpit Tools…");
+                Disconnected?.Invoke(ConnectionState.Disconnected, "Reconnecting to Cockpit Tools…");
                 await DelayReconnectAsync(failCount++, lifetimeCts.Token).ConfigureAwait(false);
             }
         }
@@ -256,7 +273,7 @@ public sealed class CockpitWsClient : IDisposable
 
                 case WsEventKind.ErrorResponse:
                     if (!string.IsNullOrEmpty(env.RequestId) && pending.TryRemove(env.RequestId, out var errTcs))
-                        errTcs.TrySetException(new InvalidOperationException(env.Error ?? "Ошибка WebSocket"));
+                        errTcs.TrySetException(new InvalidOperationException(env.Error ?? "WebSocket error"));
                     break;
 
                 case WsEventKind.DataChanged:

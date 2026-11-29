@@ -50,10 +50,10 @@ public static class ResetTimeFormatter
 
         var delta = resetAt.Value - now;
         if (delta <= TimeSpan.Zero)
-            return "сброс";
+            return "reset";
 
         if (delta.TotalSeconds < 60)
-            return "<1м";
+            return "<1m";
 
         var totalMinutes = (int)Math.Ceiling(delta.TotalMinutes);
         var days = totalMinutes / (24 * 60);
@@ -61,20 +61,20 @@ public static class ResetTimeFormatter
         var minutes = totalMinutes % 60;
 
         if (days > 0)
-            return hours > 0 ? $"{days}д{hours}ч" : $"{days}д";
+            return hours > 0 ? $"{days}d{hours}h" : $"{days}d";
 
         if (hours > 0)
-            return minutes > 0 ? $"{hours}ч{minutes}м" : $"{hours}ч";
+            return minutes > 0 ? $"{hours}h{minutes}m" : $"{hours}h";
 
-        return $"{Math.Max(1, minutes)}м";
+        return $"{Math.Max(1, minutes)}m";
     }
 
     public static string FormatLocalTimeTooltip(DateTimeOffset? resetAt)
     {
         if (resetAt is null)
-            return "Время сброса неизвестно";
+            return "Reset time unknown";
 
         var local = resetAt.Value.ToLocalTime();
-        return $"Сброс: {local:dd.MM HH:mm}";
+        return $"Reset: {local.ToString("MMM dd HH:mm", CultureInfo.InvariantCulture)}";
     }
 }

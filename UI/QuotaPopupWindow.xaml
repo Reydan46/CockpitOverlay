@@ -21,7 +21,7 @@
         <Color x:Key="BorderColor">#FF2B303C</Color>
         <Color x:Key="ActiveBorderColor">#FF3A4B76</Color>
         <Color x:Key="TextColor">#FFE7E9EE</Color>
-        <Color x:Key="MutedColor">#FF8A92A6</Color>
+        <Color x:Key="MutedColor">#FF9AA3B8</Color>
         <Color x:Key="AccentColor">#FF6E8BFF</Color>
 
         <SolidColorBrush x:Key="BgBrush" Color="{StaticResource BgColor}" />
@@ -64,6 +64,45 @@
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="b" Property="Opacity" Value="0.4" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SwitchBtnStyle" TargetType="Button">
+            <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+            <Setter Property="Background" Value="#226E8BFF" />
+            <Setter Property="BorderBrush" Value="#446E8BFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="7,2" />
+            <Setter Property="FontSize" Value="10.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="b"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="5"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="b" Property="Background" Value="#3D6E8BFF" />
+                                <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                                <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="b" Property="Opacity" Value="0.75" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="b" Property="Opacity" Value="0.45" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -120,10 +159,10 @@
         <DataTemplate x:Key="QuotaWindowTemplate">
             <Grid Margin="0,4,0,0" ToolTip="{Binding Tooltip}">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="52" />
+                    <ColumnDefinition Width="46" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="38" />
-                    <ColumnDefinition Width="52" />
+                    <ColumnDefinition Width="54" />
                 </Grid.ColumnDefinitions>
                 <TextBlock Grid.Column="0"
                            Text="{Binding Label}"
@@ -164,6 +203,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0"
                                    Text="{Binding Email}"
@@ -171,6 +211,7 @@
                                    FontWeight="SemiBold"
                                    Foreground="{StaticResource TextBrush}"
                                    TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"
                                    ToolTip="{Binding Email}" />
                         <Border Grid.Column="1"
                                 Visibility="{Binding BadgeVisibility}"
@@ -184,6 +225,16 @@
                                        FontWeight="SemiBold"
                                        Foreground="{Binding BadgeForeground}" />
                         </Border>
+                        <Button Grid.Column="2"
+                                Visibility="{Binding SwitchVisibility}"
+                                IsEnabled="{Binding CanSwitch}"
+                                Content="{Binding SwitchText}"
+                                Tag="{Binding AccountId}"
+                                Style="{StaticResource SwitchBtnStyle}"
+                                Margin="6,0,0,0"
+                                VerticalAlignment="Center"
+                                ToolTip="Switch to this account in Cockpit Tools"
+                                Click="SwitchAccountButton_Click" />
                     </Grid>
                     <ItemsControl ItemsSource="{Binding Rows}"
                                   ItemTemplate="{StaticResource QuotaWindowTemplate}"
@@ -194,7 +245,7 @@
         </DataTemplate>
     </Window.Resources>
 
-    <Border Width="344"
+    <Border Width="356"
             Background="{StaticResource BgBrush}"
             BorderBrush="{StaticResource BorderBrush}"
             BorderThickness="1"
@@ -230,7 +281,7 @@
                 <Button x:Name="RefreshButton"
                         Grid.Column="2"
                         Style="{StaticResource RefreshBtnStyle}"
-                        ToolTip="Обновить квоты сейчас"
+                        ToolTip="Refresh quotas now"
                         Click="RefreshButton_Click">
                     <TextBlock Text="↻" FontSize="14" Margin="0,-1,0,0" />
                 </Button>
@@ -300,7 +351,7 @@
                                 Padding="6,1"
                                 Margin="6,0,0,0"
                                 VerticalAlignment="Center">
-                            <TextBlock Text="Активный"
+                            <TextBlock Text="Active"
                                        FontSize="10.5"
                                        FontWeight="SemiBold"
                                        Foreground="#FF4ADE80" />
@@ -340,6 +391,7 @@
             <TextBlock x:Name="FooterText"
                        FontSize="11"
                        Foreground="{StaticResource MutedBrush}"
+                       TextTrimming="CharacterEllipsis"
                        Margin="2,6,0,0" />
         </StackPanel>
     </Border>
