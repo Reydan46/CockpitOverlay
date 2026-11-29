@@ -1,0 +1,37 @@
+# Сборка и публикация
+bin/
+obj/
+publish/
+out/
+artifacts/
+
+# Visual Studio / JetBrains / редакторы
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.idea/
+*.swp
+*~
+
+# VS Code (храним только общую конфигурацию запуска и задач)
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+
+# Тесты и покрытие
+TestResults/
+*.trx
+coverage*/
+
+# Системные файлы
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Локальные конфиги и логи работы
+cockpit-overlay.json
+*-error.log
+*.log

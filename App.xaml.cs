@@ -1,0 +1,274 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Windows;
+using System.Windows.Threading;
+using CockpitOverlay.Core;
+using CockpitOverlay.Native;
+using CockpitOverlay.UI;
+using CockpitOverlay.Widget;
+
+namespace CockpitOverlay;
+
+public partial class App : Application
+{
+    private const string InstanceName = "CockpitOverlay.SingleInstance";
+
+    private Mutex? mutex;
+    private EventWaitHandle? wakeEvent;
+    private OverlayConfig config = new();
+    private string configPath = string.Empty;
+    private QuotaMonitorService? monitor;
+    private TaskbarWidget? widget;
+    private QuotaPopupWindow? popup;
+    private TrayIcon? tray;
+
+    private DispatcherTimer? openHoverTimer;
+    private DispatcherTimer? closeHoverTimer;
+    private DispatcherTimer? uiTickTimer;
+    private bool autostartEnabled;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        mutex = new Mutex(true, InstanceName, out bool isFirst);
+        if (!isFirst)
+        {
+            try { EventWaitHandle.OpenExisting(InstanceName + ".Wake").Set(); } catch { }
+            Shutdown();
+            return;
+        }
+
+        wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName + ".Wake");
+        new Thread(() =>
+        {
+            while (wakeEvent.WaitOne())
+                Dispatcher.BeginInvoke(() => TogglePopupFromTrayOrWidget());
+        })
+        { IsBackground = true }.Start();
+
+        DispatcherUnhandledException += (_, ex) =>
+        {
+            try
+            {
+                File.AppendAllText(
+                    Path.Combine(AppContext.BaseDirectory, "cockpit-overlay-error.log"),
+                    $"{DateTime.Now:s} {ex.Exception}\n\n");
+            }
+            catch { }
+
+            MessageBox.Show(ex.Exception.Message, "CockpitOverlay: ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            ex.Handled = true;
+        };
+
+        configPath = Path.Combine(AppContext.BaseDirectory, "cockpit-overlay.json");
+        config = OverlayConfig.Load(configPath);
+        autostartEnabled = OverlayConfig.IsAutostartEnabled();
+
+        monitor = new QuotaMonitorService(() => config.CockpitDataDir, () => config.PollIntervalSeconds);
+        monitor.SnapshotChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
+        monitor.RefreshingChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
+
+        popup = new QuotaPopupWindow();
+        popup.RefreshRequested += () => _ = monitor.RefreshAsync(forceRefresh: true);
+        popup.MouseEnter += (_, _) => closeHoverTimer?.Stop();
+        popup.MouseLeave += (_, _) => ScheduleClosePopup();
+
+        openHoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        openHoverTimer.Tick += (_, _) =>
+        {
+            openHoverTimer.Stop();
+            ShowPopup();
+        };
+
+        closeHoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+        closeHoverTimer.Tick += (_, _) =>
+        {
+            closeHoverTimer.Stop();
+            if (!IsCursorOverWidgetOrPopup())
+                HidePopup();
+        };
+
+        // Re-render countdowns (e.g. "2ч15м" -> "2ч14м") smoothly every 30s without querying API.
+        uiTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        uiTickTimer.Tick += (_, _) => RefreshViews();
+        uiTickTimer.Start();
+
+        tray = new TrayIcon();
+        tray.TogglePopup += TogglePopupFromTrayOrWidget;
+        tray.ForceRefresh += () => _ = monitor.RefreshAsync(forceRefresh: true);
+        tray.ToggleWidget += () =>
+        {
+            config.WidgetEnabled = widget is null;
+            config.Save(configPath);
+            SetWidget(config.WidgetEnabled);
+        };
+        tray.TogglePin += () =>
+        {
+            config.WidgetPinned = !config.WidgetPinned;
+            config.Save(configPath);
+            if (widget is not null)
+                widget.Pinned = config.WidgetPinned;
+            RefreshViews();
+        };
+        tray.ToggleAutostart += () =>
+        {
+            var next = !autostartEnabled;
+            if (OverlayConfig.SetAutostart(next))
+                autostartEnabled = next;
+            RefreshViews();
+        };
+        tray.Exit += Quit;
+
+        SetWidget(config.WidgetEnabled);
+        RefreshViews();
+        monitor.Start();
+    }
+
+    private void SetWidget(bool enabled)
+    {
+        if (enabled && widget is null)
+        {
+            widget = new TaskbarWidget
+            {
+                Offset = config.WidgetOffset,
+                Pinned = config.WidgetPinned,
+            };
+            widget.Moved += () =>
+            {
+                if (widget is null) return;
+                config.WidgetOffset = widget.Offset;
+                config.Save(configPath);
+            };
+            widget.Clicked += () =>
+            {
+                openHoverTimer?.Stop();
+                if (popup is not null && popup.IsVisible)
+                    HidePopup();
+                else
+                    ShowPopup();
+            };
+            widget.RightClicked += () =>
+            {
+                openHoverTimer?.Stop();
+                HidePopup();
+                tray?.ShowMenu();
+            };
+            widget.HoverEntered += () =>
+            {
+                closeHoverTimer?.Stop();
+                if (popup is not null && !popup.IsVisible)
+                    openHoverTimer?.Start();
+            };
+            widget.HoverLeft += () =>
+            {
+                openHoverTimer?.Stop();
+                ScheduleClosePopup();
+            };
+        }
+        else if (!enabled && widget is not null)
+        {
+            openHoverTimer?.Stop();
+            HidePopup();
+            widget.Dispose();
+            widget = null;
+        }
+
+        RefreshViews();
+    }
+
+    private void TogglePopupFromTrayOrWidget()
+    {
+        if (popup is null) return;
+        if (popup.IsVisible)
+            HidePopup();
+        else
+            ShowPopup();
+    }
+
+    private void ShowPopup()
+    {
+        if (popup is null || monitor is null) return;
+
+        popup.UpdateView(monitor.Current, monitor.IsRefreshing);
+
+        if (widget is not null && widget.Visible)
+        {
+            popup.PositionAbove(widget.ScreenRect, widget.CurrentScale);
+        }
+        else
+        {
+            Win32.GetCursorPos(out var pt);
+            var rect = new Win32.RECT { Left = pt.X - 10, Top = pt.Y - 10, Right = pt.X + 10, Bottom = pt.Y + 10 };
+            popup.PositionAbove(rect, 1.0);
+        }
+
+        if (!popup.IsVisible)
+            popup.Show();
+    }
+
+    private void HidePopup()
+    {
+        closeHoverTimer?.Stop();
+        if (popup is not null && popup.IsVisible)
+            popup.Hide();
+    }
+
+    private void ScheduleClosePopup()
+    {
+        if (popup is null || !popup.IsVisible) return;
+        closeHoverTimer?.Stop();
+        closeHoverTimer?.Start();
+    }
+
+    private bool IsCursorOverWidgetOrPopup()
+    {
+        if (!Win32.GetCursorPos(out var pt))
+            return false;
+
+        if (widget is not null && widget.Visible && widget.ScreenRect.Contains(pt.X, pt.Y))
+            return true;
+
+        return popup is not null && popup.IsScreenPointInside(pt.X, pt.Y);
+    }
+
+    private void RefreshViews()
+    {
+        if (monitor is null) return;
+        var snap = monitor.Current;
+
+        widget?.Update(snap);
+        if (popup is not null && popup.IsVisible)
+            popup.UpdateView(snap, monitor.IsRefreshing);
+
+        tray?.UpdateState(snap, monitor.IsRefreshing, widget is not null, config.WidgetPinned, autostartEnabled);
+    }
+
+    private void Quit()
+    {
+        openHoverTimer?.Stop();
+        closeHoverTimer?.Stop();
+        uiTickTimer?.Stop();
+
+        widget?.Dispose();
+        widget = null;
+        tray?.Dispose();
+        tray = null;
+        popup?.Close();
+        popup = null;
+        monitor?.Dispose();
+        monitor = null;
+        Shutdown();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        widget?.Dispose();
+        tray?.Dispose();
+        monitor?.Dispose();
+        wakeEvent?.Dispose();
+        mutex?.Dispose();
+        base.OnExit(e);
+    }
+}

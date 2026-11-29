@@ -1,0 +1,112 @@
+using System;
+using System.IO;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Win32;
+
+namespace CockpitOverlay.Core;
+
+/// <summary>
+/// Persistent user settings stored in cockpit-overlay.json alongside the executable.
+/// </summary>
+public sealed class OverlayConfig
+{
+    public const int MinPollIntervalSeconds = 5;
+    public const int MaxPollIntervalSeconds = 600;
+    public const int DefaultPollIntervalSeconds = 30;
+    private const string StartupRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string StartupValueName = "CockpitOverlay";
+
+    public bool WidgetEnabled { get; set; } = true;
+    public int WidgetOffset { get; set; } = 0;
+    public bool WidgetPinned { get; set; } = false;
+    public int PollIntervalSeconds { get; set; } = DefaultPollIntervalSeconds;
+    public string? CockpitDataDir { get; set; } = null;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public static OverlayConfig Load(string path)
+    {
+        if (!File.Exists(path))
+        {
+            var created = new OverlayConfig();
+            created.Save(path);
+            return created;
+        }
+
+        try
+        {
+            var raw = File.ReadAllText(path);
+            var cfg = JsonSerializer.Deserialize<OverlayConfig>(raw, JsonOptions) ?? new OverlayConfig();
+            cfg.Normalize();
+            return cfg;
+        }
+        catch
+        {
+            return new OverlayConfig();
+        }
+    }
+
+    public void Normalize()
+    {
+        if (WidgetOffset < 0) WidgetOffset = 0;
+        PollIntervalSeconds = Math.Clamp(PollIntervalSeconds, MinPollIntervalSeconds, MaxPollIntervalSeconds);
+        CockpitDataDir = string.IsNullOrWhiteSpace(CockpitDataDir) ? null : CockpitDataDir.Trim();
+    }
+
+    public void Save(string path)
+    {
+        Normalize();
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+        File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOptions));
+    }
+
+    public static bool IsAutostartEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(StartupRegistryPath, writable: false);
+            return key?.GetValue(StartupValueName) is string value && !string.IsNullOrWhiteSpace(value);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool SetAutostart(bool enabled, string? executablePath = null)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(StartupRegistryPath);
+            if (key is null) return false;
+
+            if (!enabled)
+            {
+                key.DeleteValue(StartupValueName, throwOnMissingValue: false);
+                return true;
+            }
+
+            var exe = executablePath ?? Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exe)) return false;
+
+            key.SetValue(StartupValueName, $"\"{exe}\"");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}
