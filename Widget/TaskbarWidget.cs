@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
@@ -12,15 +14,15 @@ using Microsoft.Win32;
 namespace CockpitOverlay.Widget;
 
 /// <summary>
-/// Two-column taskbar overlay hosted inside Shell_TrayWnd (with topmost fallback) showing 5h &amp; Week quotas.
-/// Hosting as WS_CHILD inside Shell_TrayWnd prevents any z-order flicker when clicking the taskbar,
-/// while HWND_TOP + MA_NOACTIVATE + deferred drag capture ensure reliable hover and LMB/RMB clicks.
+/// Two-column taskbar overlay hosted inside Shell_TrayWnd or Shell_SecondaryTrayWnd (with topmost fallback)
+/// showing 5h &amp; Week quotas. Supports multiple simultaneous instances across monitors.
 /// </summary>
 public sealed class TaskbarWidget : IDisposable
 {
     private const string ClassName = "CockpitOverlayTaskbarWidget";
     private static Win32.WndProc? proc;
-    private static TaskbarWidget? instance;
+    private static bool classRegistered;
+    private static readonly Dictionary<IntPtr, TaskbarWidget> Instances = new();
 
     private IntPtr hwnd;
     private IntPtr taskbar;
@@ -37,6 +39,8 @@ public sealed class TaskbarWidget : IDisposable
 
     private readonly DispatcherTimer attachTimer;
 
+    public string DeviceName { get; }
+    public bool IsPrimary { get; private set; }
     public bool Dragging { get; private set; }
     public bool Pinned { get; set; }
     public bool ColorLevels { get; set; } = true;
@@ -52,8 +56,37 @@ public sealed class TaskbarWidget : IDisposable
     public event Action? HoverEntered;
     public event Action? HoverLeft;
 
-    public TaskbarWidget()
+    public TaskbarWidget(TaskbarTarget target)
     {
+        DeviceName = target.DeviceName;
+        IsPrimary = target.IsPrimary;
+        taskbar = target.TaskbarHwnd;
+
+        EnsureClassRegistered();
+        Attach();
+
+        attachTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        attachTimer.Tick += (_, _) =>
+        {
+            if (taskbar == IntPtr.Zero || !Win32.IsWindow(taskbar) || hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd))
+            {
+                var found = TaskbarDiscovery.GetTaskbars()
+                    .FirstOrDefault(t => string.Equals(t.DeviceName, DeviceName, StringComparison.OrdinalIgnoreCase));
+                if (found is not null)
+                {
+                    taskbar = found.TaskbarHwnd;
+                    IsPrimary = found.IsPrimary;
+                    Attach();
+                }
+            }
+            Render();
+        };
+        attachTimer.Start();
+    }
+
+    private static void EnsureClassRegistered()
+    {
+        if (classRegistered) return;
         proc ??= WndProcImpl;
         var wc = new Win32.WNDCLASSEX
         {
@@ -64,17 +97,21 @@ public sealed class TaskbarWidget : IDisposable
             hCursor = Win32.LoadCursor(IntPtr.Zero, Win32.IDC_HAND),
         };
         Win32.RegisterClassEx(ref wc);
-        instance = this;
-        Attach();
+        classRegistered = true;
+    }
 
-        attachTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        attachTimer.Tick += (_, _) =>
+    public void UpdateTarget(TaskbarTarget target)
+    {
+        IsPrimary = target.IsPrimary;
+        if (taskbar != target.TaskbarHwnd || !Win32.IsWindow(taskbar) || hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd))
         {
-            if (!Win32.IsWindow(taskbar))
-                Attach();
+            taskbar = target.TaskbarHwnd;
+            Attach();
+        }
+        else
+        {
             Render();
-        };
-        attachTimer.Start();
+        }
     }
 
     public bool Visible
@@ -101,9 +138,20 @@ public sealed class TaskbarWidget : IDisposable
     private void Attach()
     {
         if (hwnd != IntPtr.Zero)
+        {
+            Instances.Remove(hwnd);
             Win32.DestroyWindow(hwnd);
+            hwnd = IntPtr.Zero;
+        }
 
-        taskbar = Win32.FindWindow("Shell_TrayWnd", null);
+        if (taskbar == IntPtr.Zero || !Win32.IsWindow(taskbar))
+        {
+            if (IsPrimary)
+                taskbar = Win32.FindWindow("Shell_TrayWnd", null);
+            else
+                return;
+        }
+
         hwnd = Win32.CreateWindowEx(
             Win32.WS_EX_LAYERED | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE,
             ClassName,
@@ -111,6 +159,11 @@ public sealed class TaskbarWidget : IDisposable
             Win32.WS_POPUP,
             0, 0, 10, 10,
             IntPtr.Zero, IntPtr.Zero, Win32.GetModuleHandle(null), IntPtr.Zero);
+
+        if (hwnd == IntPtr.Zero)
+            return;
+
+        Instances[hwnd] = this;
 
         child = false;
         if (taskbar != IntPtr.Zero)
@@ -140,10 +193,21 @@ public sealed class TaskbarWidget : IDisposable
             return (0, 0, w, (int)(40 * s));
 
         int h = Math.Min(tb.Height, (int)(48 * s));
-        var tray = Win32.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-        int right = tray != IntPtr.Zero && Win32.GetWindowRect(tray, out var tr)
-            ? tr.Left
-            : tb.Right - (int)(300 * s);
+        int right;
+        if (IsPrimary)
+        {
+            var tray = Win32.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+            right = tray != IntPtr.Zero && Win32.GetWindowRect(tray, out var tr)
+                ? tr.Left
+                : tb.Right - (int)(300 * s);
+        }
+        else
+        {
+            var clock = Win32.FindWindowEx(taskbar, IntPtr.Zero, "ClockButton", null);
+            right = clock != IntPtr.Zero && Win32.GetWindowRect(clock, out var cr) && cr.Left > tb.Left && cr.Left < tb.Right
+                ? cr.Left
+                : tb.Right - (int)(84 * s);
+        }
 
         trayLeft = right;
         barLeft = tb.Left;
@@ -576,7 +640,7 @@ public sealed class TaskbarWidget : IDisposable
 
     private static IntPtr WndProcImpl(IntPtr h, uint msg, IntPtr w, IntPtr l)
     {
-        var self = instance;
+        Instances.TryGetValue(h, out var self);
         switch (msg)
         {
             case Win32.WM_MOUSEACTIVATE:
@@ -639,8 +703,10 @@ public sealed class TaskbarWidget : IDisposable
     {
         attachTimer.Stop();
         if (hwnd != IntPtr.Zero)
+        {
+            Instances.Remove(hwnd);
             Win32.DestroyWindow(hwnd);
+        }
         hwnd = IntPtr.Zero;
-        instance = null;
     }
 }

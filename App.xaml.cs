@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -7,6 +9,7 @@ using CockpitOverlay.Core;
 using CockpitOverlay.Native;
 using CockpitOverlay.UI;
 using CockpitOverlay.Widget;
+using Microsoft.Win32;
 
 namespace CockpitOverlay;
 
@@ -20,7 +23,8 @@ public partial class App : Application
     private string configPath = string.Empty;
     private QuotaMonitorService? monitor;
     private ActiveSessionContextMonitor? contextMonitor;
-    private TaskbarWidget? widget;
+    private readonly Dictionary<string, TaskbarWidget> widgets = new(StringComparer.OrdinalIgnoreCase);
+    private TaskbarWidget? hoverWidget;
     private QuotaPopupWindow? popup;
     private TokenUsageWindow? tokenWindow;
     private readonly TokenUsageScanner tokenScanner = new();
@@ -29,6 +33,7 @@ public partial class App : Application
     private DispatcherTimer? openHoverTimer;
     private DispatcherTimer? closeHoverTimer;
     private DispatcherTimer? uiTickTimer;
+    private DispatcherTimer? displaySyncTimer;
     private bool autostartEnabled;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -94,7 +99,7 @@ public partial class App : Application
         {
             openHoverTimer.Stop();
             if (tray?.IsMenuOpen == true) return;
-            ShowPopup();
+            ShowPopup(hoverWidget);
         };
 
         closeHoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
@@ -109,38 +114,60 @@ public partial class App : Application
         uiTickTimer.Tick += (_, _) => RefreshViews();
         uiTickTimer.Start();
 
+        displaySyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        displaySyncTimer.Tick += (_, _) => SyncWidgets();
+        displaySyncTimer.Start();
+
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
         tray = new TrayIcon();
         tray.TogglePopup += TogglePopupFromTrayOrWidget;
         tray.OpenTokenUsage += OpenTokenUsageDashboard;
         tray.ForceRefresh += () => _ = monitor.RefreshAsync(forceRefresh: true);
         tray.ToggleWidget += () =>
         {
-            config.WidgetEnabled = widget is null;
+            config.WidgetEnabled = !config.WidgetEnabled;
+            if (config.WidgetEnabled && config.WidgetDisplays is { Count: 0 })
+                config.WidgetDisplays = null;
             config.Save(configPath);
-            SetWidget(config.WidgetEnabled);
+            SyncWidgets();
+            RefreshViews();
+        };
+        tray.DisplayToggled += (deviceName, enabled) =>
+        {
+            var taskbars = TaskbarDiscovery.GetTaskbars();
+            config.SetDisplayEnabled(
+                deviceName,
+                enabled,
+                taskbars.Select(t => (t.DeviceName, t.IsPrimary)));
+            if (enabled && !config.WidgetEnabled)
+                config.WidgetEnabled = true;
+            config.Save(configPath);
+            SyncWidgets();
+            RefreshViews();
         };
         tray.TogglePin += () =>
         {
             config.WidgetPinned = !config.WidgetPinned;
             config.Save(configPath);
-            if (widget is not null)
-                widget.Pinned = config.WidgetPinned;
+            foreach (var w in widgets.Values)
+                w.Pinned = config.WidgetPinned;
             RefreshViews();
         };
         tray.ToggleContextBar += () =>
         {
             config.ContextBar = !config.ContextBar;
             config.Save(configPath);
-            if (widget is not null)
-                widget.ShowContextBar = config.ContextBar;
+            foreach (var w in widgets.Values)
+                w.ShowContextBar = config.ContextBar;
             RefreshViews();
         };
         tray.ToggleColorLevels += () =>
         {
             config.ColorLevels = !config.ColorLevels;
             config.Save(configPath);
-            if (widget is not null)
-                widget.ColorLevels = config.ColorLevels;
+            foreach (var w in widgets.Values)
+                w.ColorLevels = config.ColorLevels;
             RefreshViews();
         };
         tray.ToggleAutostart += () =>
@@ -154,66 +181,134 @@ public partial class App : Application
         {
             openHoverTimer?.Stop();
             HidePopup();
+            RefreshTrayDisplays();
         };
         tray.Exit += Quit;
 
-        SetWidget(config.WidgetEnabled);
+        SyncWidgets();
         RefreshViews();
         monitor.Start();
         contextMonitor.Start();
     }
 
-    private void SetWidget(bool enabled)
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        if (enabled && widget is null)
+        Dispatcher.BeginInvoke(() =>
         {
-            widget = new TaskbarWidget
-            {
-                Offset = config.WidgetOffset,
-                Pinned = config.WidgetPinned,
-                ColorLevels = config.ColorLevels,
-                ShowContextBar = config.ContextBar,
-            };
-            widget.Moved += () =>
-            {
-                if (widget is null) return;
-                config.WidgetOffset = widget.Offset;
-                config.Save(configPath);
-            };
-            widget.Clicked += OpenTokenUsageDashboard;
-            widget.RightMouseDown += () =>
+            SyncWidgets();
+            RefreshViews();
+        });
+    }
+
+    private void RefreshTrayDisplays()
+    {
+        if (tray is null) return;
+        var taskbars = TaskbarDiscovery.GetTaskbars();
+        tray.UpdateDisplays(
+            taskbars,
+            t => config.WidgetEnabled && config.IsDisplayEnabled(t.DeviceName, t.IsPrimary));
+    }
+
+    private void SyncWidgets()
+    {
+        if (!config.WidgetEnabled)
+        {
+            if (widgets.Count > 0)
             {
                 openHoverTimer?.Stop();
                 HidePopup();
-            };
-            widget.RightClicked += () =>
-            {
-                openHoverTimer?.Stop();
-                HidePopup();
-                tray?.ShowMenu();
-            };
-            widget.HoverEntered += () =>
-            {
-                if (tray?.IsMenuOpen == true) return;
-                closeHoverTimer?.Stop();
-                if (popup is not null && !popup.IsVisible)
-                    openHoverTimer?.Start();
-            };
-            widget.HoverLeft += () =>
-            {
-                openHoverTimer?.Stop();
-                ScheduleClosePopup();
-            };
+                foreach (var w in widgets.Values)
+                    w.Dispose();
+                widgets.Clear();
+                hoverWidget = null;
+            }
+            return;
         }
-        else if (!enabled && widget is not null)
+
+        var taskbars = TaskbarDiscovery.GetTaskbars();
+        var activeDevices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var target in taskbars)
+        {
+            if (!config.IsDisplayEnabled(target.DeviceName, target.IsPrimary))
+                continue;
+
+            activeDevices.Add(target.DeviceName);
+            if (widgets.TryGetValue(target.DeviceName, out var existing))
+            {
+                existing.UpdateTarget(target);
+            }
+            else
+            {
+                var created = CreateWidget(target);
+                widgets[target.DeviceName] = created;
+                if (monitor is not null)
+                    created.Update(monitor.Current, contextMonitor?.Current);
+            }
+        }
+
+        var toRemove = widgets.Keys.Where(k => !activeDevices.Contains(k)).ToList();
+        foreach (var key in toRemove)
+        {
+            var w = widgets[key];
+            if (ReferenceEquals(hoverWidget, w))
+            {
+                hoverWidget = null;
+                openHoverTimer?.Stop();
+                HidePopup();
+            }
+            w.Dispose();
+            widgets.Remove(key);
+        }
+    }
+
+    private TaskbarWidget CreateWidget(TaskbarTarget target)
+    {
+        var w = new TaskbarWidget(target)
+        {
+            Offset = config.GetDisplayOffset(target.DeviceName, target.IsPrimary),
+            Pinned = config.WidgetPinned,
+            ColorLevels = config.ColorLevels,
+            ShowContextBar = config.ContextBar,
+        };
+        w.Moved += () =>
+        {
+            config.SetDisplayOffset(w.DeviceName, w.IsPrimary, w.Offset);
+            config.Save(configPath);
+        };
+        w.Clicked += OpenTokenUsageDashboard;
+        w.RightMouseDown += () =>
         {
             openHoverTimer?.Stop();
             HidePopup();
-            widget.Dispose();
-            widget = null;
-        }
-
-        RefreshViews();
+        };
+        w.RightClicked += () =>
+        {
+            openHoverTimer?.Stop();
+            HidePopup();
+            tray?.ShowMenu();
+        };
+        w.HoverEntered += () =>
+        {
+            if (tray?.IsMenuOpen == true) return;
+            hoverWidget = w;
+            closeHoverTimer?.Stop();
+            if (popup is not null)
+            {
+                if (popup.IsVisible)
+                    ShowPopup(w);
+                else
+                    openHoverTimer?.Start();
+            }
+        };
+        w.HoverLeft += () =>
+        {
+            if (ReferenceEquals(hoverWidget, w))
+                hoverWidget = null;
+            openHoverTimer?.Stop();
+            ScheduleClosePopup();
+        };
+        return w;
     }
 
     private void TogglePopupFromTrayOrWidget()
@@ -262,7 +357,7 @@ public partial class App : Application
         win.Focus();
     }
 
-    private void ShowPopup()
+    private void ShowPopup(TaskbarWidget? anchor = null)
     {
         if (popup is null || monitor is null) return;
         if (tray?.IsMenuOpen == true) return;
@@ -276,19 +371,50 @@ public partial class App : Application
             contextMonitor?.Current,
             config.ContextBar);
 
-        if (widget is not null && widget.Visible)
+        var targetWidget = anchor ?? hoverWidget ?? FindWidgetForCursorOrPrimary();
+        Win32.RECT anchorRect;
+        double anchorScale;
+
+        if (targetWidget is not null && targetWidget.Visible)
         {
-            popup.PositionAbove(widget.ScreenRect, widget.CurrentScale);
+            anchorRect = targetWidget.ScreenRect;
+            anchorScale = targetWidget.CurrentScale;
         }
         else
         {
             Win32.GetCursorPos(out var pt);
-            var rect = new Win32.RECT { Left = pt.X - 10, Top = pt.Y - 10, Right = pt.X + 10, Bottom = pt.Y + 10 };
-            popup.PositionAbove(rect, 1.0);
+            anchorRect = new Win32.RECT { Left = pt.X - 10, Top = pt.Y - 10, Right = pt.X + 10, Bottom = pt.Y + 10 };
+            anchorScale = 1.0;
         }
 
+        popup.PositionAbove(anchorRect, anchorScale);
+
         if (!popup.IsVisible)
+        {
             popup.Show();
+            popup.PositionAbove(anchorRect, anchorScale);
+        }
+    }
+
+    private TaskbarWidget? FindWidgetForCursorOrPrimary()
+    {
+        if (widgets.Count == 0) return null;
+
+        if (Win32.GetCursorPos(out var pt))
+        {
+            var underCursor = widgets.Values.FirstOrDefault(w => w.Visible && w.ScreenRect.Contains(pt.X, pt.Y));
+            if (underCursor is not null)
+                return underCursor;
+
+            var cursorScreen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(pt.X, pt.Y));
+            var onSameScreen = widgets.Values.FirstOrDefault(w =>
+                w.Visible && string.Equals(w.DeviceName, cursorScreen.DeviceName, StringComparison.OrdinalIgnoreCase));
+            if (onSameScreen is not null)
+                return onSameScreen;
+        }
+
+        return widgets.Values.FirstOrDefault(w => w.Visible && w.IsPrimary)
+            ?? widgets.Values.FirstOrDefault(w => w.Visible);
     }
 
     private void HidePopup()
@@ -310,8 +436,11 @@ public partial class App : Application
         if (!Win32.GetCursorPos(out var pt))
             return false;
 
-        if (widget is not null && widget.Visible && widget.ScreenRect.Contains(pt.X, pt.Y))
-            return true;
+        foreach (var w in widgets.Values)
+        {
+            if (w.Visible && w.ScreenRect.Contains(pt.X, pt.Y))
+                return true;
+        }
 
         return popup is not null && popup.IsScreenPointInside(pt.X, pt.Y);
     }
@@ -322,7 +451,9 @@ public partial class App : Application
         var snap = monitor.Current;
         var ctx = contextMonitor?.Current;
 
-        widget?.Update(snap, ctx);
+        foreach (var w in widgets.Values)
+            w.Update(snap, ctx);
+
         if (popup is not null && popup.IsVisible)
             popup.UpdateView(
                 snap,
@@ -336,21 +467,26 @@ public partial class App : Application
         tray?.UpdateState(
             snap,
             monitor.IsRefreshing,
-            widget is not null,
+            config.WidgetEnabled && widgets.Count > 0,
             config.WidgetPinned,
             config.ContextBar,
             config.ColorLevels,
             autostartEnabled);
+        RefreshTrayDisplays();
     }
 
     private void Quit()
     {
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         openHoverTimer?.Stop();
         closeHoverTimer?.Stop();
         uiTickTimer?.Stop();
+        displaySyncTimer?.Stop();
 
-        widget?.Dispose();
-        widget = null;
+        foreach (var w in widgets.Values)
+            w.Dispose();
+        widgets.Clear();
+        hoverWidget = null;
         tray?.Dispose();
         tray = null;
         tokenWindow?.Close();
@@ -366,7 +502,10 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        widget?.Dispose();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        foreach (var w in widgets.Values)
+            w.Dispose();
+        widgets.Clear();
         tray?.Dispose();
         contextMonitor?.Dispose();
         monitor?.Dispose();

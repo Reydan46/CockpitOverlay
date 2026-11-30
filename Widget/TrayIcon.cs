@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -14,6 +15,7 @@ public sealed class TrayIcon : IDisposable
     private readonly ToolStripMenuItem tokenUsageItem;
     private readonly ToolStripMenuItem refreshItem;
     private readonly ToolStripMenuItem widgetItem;
+    private readonly ToolStripMenuItem displaysItem;
     private readonly ToolStripMenuItem pinItem;
     private readonly ToolStripMenuItem contextBarItem;
     private readonly ToolStripMenuItem colorItem;
@@ -26,6 +28,7 @@ public sealed class TrayIcon : IDisposable
     public event Action? OpenTokenUsage;
     public event Action? ForceRefresh;
     public event Action? ToggleWidget;
+    public event Action<string, bool>? DisplayToggled;
     public event Action? TogglePin;
     public event Action? ToggleContextBar;
     public event Action? ToggleColorLevels;
@@ -52,6 +55,13 @@ public sealed class TrayIcon : IDisposable
         {
             CheckOnClick = false,
         };
+        displaysItem = new ToolStripMenuItem("Displays");
+        if (displaysItem.DropDown is ToolStripDropDownMenu dd)
+        {
+            dd.ShowImageMargin = false;
+            dd.ShowCheckMargin = true;
+            dd.RenderMode = ToolStripRenderMode.System;
+        }
         pinItem = new ToolStripMenuItem("Pin position", null, (_, _) => TogglePin?.Invoke())
         {
             CheckOnClick = false,
@@ -76,6 +86,7 @@ public sealed class TrayIcon : IDisposable
         menu.Items.Add(tokenUsageItem);
         menu.Items.Add(refreshItem);
         menu.Items.Add(widgetItem);
+        menu.Items.Add(displaysItem);
         menu.Items.Add(pinItem);
         menu.Items.Add(contextBarItem);
         menu.Items.Add(colorItem);
@@ -109,6 +120,32 @@ public sealed class TrayIcon : IDisposable
             if (e.Button == MouseButtons.Left)
                 TogglePopup?.Invoke();
         };
+    }
+
+    public void UpdateDisplays(IReadOnlyList<TaskbarTarget> taskbars, Func<TaskbarTarget, bool> isEnabled)
+    {
+        displaysItem.DropDownItems.Clear();
+
+        if (taskbars.Count == 0)
+        {
+            displaysItem.DropDownItems.Add(new ToolStripMenuItem("No taskbars found") { Enabled = false });
+            return;
+        }
+
+        foreach (var tb in taskbars)
+        {
+            bool enabled = isEnabled(tb);
+            string device = tb.DeviceName;
+            var item = new ToolStripMenuItem(tb.DisplayLabel.Replace("&", "&&"), null, (_, _) =>
+            {
+                DisplayToggled?.Invoke(device, !enabled);
+            })
+            {
+                Checked = enabled,
+                CheckOnClick = false,
+            };
+            displaysItem.DropDownItems.Add(item);
+        }
     }
 
     public void UpdateState(

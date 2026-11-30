@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -22,6 +23,8 @@ public sealed class OverlayConfig
 
     public bool WidgetEnabled { get; set; } = true;
     public int WidgetOffset { get; set; } = 0;
+    public List<string>? WidgetDisplays { get; set; } = null;
+    public Dictionary<string, int>? WidgetDisplayOffsets { get; set; } = null;
     public bool WidgetPinned { get; set; } = false;
     public bool ColorLevels { get; set; } = true;
     public bool ContextBar { get; set; } = true;
@@ -67,6 +70,31 @@ public sealed class OverlayConfig
     public void Normalize()
     {
         if (WidgetOffset < 0) WidgetOffset = 0;
+        if (WidgetDisplays is not null)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var cleaned = new List<string>(WidgetDisplays.Count);
+            foreach (var raw in WidgetDisplays)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var trimmed = raw.Trim();
+                if (seen.Add(trimmed))
+                    cleaned.Add(trimmed);
+            }
+            WidgetDisplays = cleaned;
+        }
+
+        if (WidgetDisplayOffsets is not null)
+        {
+            var cleaned = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in WidgetDisplayOffsets)
+            {
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                cleaned[key.Trim()] = Math.Max(0, value);
+            }
+            WidgetDisplayOffsets = cleaned.Count > 0 ? cleaned : null;
+        }
+
         PollIntervalSeconds = Math.Clamp(PollIntervalSeconds, MinPollIntervalSeconds, MaxPollIntervalSeconds);
         if (double.IsNaN(DashboardZoom) || double.IsInfinity(DashboardZoom) || DashboardZoom <= 0)
             DashboardZoom = 1.0;
@@ -77,6 +105,98 @@ public sealed class OverlayConfig
         SwitchPlatform = string.IsNullOrWhiteSpace(SwitchPlatform)
             ? CockpitProtocol.AntigravityIdePlatform
             : SwitchPlatform.Trim();
+    }
+
+    /// <summary>
+    /// Returns whether the taskbar widget should be shown on the given display.
+    /// When <see cref="WidgetDisplays"/> is null (legacy/default), only the primary display is enabled.
+    /// </summary>
+    public bool IsDisplayEnabled(string deviceName, bool isPrimary)
+    {
+        if (WidgetDisplays is null)
+            return isPrimary;
+
+        if (string.IsNullOrWhiteSpace(deviceName))
+            return false;
+
+        foreach (var item in WidgetDisplays)
+        {
+            if (string.Equals(item, deviceName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Enables or disables a specific display. If <see cref="WidgetDisplays"/> was still in default
+    /// (null) mode, it is first materialized from the currently available primary displays.
+    /// </summary>
+    public void SetDisplayEnabled(
+        string deviceName,
+        bool enabled,
+        IEnumerable<(string DeviceName, bool IsPrimary)> availableDisplays)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName))
+            return;
+
+        if (WidgetDisplays is null)
+        {
+            WidgetDisplays = new List<string>();
+            foreach (var (dev, isPrimary) in availableDisplays)
+            {
+                if (isPrimary && !string.IsNullOrWhiteSpace(dev))
+                    WidgetDisplays.Add(dev.Trim());
+            }
+        }
+
+        var trimmed = deviceName.Trim();
+        WidgetDisplays.RemoveAll(d => string.Equals(d, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (enabled)
+            WidgetDisplays.Add(trimmed);
+    }
+
+    /// <summary>
+    /// Returns the horizontal offset (in DIPs from the right anchor) for the given display.
+    /// Falls back to legacy <see cref="WidgetOffset"/> for the primary display.
+    /// </summary>
+    public int GetDisplayOffset(string deviceName, bool isPrimary)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceName) && WidgetDisplayOffsets is not null)
+        {
+            foreach (var (key, value) in WidgetDisplayOffsets)
+            {
+                if (string.Equals(key, deviceName, StringComparison.OrdinalIgnoreCase))
+                    return Math.Max(0, value);
+            }
+        }
+
+        return isPrimary ? Math.Max(0, WidgetOffset) : 0;
+    }
+
+    /// <summary>
+    /// Persists the horizontal offset for the given display (and mirrors primary offset to legacy <see cref="WidgetOffset"/>).
+    /// </summary>
+    public void SetDisplayOffset(string deviceName, bool isPrimary, int offset)
+    {
+        int clamped = Math.Max(0, offset);
+        if (isPrimary)
+            WidgetOffset = clamped;
+
+        if (string.IsNullOrWhiteSpace(deviceName))
+            return;
+
+        WidgetDisplayOffsets ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        string? existingKey = null;
+        foreach (var key in WidgetDisplayOffsets.Keys)
+        {
+            if (string.Equals(key, deviceName, StringComparison.OrdinalIgnoreCase))
+            {
+                existingKey = key;
+                break;
+            }
+        }
+
+        WidgetDisplayOffsets[existingKey ?? deviceName.Trim()] = clamped;
     }
 
     public void Save(string path)

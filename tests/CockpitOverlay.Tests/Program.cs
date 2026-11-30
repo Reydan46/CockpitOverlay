@@ -31,6 +31,7 @@ internal static class Program
         Run("ServerDiscovery: выбор свежего server.json, .data-root и переопределения", TestServerDiscovery);
         Run("CockpitProtocol: сериализация запросов и разбор ответов/событий (включая switch)", TestCockpitProtocol);
         Run("OverlayConfig: загрузка, комментарии, нормализация и switchPlatform", TestOverlayConfig);
+        Run("OverlayConfig: мультимониторность (выбор экранов, совместимость и раздельные сдвиги)", TestOverlayConfigMultiDisplay);
         Run("OverlayConfig: проверка совпадения пути автозапуска", TestAutostartMatching);
         Run("Assets: загрузка многоразмерной иконки Assets/app.ico", TestAppIcon);
         Run("AppVersion: чтение SemVer из Directory.Build.props и отсечение +metadata", TestAppVersion);
@@ -442,6 +443,61 @@ internal static class Program
             AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
             AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
             AssertEqual(reloaded.DashboardZoom, 1.2, "Saved DashboardZoom");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestOverlayConfigMultiDisplay()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "cockpit_overlay_disp_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var displays = new (string DeviceName, bool IsPrimary)[]
+            {
+                (@"\\.\DISPLAY1", true),
+                (@"\\.\DISPLAY2", false),
+            };
+
+            // 1. Legacy/default state (WidgetDisplays == null): only primary is enabled, offset falls back to WidgetOffset
+            var cfg = new OverlayConfig { WidgetOffset = 42 };
+            Assert(cfg.IsDisplayEnabled(@"\\.\DISPLAY1", true), "Primary enabled by default");
+            Assert(!cfg.IsDisplayEnabled(@"\\.\DISPLAY2", false), "Secondary disabled by default");
+            AssertEqual(cfg.GetDisplayOffset(@"\\.\DISPLAY1", true), 42, "Primary offset falls back to legacy WidgetOffset");
+            AssertEqual(cfg.GetDisplayOffset(@"\\.\DISPLAY2", false), 0, "Secondary offset defaults to 0");
+
+            // 2. Enable secondary display -> both enabled
+            cfg.SetDisplayEnabled(@"\\.\DISPLAY2", true, displays);
+            Assert(cfg.IsDisplayEnabled(@"\\.\DISPLAY1", true), "Primary stays enabled when adding secondary");
+            Assert(cfg.IsDisplayEnabled(@"\\.\DISPLAY2", false), "Secondary enabled");
+
+            // 3. Disable primary display -> only secondary enabled
+            cfg.SetDisplayEnabled(@"\\.\DISPLAY1", false, displays);
+            Assert(!cfg.IsDisplayEnabled(@"\\.\DISPLAY1", true), "Primary disabled");
+            Assert(cfg.IsDisplayEnabled(@"\\.\DISPLAY2", false), "Secondary remains enabled");
+
+            // 4. Per-display offsets + normalization + save/reload
+            cfg.SetDisplayOffset(@"\\.\DISPLAY1", true, 64);
+            cfg.SetDisplayOffset(@"\\.\DISPLAY2", false, 150);
+            AssertEqual(cfg.WidgetOffset, 64, "Primary offset mirrors to legacy WidgetOffset");
+
+            cfg.WidgetDisplays!.Add(@"  \\.\display2  ");
+            cfg.WidgetDisplays.Add("   ");
+            cfg.WidgetDisplayOffsets![@"\\.\DISPLAY3"] = -25;
+
+            var path = Path.Combine(dir, "cockpit-overlay.json");
+            cfg.Save(path);
+
+            var reloaded = OverlayConfig.Load(path);
+            AssertEqual(reloaded.WidgetDisplays?.Count ?? -1, 1, "Deduplicated WidgetDisplays count");
+            Assert(!reloaded.IsDisplayEnabled(@"\\.\DISPLAY1", true), "Reloaded primary disabled");
+            Assert(reloaded.IsDisplayEnabled(@"\\.\DISPLAY2", false), "Reloaded secondary enabled");
+            AssertEqual(reloaded.GetDisplayOffset(@"\\.\DISPLAY1", true), 64, "Reloaded primary offset");
+            AssertEqual(reloaded.GetDisplayOffset(@"\\.\DISPLAY2", false), 150, "Reloaded secondary offset");
+            AssertEqual(reloaded.GetDisplayOffset(@"\\.\DISPLAY3", false), 0, "Negative display offset clamped to 0");
         }
         finally
         {

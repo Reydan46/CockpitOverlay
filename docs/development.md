@@ -29,8 +29,9 @@
   - `QuotaModels.cs` — неизменяемые модели состояния (`OverlaySnapshot`, `AccountQuotaState`, `QuotaWindow`).
   - `QuotaMonitorService.cs` — координация опроса (`PollIntervalSeconds`), дебаунс обновлений по `event.data_changed` (500 мс), реакция на `event.account_switched` и переключение аккаунтов (`SwitchAccountAsync`).
 - `Widget/`:
-  - `TaskbarWidget.cs` — дочернее неактивируемое layered-окно (`WS_CHILD` в `Shell_TrayWnd` на `HWND_TOP`, `MA_NOACTIVATE`, `DrawingVisual` → `RenderTargetBitmap Pbgra32` → `UpdateLayeredWindow`) с двумя колонками и обработкой ховера, ЛКМ, ПКМ и перетаскивания без моргания при клике по панели задач.
-  - `TrayIcon.cs` — иконка в трее и `ContextMenuStrip` (`ShowCheckMargin = true`, `NativeWindow`-якорь для корректного закрытия меню при открытии с виджета).
+  - `TaskbarDiscovery.cs` — перечисление панелей задач (`Shell_TrayWnd` и `Shell_SecondaryTrayWnd`) и сопоставление каждой с `DeviceName` и геометрией монитора.
+  - `TaskbarWidget.cs` — дочернее неактивируемое layered-окно (`WS_CHILD` в `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` на `HWND_TOP`, `MA_NOACTIVATE`, `DrawingVisual` → `RenderTargetBitmap Pbgra32` → `UpdateLayeredWindow`) с поддержкой нескольких экземпляров на разных мониторах, двумя колонками и обработкой ховера, ЛКМ, ПКМ и перетаскивания без моргания при клике по панели задач.
+  - `TrayIcon.cs` — иконка в трее и `ContextMenuStrip` (`ShowCheckMargin = true`, подменю `Displays` с чекбоксами по мониторам, `NativeWindow`-якорь для корректного закрытия меню при открытии с виджета).
 - `UI/`:
   - `QuotaPopupWindow.xaml` / `.xaml.cs` — неактивируемое всплывающее окно (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), позиционируемое над виджетом с учётом рабочей области монитора и DPI.
   - `TokenUsageWindow.xaml` / `.xaml.cs` — компактное двухколоночное окно аналитики расхода токенов с плавной инерционной прокруткой (`CompositionTarget.Rendering`), лентой из 6 KPI-карточек (`Cache Hit %`, `$/ход`), графиком `Линия` / `Стек`, 365-дневной хитмапой, кросс-фильтрацией, раскрытием деталей сессии, сортировкой колонок и пагинацией по 10 строк.

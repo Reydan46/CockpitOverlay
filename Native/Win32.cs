@@ -29,8 +29,10 @@ public static class Win32
     public const int SM_CXDRAG = 68;
     public const int IDC_HAND = 32649;
     public const int IDC_SIZEWE = 32644;
+    public const uint SWP_NOSIZE = 0x1;
     public const uint SWP_NOZORDER = 0x4;
     public const uint SWP_NOACTIVATE = 0x10;
+    public const uint MONITORINFOF_PRIMARY = 1;
     public const int SW_HIDE = 0;
     public const int SW_SHOWNA = 8;
     public const uint ULW_ALPHA = 2;
@@ -74,6 +76,17 @@ public static class Win32
         public RECT rcMonitor;
         public RECT rcWork;
         public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -149,6 +162,12 @@ public static class Win32
 
     [DllImport("user32", CharSet = CharSet.Unicode)]
     public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
+    public static extern bool GetMonitorInfoEx(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
+    [DllImport("user32")]
+    public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
 
     [DllImport("user32", CharSet = CharSet.Unicode)]
     public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder lpClassName, int nMaxCount);

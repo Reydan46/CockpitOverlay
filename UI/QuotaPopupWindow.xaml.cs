@@ -69,6 +69,13 @@ public partial class QuotaPopupWindow : Window
         Win32.MakeNoActivateToolWindow(hwnd);
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (IsVisible && hasAnchor)
+            ApplyPosition();
+    }
+
     public bool IsScreenPointInside(int physicalX, int physicalY)
     {
         if (!IsVisible) return false;
@@ -88,44 +95,51 @@ public partial class QuotaPopupWindow : Window
 
     private void ApplyPosition()
     {
-        var source = PresentationSource.FromVisual(this);
-        double scaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? lastAnchorScale;
-        double scaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? lastAnchorScale;
-        if (scaleX <= 0) scaleX = 1.0;
-        if (scaleY <= 0) scaleY = 1.0;
+        double targetScale = lastAnchorScale > 0 ? lastAnchorScale : 1.0;
 
-        double widgetLeft = lastAnchorRect.Left / scaleX;
-        double widgetRight = lastAnchorRect.Right / scaleX;
-        double widgetTop = lastAnchorRect.Top / scaleY;
-        double widgetBottom = lastAnchorRect.Bottom / scaleY;
-
-        double popupW = ActualWidth > 0 ? ActualWidth : 356;
-        double popupH = ActualHeight > 0 ? ActualHeight : 220;
+        double popupWPhys = (ActualWidth > 0 ? ActualWidth : 356) * targetScale;
+        double popupHPhys = (ActualHeight > 0 ? ActualHeight : 220) * targetScale;
 
         var screen = System.Windows.Forms.Screen.FromPoint(
             new System.Drawing.Point(
                 (lastAnchorRect.Left + lastAnchorRect.Right) / 2,
                 (lastAnchorRect.Top + lastAnchorRect.Bottom) / 2));
         var wa = screen.WorkingArea;
-        double waLeft = wa.Left / scaleX;
-        double waTop = wa.Top / scaleY;
-        double waRight = wa.Right / scaleX;
-        double waBottom = wa.Bottom / scaleY;
 
-        const double margin = 8;
-        double left = (widgetLeft + widgetRight) / 2 - popupW / 2;
-        left = Math.Clamp(left, waLeft + margin, Math.Max(waLeft + margin, waRight - popupW - margin));
+        double marginPhys = 8 * targetScale;
+        double leftPhys = (lastAnchorRect.Left + lastAnchorRect.Right) / 2.0 - popupWPhys / 2.0;
+        leftPhys = Math.Clamp(leftPhys, wa.Left + marginPhys, Math.Max(wa.Left + marginPhys, wa.Right - popupWPhys - marginPhys));
 
-        double top = widgetTop - popupH - margin;
-        if (top < waTop + margin)
+        double topPhys = lastAnchorRect.Top - popupHPhys - marginPhys;
+        if (topPhys < wa.Top + marginPhys)
         {
             // Taskbar is likely docked at the top of the monitor: place popup below widget.
-            top = widgetBottom + margin;
+            topPhys = lastAnchorRect.Bottom + marginPhys;
         }
-        top = Math.Clamp(top, waTop + margin, Math.Max(waTop + margin, waBottom - popupH - margin));
+        topPhys = Math.Clamp(topPhys, wa.Top + marginPhys, Math.Max(wa.Top + marginPhys, wa.Bottom - popupHPhys - marginPhys));
 
-        Left = Math.Round(left);
-        Top = Math.Round(top);
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            Win32.SetWindowPos(
+                hwnd,
+                IntPtr.Zero,
+                (int)Math.Round(leftPhys),
+                (int)Math.Round(topPhys),
+                0,
+                0,
+                Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
+            return;
+        }
+
+        var source = PresentationSource.FromVisual(this);
+        double scaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? targetScale;
+        double scaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? targetScale;
+        if (scaleX <= 0) scaleX = targetScale;
+        if (scaleY <= 0) scaleY = targetScale;
+
+        Left = Math.Round(leftPhys / scaleX);
+        Top = Math.Round(topPhys / scaleY);
     }
 
     public void UpdateView(
