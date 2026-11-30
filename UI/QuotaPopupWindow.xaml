@@ -262,6 +262,7 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
@@ -278,8 +279,19 @@
                            Margin="8,0,8,0"
                            TextTrimming="CharacterEllipsis" />
 
-                <Button x:Name="RefreshButton"
+                <Button x:Name="TokensButton"
                         Grid.Column="2"
+                        Height="26"
+                        Padding="9,0"
+                        Margin="0,0,6,0"
+                        Style="{StaticResource SwitchBtnStyle}"
+                        ToolTip="Open session token usage dashboard"
+                        Click="TokensButton_Click">
+                    <TextBlock Text="⚡ Tokens" FontSize="11" VerticalAlignment="Center" />
+                </Button>
+
+                <Button x:Name="RefreshButton"
+                        Grid.Column="3"
                         Style="{StaticResource RefreshBtnStyle}"
                         ToolTip="Refresh quotas now"
                         Click="RefreshButton_Click">

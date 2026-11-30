@@ -48,6 +48,7 @@ public partial class QuotaPopupWindow : Window
     private bool hasAnchor;
 
     public event Action? RefreshRequested;
+    public event Action? OpenTokenUsageRequested;
     public event Action<string>? SwitchAccountRequested;
 
     public QuotaPopupWindow()
@@ -357,6 +358,11 @@ public partial class QuotaPopupWindow : Window
     private void RefreshButton_Click(object sender, RoutedEventArgs e)
     {
         RefreshRequested?.Invoke();
+    }
+
+    private void TokensButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenTokenUsageRequested?.Invoke();
     }
 
     private void SwitchAccountButton_Click(object sender, RoutedEventArgs e)

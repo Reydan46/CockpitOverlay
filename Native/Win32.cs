@@ -22,6 +22,9 @@ public static class Win32
     public const uint WM_MOUSEMOVE = 0x200;
     public const uint WM_MOUSELEAVE = 0x2A3;
     public const uint WM_CAPTURECHANGED = 0x215;
+    public const uint WM_MOUSEACTIVATE = 0x0021;
+    public const int MA_NOACTIVATE = 3;
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
 
     public const int SM_CXDRAG = 68;
     public const int IDC_HAND = 32649;
@@ -62,6 +65,15 @@ public static class Win32
         public int Height => Bottom - Top;
 
         public bool Contains(int x, int y) => x >= Left && x < Right && y >= Top && y < Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -132,6 +144,14 @@ public static class Win32
     [DllImport("user32")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT e);
+    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32", CharSet = CharSet.Unicode)]
+    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder lpClassName, int nMaxCount);
 
     [DllImport("user32", EntryPoint = "GetWindowLongPtrW")]
     public static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int idx);
@@ -154,6 +174,21 @@ public static class Win32
     [DllImport("gdi32")] public static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
     [DllImport("gdi32")] public static extern bool DeleteObject(IntPtr obj);
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    /// <summary>
+    /// Enables Windows 10/11 dark titlebar chrome on a standard top-level window.
+    /// </summary>
+    public static void EnableDarkTitleBar(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        int useDark = 1;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+ / Win11), 19 = older Win10 fallback
+        if (DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int)) != 0)
+            DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
+    }
 
     /// <summary>
     /// Marks a WPF popup HWND as non-activating tool window so hover/click never steals focus or appears in Alt+Tab.

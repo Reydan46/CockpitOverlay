@@ -21,6 +21,8 @@ public partial class App : Application
     private QuotaMonitorService? monitor;
     private TaskbarWidget? widget;
     private QuotaPopupWindow? popup;
+    private TokenUsageWindow? tokenWindow;
+    private readonly TokenUsageScanner tokenScanner = new();
     private TrayIcon? tray;
 
     private DispatcherTimer? openHoverTimer;
@@ -76,6 +78,7 @@ public partial class App : Application
 
         popup = new QuotaPopupWindow();
         popup.RefreshRequested += () => _ = monitor.RefreshAsync(forceRefresh: true);
+        popup.OpenTokenUsageRequested += OpenTokenUsageDashboard;
         popup.SwitchAccountRequested += id => _ = monitor.SwitchAccountAsync(id);
         popup.MouseEnter += (_, _) => closeHoverTimer?.Stop();
         popup.MouseLeave += (_, _) => ScheduleClosePopup();
@@ -102,6 +105,7 @@ public partial class App : Application
 
         tray = new TrayIcon();
         tray.TogglePopup += TogglePopupFromTrayOrWidget;
+        tray.OpenTokenUsage += OpenTokenUsageDashboard;
         tray.ForceRefresh += () => _ = monitor.RefreshAsync(forceRefresh: true);
         tray.ToggleWidget += () =>
         {
@@ -160,14 +164,7 @@ public partial class App : Application
                 config.WidgetOffset = widget.Offset;
                 config.Save(configPath);
             };
-            widget.Clicked += () =>
-            {
-                openHoverTimer?.Stop();
-                if (popup is not null && popup.IsVisible)
-                    HidePopup();
-                else
-                    ShowPopup();
-            };
+            widget.Clicked += OpenTokenUsageDashboard;
             widget.RightMouseDown += () =>
             {
                 openHoverTimer?.Stop();
@@ -210,6 +207,43 @@ public partial class App : Application
             HidePopup();
         else
             ShowPopup();
+    }
+
+    private void OpenTokenUsageDashboard()
+    {
+        openHoverTimer?.Stop();
+        HidePopup();
+
+        if (tokenWindow is not null)
+        {
+            if (tokenWindow.WindowState == WindowState.Minimized)
+                tokenWindow.WindowState = WindowState.Normal;
+            BringWindowToFront(tokenWindow);
+            _ = tokenWindow.RunScanAsync(forceRescan: false);
+            return;
+        }
+
+        tokenWindow = new TokenUsageWindow(
+            tokenScanner,
+            () => config.AntigravityDataDir,
+            () => config.AntigravityCliDataDir,
+            config.DashboardZoom);
+        tokenWindow.ZoomChanged += z =>
+        {
+            config.DashboardZoom = z;
+            config.Save(configPath);
+        };
+        tokenWindow.Closed += (_, _) => tokenWindow = null;
+        tokenWindow.Show();
+        BringWindowToFront(tokenWindow);
+    }
+
+    private static void BringWindowToFront(Window win)
+    {
+        win.Topmost = true;
+        win.Activate();
+        win.Topmost = false;
+        win.Focus();
     }
 
     private void ShowPopup()
@@ -292,6 +326,8 @@ public partial class App : Application
         widget = null;
         tray?.Dispose();
         tray = null;
+        tokenWindow?.Close();
+        tokenWindow = null;
         popup?.Close();
         popup = null;
         monitor?.Dispose();

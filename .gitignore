@@ -31,7 +31,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# Локальные конфиги и логи работы
+# Локальные конфиги, кэш и логи работы
 cockpit-overlay.json
+token-usage-cache.json
+.deploy-target
 *-error.log
 *.log

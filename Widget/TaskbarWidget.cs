@@ -12,7 +12,9 @@ using Microsoft.Win32;
 namespace CockpitOverlay.Widget;
 
 /// <summary>
-/// Two-column taskbar overlay hosted inside Shell_TrayWnd (with topmost fallback) showing 5h & Week quotas.
+/// Two-column taskbar overlay hosted inside Shell_TrayWnd (with topmost fallback) showing 5h &amp; Week quotas.
+/// Hosting as WS_CHILD inside Shell_TrayWnd prevents any z-order flicker when clicking the taskbar,
+/// while HWND_TOP + MA_NOACTIVATE + deferred drag capture ensure reliable hover and LMB/RMB clicks.
 /// </summary>
 public sealed class TaskbarWidget : IDisposable
 {
@@ -89,7 +91,9 @@ public sealed class TaskbarWidget : IDisposable
         Render();
     }
 
-    private double Scale => taskbar != IntPtr.Zero ? Win32.GetDpiForWindow(taskbar) / 96.0 : 1.0;
+    private double Scale => taskbar != IntPtr.Zero && Win32.IsWindow(taskbar)
+        ? Win32.GetDpiForWindow(taskbar) / 96.0
+        : 1.0;
 
     private void Attach()
     {
@@ -152,7 +156,6 @@ public sealed class TaskbarWidget : IDisposable
         pressX = p.X;
         pressOffset = Offset;
         pressed = true;
-        Win32.SetCapture(hwnd);
     }
 
     private void Drag()
@@ -164,6 +167,7 @@ public sealed class TaskbarWidget : IDisposable
             if (Pinned || Math.Abs(dx) < Win32.GetSystemMetrics(Win32.SM_CXDRAG))
                 return;
             Dragging = true;
+            Win32.SetCapture(hwnd);
             if (hover)
             {
                 hover = false;
@@ -186,7 +190,19 @@ public sealed class TaskbarWidget : IDisposable
         if (Win32.GetCapture() == hwnd)
             Win32.ReleaseCapture();
 
-        hover = false;
+        bool stillInside = Win32.GetCursorPos(out var pt) && ScreenRect.Contains(pt.X, pt.Y);
+        hover = stillInside;
+        if (stillInside && hwnd != IntPtr.Zero)
+        {
+            var tme = new Win32.TRACKMOUSEEVENT
+            {
+                cbSize = Marshal.SizeOf<Win32.TRACKMOUSEEVENT>(),
+                dwFlags = 2, // TME_LEAVE
+                hwndTrack = hwnd,
+            };
+            Win32.TrackMouseEvent(ref tme);
+        }
+
         Render();
         if (moved)
             Moved?.Invoke();
@@ -390,7 +406,6 @@ public sealed class TaskbarWidget : IDisposable
 
     private void DrawFrameBackground(DrawingContext dc, double s, bool light, int w, int h)
     {
-        // Alpha = 1 keeps the layered window hit-testable across its whole surface while appearing transparent.
         dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), null, new Rect(0, 0, w, h));
         if (hover)
         {
@@ -454,11 +469,13 @@ public sealed class TaskbarWidget : IDisposable
                 SourceConstantAlpha = 255,
                 AlphaFormat = Win32.AC_SRC_ALPHA,
             };
+
+            // IntPtr.Zero == HWND_TOP inside Shell_TrayWnd so sibling taskbar bridges don't bury the widget
             Win32.SetWindowPos(
                 hwnd,
                 child ? IntPtr.Zero : Win32.HWND_TOPMOST,
                 pos.X, pos.Y, w, h,
-                Win32.SWP_NOACTIVATE | (child ? Win32.SWP_NOZORDER : 0));
+                Win32.SWP_NOACTIVATE);
             Win32.UpdateLayeredWindow(hwnd, screen, ref pos, ref size, mem, ref src, 0, ref blend, Win32.ULW_ALPHA);
         }
         finally
@@ -507,6 +524,9 @@ public sealed class TaskbarWidget : IDisposable
         var self = instance;
         switch (msg)
         {
+            case Win32.WM_MOUSEACTIVATE:
+                return new IntPtr(Win32.MA_NOACTIVATE);
+
             case Win32.WM_LBUTTONDOWN when self is not null:
                 self.Press();
                 return IntPtr.Zero;
@@ -520,7 +540,7 @@ public sealed class TaskbarWidget : IDisposable
                     self.Release(click: true);
                 return IntPtr.Zero;
 
-            case Win32.WM_CAPTURECHANGED when self is not null && self.pressed && l != h:
+            case Win32.WM_CAPTURECHANGED when self is not null && self.Dragging && l != h:
                 self.Release(click: false);
                 break;
 

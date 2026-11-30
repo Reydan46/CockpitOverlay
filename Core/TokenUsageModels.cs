@@ -1,0 +1,64 @@
+using System;
+using System.Collections.Generic;
+
+namespace CockpitOverlay.Core;
+
+public enum SessionSurfaceKind
+{
+    VsCode = 0,
+    Cli = 1,
+    Subagent = 2,
+    Swarm = 3,
+}
+
+public enum SessionDataState
+{
+    SqliteExact = 0,
+    EmptySession = 1,
+    LegacyProtobuf = 2,
+    MissingDatabase = 3,
+}
+
+public sealed record GenerationTurnBucket(
+    long TimestampMs,
+    string ModelKey,
+    string ModelDisplayName,
+    string ProviderName,
+    int CallCount,
+    long InputTokens,
+    long ThinkingTokens,
+    long OutputTokens,
+    long CacheReadTokens,
+    long CacheWriteTokens)
+{
+    public long TotalCacheTokens => CacheReadTokens + CacheWriteTokens;
+    public long TotalTokens => InputTokens + ThinkingTokens + OutputTokens + CacheReadTokens + CacheWriteTokens;
+}
+
+public sealed record SessionUsageEntry(
+    string ConversationId,
+    string Title,
+    string WorkspaceName,
+    string WorkspacePath,
+    SessionSurfaceKind Surface,
+    bool IsCliBacking,
+    SessionDataState DataState,
+    string? AgentName,
+    string? ParentConversationId,
+    string? GroupId,
+    int StepCount,
+    long CreatedAtMs,
+    long LastModifiedAtMs,
+    IReadOnlyList<GenerationTurnBucket> Buckets);
+
+public sealed record TokenScanReport(
+    string IdeDataDir,
+    string CliDataDir,
+    bool IdeDirExists,
+    bool CliDirExists,
+    int DbFilesChecked,
+    int CacheHits,
+    int CacheMisses,
+    long DurationMs,
+    DateTimeOffset SyncedAt,
+    IReadOnlyList<SessionUsageEntry> Sessions);

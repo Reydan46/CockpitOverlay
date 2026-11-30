@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text;
 using System.Text.Json;
 using CockpitOverlay.Core;
+using CockpitOverlay.Native;
 
 namespace CockpitOverlay.Tests;
 
@@ -11,8 +14,14 @@ internal static class Program
     private static int passed;
     private static int failed;
 
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--smoke-local")
+        {
+            RunLocalSmoke();
+            return;
+        }
+
         Run("QuotaExtractor: извлекает gemini-5h/weekly и исключает Claude/3P/Argon", TestQuotaExtractorSummaryAndExclusions);
         Run("QuotaExtractor: поддерживает формат gemini:5h и carbon:weekly", TestQuotaExtractorColonFormat);
         Run("QuotaExtractor: fallback для старого формата без 5h/weekly бакетов", TestQuotaExtractorLegacyFallback);
@@ -24,6 +33,10 @@ internal static class Program
         Run("OverlayConfig: загрузка, комментарии, нормализация и switchPlatform", TestOverlayConfig);
         Run("OverlayConfig: проверка совпадения пути автозапуска", TestAutostartMatching);
         Run("Assets: загрузка многоразмерной иконки Assets/app.ico", TestAppIcon);
+        Run("AppVersion: чтение SemVer из Directory.Build.props и отсечение +metadata", TestAppVersion);
+        Run("Protobuf & TokenUsageScanner: разбор gen_metadata без двойного учёта Thinking и нормализация путей", TestProtobufAndNormalization);
+        Run("TokenPricing: точный расчёт эквивалентной стоимости API и форматирование", TestTokenPricingAndFormatting);
+        Run("TokenUsageScanner + Aggregator: склейка IDE + CLI SQLite баз, субагенты, фильтры и кэш", TestDualStoreScannerAndAggregator);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -400,6 +413,7 @@ internal static class Program
                   "pollIntervalSeconds": 2,
                   "cockpitDataDir": "  C:\\data  ",
                   "switchPlatform": "   ",
+                  "dashboardZoom": 2.5,
                 }
                 """);
 
@@ -411,11 +425,13 @@ internal static class Program
             AssertEqual(cfg.PollIntervalSeconds, OverlayConfig.MinPollIntervalSeconds, "PollInterval clamped");
             AssertEqual(cfg.CockpitDataDir, @"C:\data", "CockpitDataDir trimmed");
             AssertEqual(cfg.SwitchPlatform, CockpitProtocol.AntigravityIdePlatform, "SwitchPlatform default");
+            AssertEqual(cfg.DashboardZoom, OverlayConfig.MaxDashboardZoom, "DashboardZoom clamped to max");
 
             cfg.WidgetOffset = 120;
             cfg.PollIntervalSeconds = 45;
             cfg.ColorLevels = false;
             cfg.SwitchPlatform = "antigravity";
+            cfg.DashboardZoom = 1.2;
             cfg.Save(path);
 
             var reloaded = OverlayConfig.Load(path);
@@ -423,6 +439,7 @@ internal static class Program
             AssertEqual(reloaded.PollIntervalSeconds, 45, "Saved PollIntervalSeconds");
             AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
             AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
+            AssertEqual(reloaded.DashboardZoom, 1.2, "Saved DashboardZoom");
         }
         finally
         {
@@ -464,6 +481,452 @@ internal static class Program
             using var icon = new System.Drawing.Icon(icoPath!, sz, sz);
             AssertEqual(icon.Width, sz, $"Icon width {sz}");
             AssertEqual(icon.Height, sz, $"Icon height {sz}");
+        }
+    }
+
+    private static void TestAppVersion()
+    {
+        AssertEqual(AppVersion.StripBuildMetadata("0.2.0+abc1234"), "0.2.0", "Strip +sha metadata");
+        AssertEqual(AppVersion.StripBuildMetadata("1.4.2-rc.1+deadbeef"), "1.4.2-rc.1", "Preserve prerelease tag");
+        AssertEqual(AppVersion.StripBuildMetadata("0.2.0"), "0.2.0", "Plain SemVer");
+        AssertEqual(AppVersion.StripBuildMetadata("   "), "0.0.0", "Whitespace fallback");
+        AssertEqual(AppVersion.StripBuildMetadata(null), "0.0.0", "Null fallback");
+
+        var parts = AppVersion.DisplayVersion.Split('-')[0].Split('.');
+        AssertEqual(parts.Length, 3, $"DisplayVersion '{AppVersion.DisplayVersion}' must have Major.Minor.Patch");
+        Assert(int.TryParse(parts[0], out _) && int.TryParse(parts[1], out _) && int.TryParse(parts[2], out _), "Numeric SemVer parts");
+        Assert(!AppVersion.DisplayVersion.Contains('+'), "DisplayVersion must not contain +sha");
+        Assert(AppVersion.DisplayVersion != "0.0.0", "DisplayVersion should come from Directory.Build.props");
+    }
+
+    private static void TestProtobufAndNormalization()
+    {
+        // 1. Standard Gemini 4 call with separate pure output (field 9) and thinking (field 10), plus combined field 3
+        var usageMsg = ProtoConcat(
+            ProtoVarint(1, 1532),
+            ProtoVarint(2, 15829), // input
+            ProtoVarint(3, 672),   // combined 464 + 208
+            ProtoVarint(5, 64969), // cache read
+            ProtoVarint(6, 24),    // Google Gemini provider
+            ProtoVarint(9, 464),   // pure output
+            ProtoVarint(10, 208)); // thinking
+
+        var genInfo = ProtoConcat(
+            ProtoVarint(3, 1532),
+            ProtoBytes(4, usageMsg),
+            ProtoString(19, "gemini-4-neon"),
+            ProtoBytes(20, ProtoKv("trajectory_source", "CORTEX_TRAJECTORY_SOURCE_VSCODE")),
+            ProtoBytes(20, ProtoKv("last_step_index", "6")),
+            ProtoString(21, "Gemini 4 Neon (High)"));
+
+        var topBlob = ProtoConcat(
+            ProtoBytes(2, new byte[] { 7, 8, 9 }),
+            ProtoBytes(1, genInfo));
+
+        Assert(TokenUsageScanner.TryParseGenMetadata(topBlob, out var parsed), "TryParseGenMetadata must succeed");
+        AssertEqual(parsed.FirstStepIndex, 7, "FirstStepIndex");
+        AssertEqual(parsed.LastStepIndex, 6, "LastStepIndex");
+        AssertEqual(parsed.ModelDisplayName, "Gemini 4 Neon (High)", "ModelDisplayName from field 21");
+        AssertEqual(parsed.ProviderName, "Google Gemini", "ProviderName");
+        AssertEqual(parsed.InputTokens, 15829L, "InputTokens");
+        AssertEqual(parsed.OutputTokens, 464L, "OutputTokens excludes Thinking");
+        AssertEqual(parsed.ThinkingTokens, 208L, "ThinkingTokens");
+        AssertEqual(parsed.CacheReadTokens, 64969L, "CacheReadTokens");
+
+        // 2. Thinking-only tool call where field 9 (pure output = 0) is omitted in proto3
+        var thinkOnlyUsage = ProtoConcat(
+            ProtoVarint(1, 1320),
+            ProtoVarint(2, 11468),
+            ProtoVarint(3, 7),
+            ProtoVarint(6, 24),
+            ProtoVarint(10, 7));
+        var thinkOnlyBlob = ProtoBytes(1, ProtoConcat(
+            ProtoVarint(3, 1320),
+            ProtoBytes(4, thinkOnlyUsage),
+            ProtoString(21, "Gemini 3.8 Flash (Low)")));
+
+        Assert(TokenUsageScanner.TryParseGenMetadata(thinkOnlyBlob, out var thinkParsed), "Thinking-only call");
+        AssertEqual(thinkParsed.OutputTokens, 0L, "OutputTokens must remain 0 when all 7 tokens are thinking");
+        AssertEqual(thinkParsed.ThinkingTokens, 7L, "ThinkingTokens == 7");
+
+        // 3. Fallback model_enum resolution when field 21 is missing (avoids 'Model M533')
+        AssertEqual(
+            TokenUsageScanner.ResolveModelDisplayName(null, 1533, null, "MODEL_PLACEHOLDER_M533"),
+            "Gemini 4 Neon (Medium)",
+            "Fallback M533 -> Gemini 4 Neon (Medium)");
+
+        // 4. Workspace URI normalization merges VS Code (%3A lowercase drive) and CLI (uppercase drive)
+        var wsVsCode = TokenUsageScanner.NormalizeWorkspace("file:///d%3A/Programming/Go/BUNKR/");
+        var wsCli = TokenUsageScanner.NormalizeWorkspace("file:///D:/Programming/Go/BUNKR");
+        AssertEqual(wsVsCode.FullPath, @"D:\Programming\Go\BUNKR", "Normalized VS Code path");
+        AssertEqual(wsCli.FullPath, @"D:\Programming\Go\BUNKR", "Normalized CLI path");
+        AssertEqual(wsVsCode.Name, "BUNKR", "Workspace leaf name");
+    }
+
+    private static void TestTokenPricingAndFormatting()
+    {
+        double cHydrogen = TokenPricing.EstimateCostUsd(
+            "Gemini 4 Hydrogen (High)", "Google Gemini",
+            inputTokens: 10_784_794,
+            thinkingTokens: 110_349,
+            outputTokens: 622_381,
+            cacheReadTokens: 113_429_834);
+        AssertEqual(TokenPricing.FormatApproxUsd(cHydrogen), "≈ $13.26", "Hydrogen High cost matches reference");
+
+        double cNeon = TokenPricing.EstimateCostUsd(
+            "Gemini 4 Neon (Medium)", "Google Gemini",
+            inputTokens: 10_592_780,
+            thinkingTokens: 215_789,
+            outputTokens: 212_159,
+            cacheReadTokens: 38_549_121);
+        AssertEqual(TokenPricing.FormatApproxUsd(cNeon), "≈ $8.51", "Neon cost matches reference");
+
+        AssertEqual(TokenPricing.FormatCompactTokens(184_398_006), "184.40M", "Compact M");
+        AssertEqual(TokenPricing.FormatCompactTokens(859_051), "859.1K", "Compact K");
+        AssertEqual(TokenPricing.FormatGroupedInt(22_125_872), "22 125 872", "Space-grouped int");
+    }
+
+    private static void TestDualStoreScannerAndAggregator()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayDualScanTest_" + Guid.NewGuid().ToString("N"));
+        var ideDir = Path.Combine(tempRoot, "antigravity");
+        var cliDir = Path.Combine(tempRoot, "antigravity-cli");
+        var cacheFile = Path.Combine(tempRoot, "token-cache.json");
+
+        Directory.CreateDirectory(Path.Combine(ideDir, "conversations"));
+        Directory.CreateDirectory(Path.Combine(cliDir, "conversations"));
+
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            long nowSec = now.ToUnixTimeSeconds();
+            var isoNow = now.ToString("yyyy-MM-dd HH:mm:ss+00:00");
+
+            const string ideConvId = "11111111-aaaa-bbbb-cccc-000000000001";
+            const string cliConvId = "22222222-aaaa-bbbb-cccc-000000000002";
+            const string subConvId = "33333333-aaaa-bbbb-cccc-000000000003";
+            const string emptyCliId = "44444444-aaaa-bbbb-cccc-000000000004";
+
+            // IDE conversation_summaries.db has IDE session + synced CLI sessions with empty title (just like real Antigravity!)
+            CreateSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), new[]
+            {
+                (ideConvId, "IDE Feature Work", "", 10, isoNow, "[\"file:///d%3A/Programming/Go/BUNKR\"]", "", "", "", 0, ""),
+                (cliConvId, "", "Raw CLI preview", 8, isoNow, "[\"file:///D:/Programming/Go/BUNKR\"]", "CORTEX_TRAJECTORY_SOURCE_CLI", "", "", 0, ""),
+                (subConvId, "", "", 5, isoNow, "[\"file:///D:/Programming/Go/BUNKR\"]", "CORTEX_TRAJECTORY_SOURCE_CLI", "research", cliConvId, 1, ""),
+                (emptyCliId, "", "", 0, "0001-01-01 00:00:00+00:00", "[\"file:///C:/Users/Test\"]", "CORTEX_TRAJECTORY_SOURCE_CLI", "", "", 0, ""),
+            });
+
+            // CLI conversation_summaries.db holds the real CLI title!
+            CreateSummariesDb(Path.Combine(cliDir, "conversation_summaries.db"), new[]
+            {
+                (cliConvId, "Pixel Art Scene Asset Redesign", "Raw CLI preview", 8, isoNow, "[\"file:///D:/Programming/Go/BUNKR\"]", "", "", "", 0, ""),
+                (subConvId, "", "", 5, isoNow, "[\"file:///D:/Programming/Go/BUNKR\"]", "", "research", cliConvId, 1, ""),
+                (emptyCliId, "", "", 0, "0001-01-01 00:00:00+00:00", "[\"file:///C:/Users/Test\"]", "", "", "", 0, ""),
+            });
+
+            // IDE .db in antigravity/conversations
+            CreateConversationDb(
+                Path.Combine(ideDir, "conversations", ideConvId + ".db"),
+                ideConvId,
+                sourceCode: 22,
+                workspaceUri: "file:///d:/Programming/Go/BUNKR",
+                stepSec: nowSec - 3600,
+                calls: new[]
+                {
+                    (1525L, "Gemini 4 Hydrogen (High)", 100_000L, 1_000L, 4_000L, 500_000L),
+                });
+
+            // CLI .db + Subagent .db + Empty .db in antigravity-cli/conversations
+            CreateConversationDb(
+                Path.Combine(cliDir, "conversations", cliConvId + ".db"),
+                cliConvId,
+                sourceCode: 17,
+                workspaceUri: "file:///D:/Programming/Go/BUNKR",
+                stepSec: nowSec - 1800,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 50_000L, 500L, 2_000L, 200_000L),
+                });
+
+            CreateConversationDb(
+                Path.Combine(cliDir, "conversations", subConvId + ".db"),
+                subConvId,
+                sourceCode: 17,
+                workspaceUri: "file:///D:/Programming/Go/BUNKR",
+                stepSec: nowSec - 1200,
+                calls: new[]
+                {
+                    (1437L, "Gemini 4 Carbon (Medium)", 20_000L, 300L, 800L, 80_000L),
+                });
+
+            CreateConversationDb(
+                Path.Combine(cliDir, "conversations", emptyCliId + ".db"),
+                emptyCliId,
+                sourceCode: 17,
+                workspaceUri: "file:///C:/Users/Test",
+                stepSec: nowSec - 600,
+                calls: Array.Empty<(long, string, long, long, long, long)>());
+
+            var scanner = new TokenUsageScanner(cacheFile);
+
+            // First scan: 4 cache misses
+            var report1 = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            AssertEqual(report1.DbFilesChecked, 4, "All 4 DBs across IDE + CLI checked");
+            AssertEqual(report1.CacheMisses, 4, "First scan misses cache");
+            AssertEqual(report1.CacheHits, 0, "First scan 0 cache hits");
+
+            // Second scan: 4 cache hits!
+            var report2 = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            AssertEqual(report2.CacheHits, 4, "Second scan hits disk/memory cache");
+            AssertEqual(report2.CacheMisses, 0, "Second scan 0 cache misses");
+
+            // Aggregate with default filter (HideEmptySessions = true)
+            var snap = TokenUsageAggregator.Build(report2, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true });
+            AssertEqual(snap.MatchingSessionCount, 3, "Empty 0-turn CLI session hidden by default");
+            AssertEqual(snap.TotalTurnCount, 3, "3 total LLM turns across IDE + CLI + Subagent");
+            AssertEqual(snap.InputTokens, 170_000L, "Merged InputTokens (100k + 50k + 20k)");
+            AssertEqual(snap.ThinkingTokens, 1_800L, "Merged ThinkingTokens (1000 + 500 + 300)");
+            AssertEqual(snap.OutputTokens, 6_800L, "Merged OutputTokens (4000 + 2000 + 800)");
+            AssertEqual(snap.CacheReadTokens, 780_000L, "Merged CacheReadTokens");
+
+            // Both IDE and CLI BUNKR sessions must merge into a single BUNKR workspace row!
+            AssertEqual(snap.Workspaces.Count, 1, "Single merged BUNKR workspace");
+            AssertEqual(snap.Workspaces[0].Name, "BUNKR", "Workspace name");
+            AssertEqual(snap.Workspaces[0].SessionCount, 3, "3 BUNKR sessions");
+
+            // CLI session title was recovered from antigravity-cli/conversation_summaries.db and has real model (not Unknown!)
+            var cliRow = snap.Sessions.First(s => s.ConversationId == cliConvId);
+            AssertEqual(cliRow.Title, "Pixel Art Scene Asset Redesign", "Recovered CLI title");
+            AssertEqual(cliRow.Surface, SessionSurfaceKind.Cli, "CLI surface classified");
+            AssertEqual(cliRow.PrimaryModelLabel, "Gemini 4 Neon (Medium)", "CLI model resolved");
+
+            // Subagent classified properly with non-zero tokens!
+            var subSurface = snap.Surfaces.First(s => s.Surface == SessionSurfaceKind.Subagent);
+            AssertEqual(subSurface.SessionCount, 1, "1 Subagent session");
+            AssertEqual(subSurface.TotalTokens, 101_100L, "Subagent tokens counted");
+
+            // Efficiency metrics, 365-day heatmap, per-session model breakdown & SpecificDayLocal cross-filter
+            Assert(snap.CacheHitPercent > 80.0 && snap.CacheHitPercent < 85.0, "CacheHitPercent calculated");
+            Assert(snap.AvgCostPerTurnUsd > 0.0, "AvgCostPerTurnUsd calculated");
+            Assert(snap.Heatmap.ActiveDaysCount >= 1, "Heatmap has active days");
+            Assert(snap.Heatmap.PeakDayTokens >= 605_000L, "Heatmap PeakDayTokens");
+            Assert(snap.Heatmap.Cells.Any(c => !c.IsOutOfRange && c.IntensityLevel == 4), "Heatmap peak cell level 4");
+            AssertEqual(cliRow.ModelBreakdowns.Count, 1, "Session ModelBreakdowns populated");
+            AssertEqual(cliRow.ModelBreakdowns[0].ModelDisplayName, "Gemini 4 Neon (Medium)", "Session breakdown model");
+
+            var peakDay = snap.Heatmap.PeakDateLocal!.Value;
+            var snapDay = TokenUsageAggregator.Build(report2, new TokenDashboardFilter
+            {
+                PeriodDays = 30,
+                SpecificDayLocal = peakDay,
+                HideEmptySessions = true,
+            });
+            AssertEqual(snapDay.ChartPoints.Count, 24, "SpecificDayLocal zooms chart into 24 hourly buckets");
+            AssertEqual(snapDay.TotalTokens, snap.Heatmap.PeakDayTokens, "SpecificDayLocal matches peak day tokens");
+
+            // Unchecking HideEmptySessions reveals empty session with clear label (never 'Unknown')
+            var snapWithEmpty = TokenUsageAggregator.Build(report2, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = false });
+            AssertEqual(snapWithEmpty.MatchingSessionCount, 4, "4 sessions when HideEmptySessions=false");
+            var emptyRow = snapWithEmpty.Sessions.First(s => s.ConversationId == emptyCliId);
+            AssertEqual(emptyRow.PrimaryModelLabel, "— (пустая)", "Empty session clearly labeled");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void CreateSummariesDb(
+        string dbPath,
+        IEnumerable<(string Id, string Title, string Preview, int Steps, string ModTime, string WsUris, string Source, string Agent, string ParentId, int Depth, string GroupId)> rows)
+    {
+        using var db = WinSqlite3.Database.OpenReadWriteCreate(dbPath);
+        db.Execute("""
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                group_id TEXT NOT NULL DEFAULT ''
+            );
+            """);
+
+        using var ins = db.Prepare("""
+            INSERT INTO conversation_summaries
+            (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, source, agent_name, parent_conversation_id, nesting_depth, group_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);
+            """);
+
+        foreach (var r in rows)
+        {
+            ins.Reset();
+            ins.BindText(1, r.Id);
+            ins.BindText(2, r.Title);
+            ins.BindText(3, r.Preview);
+            ins.BindInt64(4, r.Steps);
+            ins.BindText(5, r.ModTime);
+            ins.BindText(6, r.WsUris);
+            ins.BindText(7, r.Source);
+            ins.BindText(8, r.Agent);
+            ins.BindText(9, r.ParentId);
+            ins.BindInt64(10, r.Depth);
+            ins.BindText(11, r.GroupId);
+            ins.StepDone();
+        }
+    }
+
+    private static void CreateConversationDb(
+        string dbPath,
+        string cascadeId,
+        int sourceCode,
+        string workspaceUri,
+        long stepSec,
+        IReadOnlyList<(long ModelEnum, string DisplayName, long Input, long Thinking, long Output, long CacheRead)> calls)
+    {
+        using var db = WinSqlite3.Database.OpenReadWriteCreate(dbPath);
+        db.Execute("""
+            CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);
+            CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+            """);
+
+        using (var stMeta = db.Prepare("INSERT INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source) VALUES (?1, ?2, 4, ?3)"))
+        {
+            stMeta.BindText(1, Guid.NewGuid().ToString());
+            stMeta.BindText(2, cascadeId);
+            stMeta.BindInt64(3, sourceCode);
+            stMeta.StepDone();
+        }
+
+        var trajBlob = ProtoConcat(
+            ProtoBytes(1, ProtoString(1, workspaceUri)),
+            ProtoBytes(2, ProtoVarint(1, stepSec)),
+            ProtoString(6, cascadeId));
+        using (var stTraj = db.Prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)"))
+        {
+            stTraj.BindBlob(1, trajBlob);
+            stTraj.StepDone();
+        }
+
+        using var stStep = db.Prepare("INSERT INTO steps (idx, step_type, metadata) VALUES (?1, 15, ?2)");
+        using var stGen = db.Prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)");
+
+        for (int i = 0; i < calls.Count; i++)
+        {
+            var c = calls[i];
+            int stepIdx = i + 1;
+            var stepMeta = ProtoBytes(1, ProtoVarint(1, stepSec + i * 10));
+            stStep.Reset();
+            stStep.BindInt64(1, stepIdx);
+            stStep.BindBlob(2, stepMeta);
+            stStep.StepDone();
+
+            var uMsg = ProtoConcat(
+                ProtoVarint(1, c.ModelEnum),
+                ProtoVarint(2, c.Input),
+                ProtoVarint(3, c.Thinking + c.Output),
+                ProtoVarint(5, c.CacheRead),
+                ProtoVarint(6, 24),
+                ProtoVarint(9, c.Output),
+                ProtoVarint(10, c.Thinking));
+            var gMsg = ProtoConcat(
+                ProtoVarint(3, c.ModelEnum),
+                ProtoBytes(4, uMsg),
+                ProtoString(21, c.DisplayName));
+            var top = ProtoConcat(
+                ProtoBytes(2, new[] { (byte)stepIdx }),
+                ProtoBytes(1, gMsg));
+
+            stGen.Reset();
+            stGen.BindInt64(1, i);
+            stGen.BindBlob(2, top);
+            stGen.StepDone();
+        }
+    }
+
+    private static byte[] ProtoVarint(int fieldNumber, long value)
+    {
+        var list = new List<byte>(12);
+        WriteRawVarint(list, (ulong)((fieldNumber << 3) | ProtobufReader.WireVarint));
+        WriteRawVarint(list, unchecked((ulong)value));
+        return list.ToArray();
+    }
+
+    private static byte[] ProtoBytes(int fieldNumber, byte[] payload)
+    {
+        var list = new List<byte>(8 + payload.Length);
+        WriteRawVarint(list, (ulong)((fieldNumber << 3) | ProtobufReader.WireLengthDelimited));
+        WriteRawVarint(list, (ulong)payload.Length);
+        list.AddRange(payload);
+        return list.ToArray();
+    }
+
+    private static byte[] ProtoString(int fieldNumber, string text) =>
+        ProtoBytes(fieldNumber, Encoding.UTF8.GetBytes(text));
+
+    private static byte[] ProtoKv(string key, string value) =>
+        ProtoConcat(ProtoString(1, key), ProtoString(2, value));
+
+    private static byte[] ProtoConcat(params byte[][] parts)
+    {
+        int len = 0;
+        foreach (var p in parts) len += p.Length;
+        var res = new byte[len];
+        int pos = 0;
+        foreach (var p in parts)
+        {
+            Buffer.BlockCopy(p, 0, res, pos, p.Length);
+            pos += p.Length;
+        }
+        return res;
+    }
+
+    private static void WriteRawVarint(List<byte> target, ulong value)
+    {
+        while (value >= 0x80)
+        {
+            target.Add((byte)((value & 0x7F) | 0x80));
+            value >>= 7;
+        }
+        target.Add((byte)value);
+    }
+
+    private static void RunLocalSmoke()
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        var tmpCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-cache.json");
+        try
+        {
+            var scanner = new TokenUsageScanner(tmpCache);
+            var cold = scanner.Scan(forceRescan: true);
+            var warm = scanner.Scan(forceRescan: false);
+            var snap = TokenUsageAggregator.Build(warm, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true });
+
+            Console.WriteLine($"ColdScan: db={cold.DbFilesChecked}, misses={cold.CacheMisses}, {cold.DurationMs} ms");
+            Console.WriteLine($"WarmScan: db={warm.DbFilesChecked}, hits={warm.CacheHits}, {warm.DurationMs} ms");
+            Console.WriteLine($"30d Totals: sessions={snap.MatchingSessionCount}, turns={snap.TotalTurnCount}, total={TokenPricing.FormatCompactTokens(snap.TotalTokens)} ({snap.TotalTokens:N0}), cost={TokenPricing.FormatApproxUsd(snap.TotalCostUsd)}");
+            Console.WriteLine("--- Models ---");
+            foreach (var m in snap.Models)
+                Console.WriteLine($"  {m.ModelDisplayName,-28} | sess={m.SessionCount,2} | turns={m.TurnCount,4} | total={TokenPricing.FormatCompactTokens(m.TotalTokens),8} | {TokenPricing.FormatApproxUsd(m.CostUsd)}");
+            Console.WriteLine("--- Surfaces ---");
+            foreach (var s in snap.Surfaces)
+                Console.WriteLine($"  {s.Label,-14} | sess={s.SessionCount,2} | turns={s.TurnCount,4} | total={TokenPricing.FormatCompactTokens(s.TotalTokens),8} | {TokenPricing.FormatApproxUsd(s.CostUsd)}");
+            Console.WriteLine("--- Sample CLI & Subagent Sessions ---");
+            foreach (var sess in snap.Sessions.Where(x => x.Surface != SessionSurfaceKind.VsCode).Take(8))
+                Console.WriteLine($"  [{sess.SurfaceLabel}] {sess.Title} ({sess.WorkspaceName} #{sess.ShortId}) | {sess.PrimaryModelLabel} | turns={sess.TurnCount} | {TokenPricing.FormatCompactTokens(sess.TotalTokens)}");
+        }
+        finally
+        {
+            try { File.Delete(tmpCache); } catch { }
         }
     }
 }

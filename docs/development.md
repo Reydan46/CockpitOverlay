@@ -4,12 +4,19 @@
 
 ## Структура проекта
 
+- `Directory.Build.props` — единый источник версии (`<VersionPrefix>`) и метаданных сборки (`Deterministic`, `IncludeSourceRevisionInInformationalVersion` — вшивает короткий git-хэш в `InformationalVersion`).
 - `CockpitOverlay.csproj` / `CockpitOverlay.sln` — решение `.NET 9` (`net9.0-windows`, WPF + WinForms `NotifyIcon`, без внешних NuGet-зависимостей).
+- `AGENTS.md` — проектные правила разработки, автоматического SemVer-версионирования, тестирования и деплоя.
 - `app.manifest` — манифест с поддержкой Windows 10/11 (`supportedOS`, нужно для `WS_CHILD | WS_EX_LAYERED` в `Shell_TrayWnd`), `PerMonitorV2` DPI и Common Controls v6.
 - `Assets/app.ico` — общая многоразмерная иконка приложения (16–256 px), встраивается в EXE (`ApplicationIcon`) и используется в трее.
-- `Native/Win32.cs` — P/Invoke-обёртки для layered-окна панели задач, `Shell_TrayWnd`, `TrayNotifyWnd`, перетаскивания, DPI и `WS_EX_NOACTIVATE` для всплывающего окна.
+- `Native/Win32.cs` — P/Invoke-обёртки для layered-окна панели задач, `Shell_TrayWnd`, `TrayNotifyWnd`, перетаскивания, DPI, `WS_EX_NOACTIVATE` и тёмного заголовка окна (`DwmSetWindowAttribute`).
+- `Native/WinSqlite3.cs` — P/Invoke-обёртка над системной `winsqlite3.dll` Windows 10/11 (чтение SQLite + `-wal` в режиме `SQLITE_OPEN_READONLY` без внешних NuGet-зависимостей).
 - `Core/`:
+  - `AppVersion.cs` — чтение версии сборки (`DisplayVersion` вида `0.2.0` для трея/UI и `FullInformationalVersion` с git-ревизией).
   - `OverlayConfig.cs` — чтение/запись `cockpit-overlay.json` (из `AppContext.BaseDirectory`), нормализация параметров, управление автозапуском в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` с проверкой совпадения пути (`MatchesAutostartValue`).
+  - `ProtobufReader.cs` — потоковый `ref struct`-парсер бинарного формата Protocol Buffers поверх `ReadOnlySpan<byte>` без лишних аллокаций.
+  - `TokenUsageModels.cs` / `TokenUsageScanner.cs` — чтение и объединение `conversation_summaries.db` и `conversations/*.db` одновременно из `~/.gemini/antigravity` (VS Code / IDE) и `~/.gemini/antigravity-cli` (`agy`), разбор `gen_metadata`, `steps` и `trajectory_metadata_blob`, классификация `VsCode / Cli / Subagent / Swarm` и инкрементальный кэш `token-usage-cache.json` по `(размер, mtime)` файлов `.db` и `-wal`.
+  - `TokenPricing.cs` / `TokenUsageAggregator.cs` — расчёт эквивалентной стоимости по тарифам API, фильтрация по периоду/источнику/модели/папке/поиску и построение дневных/часовых серий для графика.
   - `ServerDiscovery.cs` — поиск `server.json` по правилам `cockpit-core/src/modules/data_paths.rs`:
     1. `cockpitDataDir` из конфига;
     2. переменная окружения `COCKPIT_TOOLS_DATA_DIR`;
@@ -22,10 +29,11 @@
   - `QuotaModels.cs` — неизменяемые модели состояния (`OverlaySnapshot`, `AccountQuotaState`, `QuotaWindow`).
   - `QuotaMonitorService.cs` — координация опроса (`PollIntervalSeconds`), дебаунс обновлений по `event.data_changed` (500 мс), реакция на `event.account_switched` и переключение аккаунтов (`SwitchAccountAsync`).
 - `Widget/`:
-  - `TaskbarWidget.cs` — дочернее layered-окно (`DrawingVisual` → `RenderTargetBitmap Pbgra32` → `UpdateLayeredWindow`) с двумя колонками и обработкой ховера, кликов, ПКМ и перетаскивания.
-  - `TrayIcon.cs` — программно рисуемая иконка 32×32 в трее и `ContextMenuStrip` (`ShowCheckMargin = true`, `NativeWindow`-якорь для корректного закрытия меню при открытии с виджета).
+  - `TaskbarWidget.cs` — дочернее неактивируемое layered-окно (`WS_CHILD` в `Shell_TrayWnd` на `HWND_TOP`, `MA_NOACTIVATE`, `DrawingVisual` → `RenderTargetBitmap Pbgra32` → `UpdateLayeredWindow`) с двумя колонками и обработкой ховера, ЛКМ, ПКМ и перетаскивания без моргания при клике по панели задач.
+  - `TrayIcon.cs` — иконка в трее и `ContextMenuStrip` (`ShowCheckMargin = true`, `NativeWindow`-якорь для корректного закрытия меню при открытии с виджета).
 - `UI/`:
   - `QuotaPopupWindow.xaml` / `.xaml.cs` — неактивируемое всплывающее окно (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), позиционируемое над виджетом с учётом рабочей области монитора и DPI.
+  - `TokenUsageWindow.xaml` / `.xaml.cs` — компактное двухколоночное окно аналитики расхода токенов с плавной инерционной прокруткой (`CompositionTarget.Rendering`), лентой из 6 KPI-карточек (`Cache Hit %`, `$/ход`), графиком `Линия` / `Стек`, 365-дневной хитмапой, кросс-фильтрацией, раскрытием деталей сессии, сортировкой колонок и пагинацией по 10 строк.
 - `App.xaml` / `App.xaml.cs` — `SingleInstance` mutex (`CockpitOverlay.SingleInstance`), глобальный обработчик исключений (лог в `cockpit-overlay-error.log`), таймеры задержки показа/скрытия попапа (180 мс / 260 мс), защита от наложения меню ПКМ на попап.
 - `tests/CockpitOverlay.Tests/` — автономный консольный раннер модульных тестов без сторонних тестовых пакетов.
 
@@ -53,7 +61,9 @@
   3. по возрастанию `Weekly.ResetAt` (меньше времени до сброса недельной квоты — выше);
   4. при равенстве — по `FiveHour.ResetAt`, затем по убыванию `Weekly.Percentage`, затем по `Email`.
 
-## Сборка, тесты и релиз
+## Версионирование, сборка, тесты и деплой
+
+Версия приложения задаётся централизованно в `<VersionPrefix>` файла `Directory.Build.props` по правилам SemVer (`feat` → `minor`, `fix/perf/refactor` → `patch`, `BREAKING CHANGE` → `major`).
 
 ```powershell
 # Сборка решения
@@ -62,8 +72,17 @@ dotnet build CockpitOverlay.sln
 # Запуск модульных тестов
 dotnet run --project tests/CockpitOverlay.Tests/CockpitOverlay.Tests.csproj
 
-# Сборка релиза (single-file exe + zip в папке publish\)
+# Сборка релиза (прогон тестов + single-file exe + zip + .sha256 в папке publish\)
 powershell -ExecutionPolicy Bypass -File publish.ps1
+
+# Сборка и горячее обновление установленной копии пользователя (вне publish\) с перезапуском
+powershell -ExecutionPolicy Bypass -File publish.ps1 -Deploy
+
+# Если при первом деплое приложение закрыто и не в автозапуске — указать папку один раз (запомнится в .deploy-target)
+powershell -ExecutionPolicy Bypass -File publish.ps1 -Deploy -DeployDir "C:\Tools\CockpitOverlay"
+
+# Поднять версию (patch | minor | major | auto по git-истории), упаковать и задеплоить
+powershell -ExecutionPolicy Bypass -File publish.ps1 -Bump patch -Deploy
 ```
 
 ### Работа в VS Code
@@ -74,4 +93,6 @@ powershell -ExecutionPolicy Bypass -File publish.ps1
   - `build` (`Ctrl+Shift+B`) — сборка основного проекта;
   - `run` — сборка и запуск;
   - `test` — запуск тестов;
-  - `publish` — запуск `publish.ps1` для сборки релизного `.exe` и `.zip`.
+  - `publish` — запуск `publish.ps1` (тесты + `.exe` + `.zip` + `.sha256`);
+  - `publish-deploy` — сборка и автообновление установленной копии (`-Deploy`);
+  - `release-patch-deploy` / `release-minor-deploy` — подъём `patch`/`minor` версии, упаковка и автодеплой.

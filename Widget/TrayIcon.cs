@@ -11,6 +11,7 @@ public sealed class TrayIcon : IDisposable
     private readonly NotifyIcon icon;
     private readonly ToolStripMenuItem accountItem;
     private readonly ToolStripMenuItem quotaItem;
+    private readonly ToolStripMenuItem tokenUsageItem;
     private readonly ToolStripMenuItem refreshItem;
     private readonly ToolStripMenuItem widgetItem;
     private readonly ToolStripMenuItem pinItem;
@@ -21,6 +22,7 @@ public sealed class TrayIcon : IDisposable
     public bool IsMenuOpen { get; private set; }
 
     public event Action? TogglePopup;
+    public event Action? OpenTokenUsage;
     public event Action? ForceRefresh;
     public event Action? ToggleWidget;
     public event Action? TogglePin;
@@ -39,8 +41,10 @@ public sealed class TrayIcon : IDisposable
             RenderMode = ToolStripRenderMode.System,
         };
 
+        var versionItem = new ToolStripMenuItem($"CockpitOverlay v{AppVersion.DisplayVersion}") { Enabled = false };
         accountItem = new ToolStripMenuItem("Antigravity: —") { Enabled = false };
         quotaItem = new ToolStripMenuItem("Quotas: —") { Enabled = false };
+        tokenUsageItem = new ToolStripMenuItem("Token usage…", null, (_, _) => OpenTokenUsage?.Invoke());
         refreshItem = new ToolStripMenuItem("Refresh quotas", null, (_, _) => ForceRefresh?.Invoke());
         widgetItem = new ToolStripMenuItem("Taskbar widget", null, (_, _) => ToggleWidget?.Invoke())
         {
@@ -59,9 +63,11 @@ public sealed class TrayIcon : IDisposable
             CheckOnClick = false,
         };
 
+        menu.Items.Add(versionItem);
         menu.Items.Add(accountItem);
         menu.Items.Add(quotaItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(tokenUsageItem);
         menu.Items.Add(refreshItem);
         menu.Items.Add(widgetItem);
         menu.Items.Add(pinItem);
@@ -87,7 +93,7 @@ public sealed class TrayIcon : IDisposable
         icon = new NotifyIcon
         {
             Icon = LoadAppIcon(),
-            Text = "CockpitOverlay",
+            Text = $"CockpitOverlay v{AppVersion.DisplayVersion}",
             Visible = true,
             ContextMenuStrip = menu,
         };
@@ -117,7 +123,7 @@ public sealed class TrayIcon : IDisposable
         {
             accountItem.Text = "Antigravity: offline";
             quotaItem.Text = (snapshot.StatusMessage ?? "Waiting for Cockpit Tools").Replace("&", "&&");
-            icon.Text = TruncateTooltip($"CockpitOverlay — {snapshot.StatusMessage ?? "offline"}");
+            icon.Text = TruncateTooltip($"CockpitOverlay v{AppVersion.DisplayVersion} — {snapshot.StatusMessage ?? "offline"}");
             return;
         }
 
