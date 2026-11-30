@@ -26,6 +26,7 @@ public sealed class TaskbarWidget : IDisposable
     private IntPtr taskbar;
     private bool child;
     private OverlaySnapshot? snapshot;
+    private ActiveSessionContext? sessionContext;
     private bool hover;
     private bool pressed;
     private int pressX;
@@ -39,6 +40,7 @@ public sealed class TaskbarWidget : IDisposable
     public bool Dragging { get; private set; }
     public bool Pinned { get; set; }
     public bool ColorLevels { get; set; } = true;
+    public bool ShowContextBar { get; set; } = true;
     public int Offset { get; set; }
     public Win32.RECT ScreenRect { get; private set; }
     public double CurrentScale => Scale;
@@ -85,9 +87,10 @@ public sealed class TaskbarWidget : IDisposable
         }
     }
 
-    public void Update(OverlaySnapshot next)
+    public void Update(OverlaySnapshot next, ActiveSessionContext? context = null)
     {
         snapshot = next;
+        sessionContext = context;
         Render();
     }
 
@@ -305,8 +308,9 @@ public sealed class TaskbarWidget : IDisposable
         {
             DrawFrameBackground(dc, s, light, w, h);
 
-            double mid1 = h * 0.30;
-            double mid2 = h * 0.74;
+            bool drawCtxBar = ShowContextBar && sessionContext is { ContextTokens: > 0 };
+            double mid1 = drawCtxBar ? h * 0.27 : h * 0.30;
+            double mid2 = drawCtxBar ? h * 0.67 : h * 0.74;
 
             DrawColumnBlock(
                 dc, padX, col1W, mid1, mid2,
@@ -316,10 +320,12 @@ public sealed class TaskbarWidget : IDisposable
 
             double sepX = Math.Round(padX + col1W + colGap);
             var sepColor = Color.FromArgb(light ? (byte)45 : (byte)55, secondary.R, secondary.G, secondary.B);
+            double sepTop = Math.Round(h * (drawCtxBar ? 0.19 : 0.23));
+            double sepH = Math.Round(h * (drawCtxBar ? 0.50 : 0.54));
             dc.DrawRectangle(
                 new SolidColorBrush(sepColor),
                 null,
-                new Rect(sepX, Math.Round(h * 0.23), sepW, Math.Round(h * 0.54)));
+                new Rect(sepX, sepTop, sepW, sepH));
 
             double col2X = sepX + sepW + colGap;
             DrawColumnBlock(
@@ -327,9 +333,58 @@ public sealed class TaskbarWidget : IDisposable
                 pctSize, timeSize,
                 ColorLevels, light, fg, secondary, muted,
                 active.Weekly?.Percentage, tW, active.IsStale);
+
+            if (drawCtxBar)
+                DrawContextProgressBar(dc, s, light, w, h, padX, sessionContext!);
         }
 
         CommitVisual(dv, x, y, w, h);
+    }
+
+    private void DrawContextProgressBar(
+        DrawingContext dc,
+        double s,
+        bool light,
+        int w,
+        int h,
+        double padX,
+        ActiveSessionContext ctx)
+    {
+        double barH = Math.Max(2.5, Math.Round(2.5 * s));
+        double barX = Math.Round(padX);
+        double barW = Math.Max(12, w - barX * 2);
+        double barY = Math.Round(h - barH - Math.Max(2.0, 2.5 * s));
+        double radius = barH / 2.0;
+
+        var trackColor = light ? Color.FromArgb(42, 0, 0, 0) : Color.FromArgb(46, 255, 255, 255);
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(trackColor),
+            null,
+            new Rect(barX, barY, barW, barH),
+            radius,
+            radius);
+
+        double pct = Math.Clamp(ctx.FillPercent, 0.0, 100.0);
+        double fillW = Math.Clamp(barW * (pct / 100.0), barH, barW);
+        var fillColor = ContextBarColor(pct, ColorLevels, light);
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(fillColor),
+            null,
+            new Rect(barX, barY, fillW, barH),
+            radius,
+            radius);
+    }
+
+    private static Color ContextBarColor(double fillPercent, bool colorLevels, bool light)
+    {
+        if (!colorLevels)
+            return light ? Color.FromRgb(0x3B, 0x82, 0xF6) : Color.FromRgb(0x6E, 0x8B, 0xFF);
+
+        if (fillPercent >= 80.0)
+            return light ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0xFB, 0x71, 0x85);
+        if (fillPercent >= 50.0)
+            return light ? Color.FromRgb(0xB4, 0x53, 0x09) : Color.FromRgb(0xFD, 0xE0, 0x47);
+        return light ? Color.FromRgb(0x02, 0x84, 0xC7) : Color.FromRgb(0x38, 0xBD, 0xF8);
     }
 
     private static void DrawColumnBlock(

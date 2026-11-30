@@ -49,6 +49,23 @@ public static class TokenPricing
         return GeminiDefaultRate;
     }
 
+    public const long GeminiContextWindowTokens = 1_000_000;
+    public const long ClaudeContextWindowTokens = 200_000;
+    public const long OpenAiContextWindowTokens = 400_000;
+
+    public static long GetContextWindowTokens(string? modelDisplayName, string? providerName = null)
+    {
+        var probe = $"{modelDisplayName} {providerName}".ToLowerInvariant();
+
+        if (probe.Contains("claude") || probe.Contains("anthropic"))
+            return ClaudeContextWindowTokens;
+
+        if (probe.Contains("gpt") || probe.Contains("openai") || probe.Contains("o1") || probe.Contains("o3"))
+            return OpenAiContextWindowTokens;
+
+        return GeminiContextWindowTokens;
+    }
+
     public static double EstimateCostUsd(
         string? modelDisplayName,
         string? providerName,

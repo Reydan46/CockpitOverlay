@@ -31,6 +31,7 @@ public sealed record TokenDashboardFilter
     public string? ModelDisplayName { get; init; } = null;
     public string? WorkspaceKey { get; init; } = null;
     public bool HideEmptySessions { get; init; } = true;
+    public bool GroupSubagents { get; init; } = true;
     public string? SearchQuery { get; init; } = null;
 }
 
@@ -154,7 +155,16 @@ public sealed record SessionUsageRow(
     double CostUsd,
     long CreatedAtMs,
     long UpdatedAtMs,
-    IReadOnlyList<SessionModelBreakdownRow> ModelBreakdowns);
+    IReadOnlyList<SessionModelBreakdownRow> ModelBreakdowns,
+    long CacheReadTokens = 0,
+    int OwnTurnCount = 0,
+    long OwnTotalTokens = 0,
+    double OwnCostUsd = 0.0,
+    IReadOnlyList<SessionUsageRow>? Children = null)
+{
+    public IReadOnlyList<SessionUsageRow> ChildSessions => Children ?? Array.Empty<SessionUsageRow>();
+    public int ChildCount => ChildSessions.Count;
+}
 
 public sealed record TokenDashboardSnapshot(
     TokenScanReport Scan,
@@ -508,7 +518,11 @@ public static class TokenUsageAggregator
                 CostUsd: sCost,
                 CreatedAtMs: s.CreatedAtMs,
                 UpdatedAtMs: updatedMs,
-                ModelBreakdowns: modelBreakdowns));
+                ModelBreakdowns: modelBreakdowns,
+                CacheReadTokens: sCacheR,
+                OwnTurnCount: sTurns,
+                OwnTotalTokens: sTotalTokens,
+                OwnCostUsd: sCost));
         }
 
         long grandTotalTokens = totalIn + totalThink + totalOut + totalCacheR + totalCacheW;
@@ -591,22 +605,21 @@ public static class TokenUsageAggregator
             })
             .ToList();
 
-        sessionRowsAll.Sort((a, b) => b.UpdatedAtMs.CompareTo(a.UpdatedAtMs));
-        int totalBeforeSearch = sessionRowsAll.Count;
+        bool shouldGroup = filter.GroupSubagents
+            && filter.Surface is not (SessionSurfaceKind.Subagent or SessionSurfaceKind.Swarm);
+        var displayedSessions = shouldGroup
+            ? GroupSubagentSessions(sessionRowsAll)
+            : sessionRowsAll;
 
-        IReadOnlyList<SessionUsageRow> filteredSessions = sessionRowsAll;
+        displayedSessions.Sort((a, b) => b.UpdatedAtMs.CompareTo(a.UpdatedAtMs));
+        int totalBeforeSearch = displayedSessions.Count;
+
+        IReadOnlyList<SessionUsageRow> filteredSessions = displayedSessions;
         if (!string.IsNullOrWhiteSpace(filter.SearchQuery))
         {
             var q = filter.SearchQuery!.Trim();
-            filteredSessions = sessionRowsAll
-                .Where(r =>
-                    r.Title.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    r.ConversationId.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    r.WorkspaceName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    r.WorkspacePath.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    r.PrimaryModelLabel.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    r.ModelsTooltip.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    r.SurfaceLabel.Contains(q, StringComparison.OrdinalIgnoreCase))
+            filteredSessions = displayedSessions
+                .Where(r => MatchesSearch(r, q) || r.ChildSessions.Any(c => MatchesSearch(c, q)))
                 .ToList();
         }
 
@@ -649,6 +662,179 @@ public static class TokenUsageAggregator
             Surfaces: surfaceRows,
             TotalSessionsBeforeSearch: totalBeforeSearch,
             Sessions: filteredSessions);
+    }
+
+    private static bool MatchesSearch(SessionUsageRow r, string q)
+    {
+        return r.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || r.ConversationId.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || r.WorkspaceName.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || r.WorkspacePath.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || r.PrimaryModelLabel.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || r.ModelsTooltip.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || r.SurfaceLabel.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(r.AgentName) && r.AgentName!.Contains(q, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static List<SessionUsageRow> GroupSubagentSessions(List<SessionUsageRow> flatRows)
+    {
+        if (flatRows.Count <= 1)
+            return flatRows;
+
+        var byId = new Dictionary<string, SessionUsageRow>(flatRows.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var row in flatRows)
+            byId[row.ConversationId] = row;
+
+        var childrenByRoot = new Dictionary<string, List<SessionUsageRow>>(StringComparer.OrdinalIgnoreCase);
+        var attachedChildIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var row in flatRows)
+        {
+            if (string.IsNullOrWhiteSpace(row.ParentConversationId))
+                continue;
+
+            // Walk ancestor chain with cycle protection to find the highest ancestor present in byId
+            string? resolvedRootId = null;
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { row.ConversationId };
+            var curParentId = row.ParentConversationId;
+
+            while (!string.IsNullOrWhiteSpace(curParentId) && visited.Add(curParentId!))
+            {
+                if (!byId.TryGetValue(curParentId!, out var parentRow))
+                    break;
+
+                resolvedRootId = parentRow.ConversationId;
+                curParentId = parentRow.ParentConversationId;
+            }
+
+            if (resolvedRootId is null)
+                continue;
+
+            if (!childrenByRoot.TryGetValue(resolvedRootId, out var list))
+            {
+                list = new List<SessionUsageRow>();
+                childrenByRoot[resolvedRootId] = list;
+            }
+
+            list.Add(row);
+            attachedChildIds.Add(row.ConversationId);
+        }
+
+        if (attachedChildIds.Count == 0)
+            return flatRows;
+
+        var result = new List<SessionUsageRow>(flatRows.Count - attachedChildIds.Count);
+        foreach (var row in flatRows)
+        {
+            if (attachedChildIds.Contains(row.ConversationId))
+                continue;
+
+            if (!childrenByRoot.TryGetValue(row.ConversationId, out var children) || children.Count == 0)
+            {
+                result.Add(row);
+                continue;
+            }
+
+            children.Sort((a, b) =>
+            {
+                int cmp = b.TotalTokens.CompareTo(a.TotalTokens);
+                return cmp != 0 ? cmp : b.UpdatedAtMs.CompareTo(a.UpdatedAtMs);
+            });
+
+            int sumTurns = row.TurnCount;
+            int sumSteps = row.StepCount;
+            long sumIn = row.InputTokens;
+            long sumThink = row.ThinkingTokens;
+            long sumOut = row.OutputTokens;
+            long sumCache = row.CacheTokens;
+            long sumCacheR = row.CacheReadTokens;
+            long sumTotal = row.TotalTokens;
+            double sumCost = row.CostUsd;
+            long maxUpdated = row.UpdatedAtMs;
+
+            var mergedModels = new Dictionary<string, SessionModelAcc>(StringComparer.OrdinalIgnoreCase);
+            void AccumulateModels(IReadOnlyList<SessionModelBreakdownRow> list)
+            {
+                foreach (var mb in list)
+                {
+                    if (!mergedModels.TryGetValue(mb.ModelDisplayName, out var acc))
+                    {
+                        acc = new SessionModelAcc(mb.ModelDisplayName);
+                        mergedModels[mb.ModelDisplayName] = acc;
+                    }
+                    acc.TurnCount += mb.TurnCount;
+                    acc.InputTokens += mb.InputTokens;
+                    acc.ThinkingTokens += mb.ThinkingTokens;
+                    acc.OutputTokens += mb.OutputTokens;
+                    acc.CacheTokens += mb.CacheTokens;
+                    acc.CostUsd += mb.CostUsd;
+                }
+            }
+
+            AccumulateModels(row.ModelBreakdowns);
+
+            foreach (var child in children)
+            {
+                sumTurns += child.TurnCount;
+                sumSteps += child.StepCount;
+                sumIn += child.InputTokens;
+                sumThink += child.ThinkingTokens;
+                sumOut += child.OutputTokens;
+                sumCache += child.CacheTokens;
+                sumCacheR += child.CacheReadTokens;
+                sumTotal += child.TotalTokens;
+                sumCost += child.CostUsd;
+                if (child.UpdatedAtMs > maxUpdated)
+                    maxUpdated = child.UpdatedAtMs;
+                AccumulateModels(child.ModelBreakdowns);
+            }
+
+            long promptDenom = sumIn + sumCache;
+            double mergedCacheHit = promptDenom > 0 ? (sumCacheR * 100.0) / promptDenom : 0.0;
+
+            var mergedBreakdowns = mergedModels.Values
+                .Select(x =>
+                {
+                    long mt = x.InputTokens + x.ThinkingTokens + x.OutputTokens + x.CacheTokens;
+                    double mpct = sumTotal > 0 ? (mt * 100.0) / sumTotal : 0.0;
+                    return new SessionModelBreakdownRow(
+                        ModelDisplayName: x.ModelDisplayName,
+                        TurnCount: x.TurnCount,
+                        InputTokens: x.InputTokens,
+                        ThinkingTokens: x.ThinkingTokens,
+                        OutputTokens: x.OutputTokens,
+                        CacheTokens: x.CacheTokens,
+                        TotalTokens: mt,
+                        CostUsd: x.CostUsd,
+                        SharePercent: mpct);
+                })
+                .OrderByDescending(x => x.TotalTokens)
+                .ThenBy(x => x.ModelDisplayName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var (primaryLabel, modelsTooltip) = FormatSessionModels(mergedBreakdowns, row.DataState);
+
+            result.Add(row with
+            {
+                StepCount = sumSteps,
+                PrimaryModelLabel = primaryLabel,
+                ModelsTooltip = modelsTooltip,
+                TurnCount = sumTurns,
+                InputTokens = sumIn,
+                ThinkingTokens = sumThink,
+                OutputTokens = sumOut,
+                CacheTokens = sumCache,
+                CacheReadTokens = sumCacheR,
+                TotalTokens = sumTotal,
+                CacheHitPercent = mergedCacheHit,
+                CostUsd = sumCost,
+                UpdatedAtMs = maxUpdated,
+                ModelBreakdowns = mergedBreakdowns,
+                Children = children,
+            });
+        }
+
+        return result;
     }
 
     private static HeatmapSummary BuildHeatmap365(

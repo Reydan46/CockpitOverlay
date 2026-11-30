@@ -925,7 +925,7 @@ public sealed class TokenUsageScanner
         return trimmed.Trim('"', '[', ']');
     }
 
-    private static string ResolveTitle(string conversationId, string? title, string? preview, string? agentName)
+    internal static string ResolveTitle(string conversationId, string? title, string? preview, string? agentName)
     {
         if (!string.IsNullOrWhiteSpace(title))
             return title!.Trim();

@@ -37,6 +37,8 @@ internal static class Program
         Run("Protobuf & TokenUsageScanner: разбор gen_metadata без двойного учёта Thinking и нормализация путей", TestProtobufAndNormalization);
         Run("TokenPricing: точный расчёт эквивалентной стоимости API и форматирование", TestTokenPricingAndFormatting);
         Run("TokenUsageScanner + Aggregator: склейка IDE + CLI SQLite баз, субагенты, фильтры и кэш", TestDualStoreScannerAndAggregator);
+        Run("TokenUsageAggregator: группировка субагентов и роёв под родительскую сессию", TestSubagentGroupingTree);
+        Run("ActiveSessionContextMonitor: контекстное окно активной сессии, лимиты моделей и фильтр субагентов", TestActiveSessionContextMonitor);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -680,8 +682,8 @@ internal static class Program
             AssertEqual(report2.CacheHits, 4, "Second scan hits disk/memory cache");
             AssertEqual(report2.CacheMisses, 0, "Second scan 0 cache misses");
 
-            // Aggregate with default filter (HideEmptySessions = true)
-            var snap = TokenUsageAggregator.Build(report2, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true });
+            // Aggregate with flat sessions (HideEmptySessions = true, GroupSubagents = false)
+            var snap = TokenUsageAggregator.Build(report2, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true, GroupSubagents = false });
             AssertEqual(snap.MatchingSessionCount, 3, "Empty 0-turn CLI session hidden by default");
             AssertEqual(snap.TotalTurnCount, 3, "3 total LLM turns across IDE + CLI + Subagent");
             AssertEqual(snap.InputTokens, 170_000L, "Merged InputTokens (100k + 50k + 20k)");
@@ -725,10 +727,217 @@ internal static class Program
             AssertEqual(snapDay.TotalTokens, snap.Heatmap.PeakDayTokens, "SpecificDayLocal matches peak day tokens");
 
             // Unchecking HideEmptySessions reveals empty session with clear label (never 'Unknown')
-            var snapWithEmpty = TokenUsageAggregator.Build(report2, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = false });
+            var snapWithEmpty = TokenUsageAggregator.Build(report2, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = false, GroupSubagents = false });
             AssertEqual(snapWithEmpty.MatchingSessionCount, 4, "4 sessions when HideEmptySessions=false");
             var emptyRow = snapWithEmpty.Sessions.First(s => s.ConversationId == emptyCliId);
             AssertEqual(emptyRow.PrimaryModelLabel, "— (пустая)", "Empty session clearly labeled");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestSubagentGroupingTree()
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var parentId = "parent-11111111";
+        var child1Id = "child-22222222";
+        var grandChildId = "grand-33333333";
+        var orphanSubId = "orphan-44444444";
+
+        var sessions = new List<SessionUsageEntry>
+        {
+            new(
+                ConversationId: parentId,
+                Title: "Main feature task",
+                WorkspaceName: "CockpitOverlay",
+                WorkspacePath: @"D:\Programming\CCharp\CockpitOverlay",
+                Surface: SessionSurfaceKind.VsCode,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: null,
+                ParentConversationId: null,
+                GroupId: null,
+                StepCount: 10,
+                CreatedAtMs: nowMs - 60_000,
+                LastModifiedAtMs: nowMs - 30_000,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(nowMs - 40_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 2, 10_000, 1_000, 2_000, 50_000, 0),
+                }),
+            new(
+                ConversationId: child1Id,
+                Title: "Researcher subagent",
+                WorkspaceName: "CockpitOverlay",
+                WorkspacePath: @"D:\Programming\CCharp\CockpitOverlay",
+                Surface: SessionSurfaceKind.Subagent,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: "research",
+                ParentConversationId: parentId,
+                GroupId: null,
+                StepCount: 4,
+                CreatedAtMs: nowMs - 50_000,
+                LastModifiedAtMs: nowMs - 20_000,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(nowMs - 25_000, "Gemini 4 Carbon (Medium)", "Gemini 4 Carbon (Medium)", "Google Gemini", 1, 5_000, 500, 1_000, 20_000, 0),
+                }),
+            new(
+                ConversationId: grandChildId,
+                Title: "Nested helper worker",
+                WorkspaceName: "CockpitOverlay",
+                WorkspacePath: @"D:\Programming\CCharp\CockpitOverlay",
+                Surface: SessionSurfaceKind.Swarm,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: "worker-1",
+                ParentConversationId: child1Id,
+                GroupId: "swarm-1",
+                StepCount: 3,
+                CreatedAtMs: nowMs - 45_000,
+                LastModifiedAtMs: nowMs - 10_000,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(nowMs - 15_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 4_000, 200, 800, 10_000, 0),
+                }),
+            new(
+                ConversationId: orphanSubId,
+                Title: "Orphan subagent",
+                WorkspaceName: "CockpitOverlay",
+                WorkspacePath: @"D:\Programming\CCharp\CockpitOverlay",
+                Surface: SessionSurfaceKind.Subagent,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: "browser",
+                ParentConversationId: "missing-parent-9999",
+                GroupId: null,
+                StepCount: 2,
+                CreatedAtMs: nowMs - 35_000,
+                LastModifiedAtMs: nowMs - 5_000,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(nowMs - 5_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 2_000, 100, 400, 5_000, 0),
+                }),
+        };
+
+        var report = new TokenScanReport(
+            IdeDataDir: "ide",
+            CliDataDir: "cli",
+            IdeDirExists: true,
+            CliDirExists: false,
+            DbFilesChecked: 4,
+            CacheHits: 0,
+            CacheMisses: 4,
+            DurationMs: 1,
+            SyncedAt: DateTimeOffset.UtcNow,
+            Sessions: sessions);
+
+        // Grouped mode: parent absorbs both direct child and grandchild; orphan stays top-level
+        var grouped = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, GroupSubagents = true });
+        AssertEqual(grouped.Sessions.Count, 2, "2 top-level rows in grouped mode (parent + orphan)");
+
+        var parentRow = grouped.Sessions.First(s => s.ConversationId == parentId);
+        AssertEqual(parentRow.ChildCount, 2, "Parent contains child and grandchild");
+        AssertEqual(parentRow.TurnCount, 4, "Grouped TurnCount sums parent + children");
+        AssertEqual(parentRow.OwnTurnCount, 2, "OwnTurnCount preserves parent turns");
+        AssertEqual(parentRow.TotalTokens, 104_500L, "Grouped TotalTokens = 63000 + 26500 + 15000");
+        AssertEqual(parentRow.OwnTotalTokens, 63_000L, "OwnTotalTokens preserves parent total");
+        AssertEqual(parentRow.ModelBreakdowns.Count, 2, "Merged model breakdowns include child model");
+        AssertEqual(parentRow.UpdatedAtMs, nowMs - 10_000, "Grouped UpdatedAtMs takes latest child timestamp");
+
+        // Search by child agent name still matches parent group
+        var byChildSearch = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, GroupSubagents = true, SearchQuery = "worker-1" });
+        AssertEqual(byChildSearch.Sessions.Count, 1, "Search by child agent matches parent row");
+        AssertEqual(byChildSearch.Sessions[0].ConversationId, parentId, "Matched row is parent");
+
+        // Flat mode shows all 4 rows separately
+        var flat = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, GroupSubagents = false });
+        AssertEqual(flat.Sessions.Count, 4, "4 rows in flat mode");
+
+        // Filtering explicitly by Subagent surface keeps subagents visible (does not hide them under parents)
+        var onlySub = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, GroupSubagents = true, Surface = SessionSurfaceKind.Subagent });
+        AssertEqual(onlySub.Sessions.Count, 2, "Subagent surface filter shows both subagents flat");
+    }
+
+    private static void TestActiveSessionContextMonitor()
+    {
+        AssertEqual(TokenPricing.GetContextWindowTokens("Gemini 4 Neon (Medium)", "Google Gemini"), 1_000_000L, "Gemini 1M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("Claude Sonnet 4.5", "Anthropic Claude"), 200_000L, "Claude 200K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5", "OpenAI"), 400_000L, "OpenAI 400K window");
+
+        var cfgPath = Path.Combine(Path.GetTempPath(), $"cockpit-ctx-cfg-{Guid.NewGuid():N}.json");
+        try
+        {
+            var cfg = OverlayConfig.Load(cfgPath);
+            AssertEqual(cfg.ContextBar, true, "ContextBar defaults to true");
+            cfg.ContextBar = false;
+            cfg.Save(cfgPath);
+            var reloaded = OverlayConfig.Load(cfgPath);
+            AssertEqual(reloaded.ContextBar, false, "ContextBar persists false");
+        }
+        finally
+        {
+            try { File.Delete(cfgPath); } catch { }
+        }
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"cockpit-ctx-test-{Guid.NewGuid():N}");
+        var ideDir = Path.Combine(tempRoot, "antigravity");
+        var cliDir = Path.Combine(tempRoot, "antigravity-cli");
+        Directory.CreateDirectory(Path.Combine(ideDir, "conversations"));
+        Directory.CreateDirectory(Path.Combine(cliDir, "conversations"));
+
+        try
+        {
+            var nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var mainId = "aaaaaaaa-1111-1111-1111-111111111111";
+            var subId = "bbbbbbbb-2222-2222-2222-222222222222";
+
+            CreateSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), new[]
+            {
+                (mainId, "Active IDE Session", "", 8, "2026-11-30 12:00:00Z", "[\"file:///D:/App\"]", "", "", "", 0, ""),
+                (subId, "Fresh Subagent", "", 2, "2026-11-30 12:05:00Z", "[\"file:///D:/App\"]", "", "research", mainId, 1, ""),
+            });
+
+            var mainDb = Path.Combine(ideDir, "conversations", mainId + ".db");
+            var subDb = Path.Combine(ideDir, "conversations", subId + ".db");
+
+            CreateConversationDb(
+                mainDb,
+                mainId,
+                sourceCode: 1,
+                workspaceUri: "file:///D:/App",
+                stepSec: nowSec - 120,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 20_000L, 500L, 1_000L, 30_000L),
+                    (1533L, "Gemini 4 Neon (Medium)", 50_000L, 800L, 1_500L, 100_000L),
+                });
+
+            CreateConversationDb(
+                subDb,
+                subId,
+                sourceCode: 1,
+                workspaceUri: "file:///D:/App",
+                stepSec: nowSec - 30,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 5_000L, 100L, 200L, 10_000L),
+                });
+
+            // Make subagent DB even newer than main DB — monitor must still pick main session!
+            File.SetLastWriteTimeUtc(mainDb, DateTime.UtcNow.AddSeconds(-20));
+            File.SetLastWriteTimeUtc(subDb, DateTime.UtcNow.AddSeconds(-2));
+
+            var ctx = ActiveSessionContextMonitor.ScanLatestActiveSession(ideDir, cliDir);
+            Assert(ctx is not null, "ActiveSessionContext must be detected");
+            AssertEqual(ctx!.ConversationId, mainId, "Must skip subagent and select main session");
+            AssertEqual(ctx.Title, "Active IDE Session", "Resolved session title");
+            AssertEqual(ctx.ContextTokens, 150_000L, "Latest gen_metadata context = Input(50k) + CacheRead(100k)");
+            AssertEqual(ctx.MaxContextTokens, 1_000_000L, "Gemini 1M limit");
+            Assert(Math.Abs(ctx.FillPercent - 15.0) < 0.01, $"Expected ~15.0% fill, got {ctx.FillPercent}");
+            AssertEqual(ctx.Surface, SessionSurfaceKind.VsCode, "Detected IDE surface");
         }
         finally
         {

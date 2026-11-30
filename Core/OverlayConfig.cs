@@ -24,6 +24,7 @@ public sealed class OverlayConfig
     public int WidgetOffset { get; set; } = 0;
     public bool WidgetPinned { get; set; } = false;
     public bool ColorLevels { get; set; } = true;
+    public bool ContextBar { get; set; } = true;
     public int PollIntervalSeconds { get; set; } = DefaultPollIntervalSeconds;
     public string? CockpitDataDir { get; set; } = null;
     public string SwitchPlatform { get; set; } = CockpitProtocol.AntigravityIdePlatform;

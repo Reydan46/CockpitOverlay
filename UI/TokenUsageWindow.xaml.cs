@@ -184,6 +184,20 @@ public partial class TokenUsageWindow : Window
         string CostText,
         string ShareText);
 
+    public sealed record SessionChildDetailVM(
+        string ConversationId,
+        string Title,
+        string Subtitle,
+        string FullTooltip,
+        string SurfaceLabel,
+        Brush BadgeBackground,
+        Brush BadgeBorder,
+        Brush BadgeForeground,
+        string ModelLabel,
+        string TurnsText,
+        string TotalText,
+        string CostText);
+
     public sealed record SessionRowVM(
         string ConversationId,
         string WorkspacePath,
@@ -192,6 +206,9 @@ public partial class TokenUsageWindow : Window
         Visibility DetailVisibility,
         string Title,
         string Subtitle,
+        Visibility ChildBadgeVisibility,
+        string ChildBadgeText,
+        string ChildBadgeTooltip,
         string SurfaceLabel,
         Brush BadgeBackground,
         Brush BadgeBorder,
@@ -213,7 +230,10 @@ public partial class TokenUsageWindow : Window
         string DetailMetaLine2,
         Visibility WorkspaceActionsVisibility,
         Visibility OpenFolderVisibility,
-        IReadOnlyList<SessionModelDetailVM> ModelBreakdowns);
+        IReadOnlyList<SessionModelDetailVM> ModelBreakdowns,
+        Visibility ChildrenSectionVisibility,
+        string ChildrenHeaderText,
+        IReadOnlyList<SessionChildDetailVM> ChildDetails);
 
     public TokenUsageWindow(
         TokenUsageScanner scanner,
@@ -438,6 +458,7 @@ public partial class TokenUsageWindow : Window
         var model = (ModelCombo.SelectedItem as ComboChoice<string?>)?.Value;
         var workspace = (WorkspaceCombo.SelectedItem as ComboChoice<string?>)?.Value;
         bool hideEmpty = HideEmptyCheck.IsChecked == true;
+        bool groupSubagents = GroupSubagentsCheck?.IsChecked != false;
         var query = SearchBox.Text;
 
         return new TokenDashboardFilter
@@ -449,6 +470,7 @@ public partial class TokenUsageWindow : Window
             ModelDisplayName = model,
             WorkspaceKey = workspace,
             HideEmptySessions = hideEmpty,
+            GroupSubagents = groupSubagents,
             SearchQuery = query,
         };
     }
@@ -1037,6 +1059,36 @@ public partial class TokenUsageWindow : Window
                 CostText: TokenPricing.FormatApproxUsd(mb.CostUsd),
                 ShareText: TokenPricing.FormatPercent(mb.SharePercent))).ToList();
 
+            var children = s.ChildSessions;
+            bool hasChildren = children.Count > 0;
+            var childVms = hasChildren
+                ? children.Select(ch =>
+                {
+                    var (cbg, cbd, cfg) = GetSurfaceBrushes(ch.Surface);
+                    var subParts = new List<string> { $"#{ch.ShortId}" };
+                    if (!string.IsNullOrWhiteSpace(ch.AgentName))
+                        subParts.Add($"агент: {ch.AgentName}");
+                    subParts.Add($"Cache Hit: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
+                    return new SessionChildDetailVM(
+                        ConversationId: ch.ConversationId,
+                        Title: ch.Title,
+                        Subtitle: string.Join(" · ", subParts),
+                        FullTooltip: $"{ch.Title}\nID: {ch.ConversationId}\nInput: {TokenPricing.FormatCompactTokens(ch.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(ch.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(ch.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(ch.CacheTokens)}",
+                        SurfaceLabel: ch.SurfaceLabel,
+                        BadgeBackground: cbg,
+                        BadgeBorder: cbd,
+                        BadgeForeground: cfg,
+                        ModelLabel: ch.PrimaryModelLabel,
+                        TurnsText: $"{ch.TurnCount} ход.",
+                        TotalText: TokenPricing.FormatCompactTokens(ch.TotalTokens),
+                        CostText: TokenPricing.FormatApproxUsd(ch.CostUsd));
+                }).ToList()
+                : new List<SessionChildDetailVM>();
+
+            string childHeader = hasChildren
+                ? $"Вложенные субагенты и воркеры ({children.Count})   ·   Основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)} ({s.OwnTurnCount} ход., {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
+                : string.Empty;
+
             return new SessionRowVM(
                 ConversationId: s.ConversationId,
                 WorkspacePath: s.WorkspacePath,
@@ -1045,6 +1097,11 @@ public partial class TokenUsageWindow : Window
                 DetailVisibility: isExpanded ? Visibility.Visible : Visibility.Collapsed,
                 Title: s.Title,
                 Subtitle: $"{wsDisplay} · #{s.ShortId}",
+                ChildBadgeVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
+                ChildBadgeText: hasChildren ? $"+{children.Count}" : string.Empty,
+                ChildBadgeTooltip: hasChildren
+                    ? $"Суммарно включает {children.Count} вложенных субагентов/воркеров (основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)}, {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
+                    : string.Empty,
                 SurfaceLabel: s.SurfaceLabel,
                 BadgeBackground: bg,
                 BadgeBorder: bd,
@@ -1072,7 +1129,10 @@ public partial class TokenUsageWindow : Window
                 DetailMetaLine2: detailLine2,
                 WorkspaceActionsVisibility: hasPath ? Visibility.Visible : Visibility.Collapsed,
                 OpenFolderVisibility: folderExists ? Visibility.Visible : Visibility.Collapsed,
-                ModelBreakdowns: breakdownVms);
+                ModelBreakdowns: breakdownVms,
+                ChildrenSectionVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
+                ChildrenHeaderText: childHeader,
+                ChildDetails: childVms);
         }).ToList();
     }
 

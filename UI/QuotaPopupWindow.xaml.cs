@@ -34,6 +34,7 @@ public partial class QuotaPopupWindow : Window
         IReadOnlyList<QuotaRowVM> Rows);
 
     private static readonly Brush GoodBrush = Freeze(Color.FromRgb(0x4A, 0xDE, 0x80));
+    private static readonly Brush SkyBrush = Freeze(Color.FromRgb(0x38, 0xBD, 0xF8));
     private static readonly Brush WarnBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
     private static readonly Brush BadBrush = Freeze(Color.FromRgb(0xF8, 0x71, 0x71));
     private static readonly Brush MutedBrush = Freeze(Color.FromRgb(0x9A, 0xA3, 0xB8));
@@ -132,7 +133,9 @@ public partial class QuotaPopupWindow : Window
         bool isRefreshing,
         string? switchingAccountId = null,
         string? switchError = null,
-        bool colorLevels = true)
+        bool colorLevels = true,
+        ActiveSessionContext? sessionContext = null,
+        bool showContextBar = true)
     {
         var now = DateTimeOffset.UtcNow;
 
@@ -225,6 +228,8 @@ public partial class QuotaPopupWindow : Window
             }
         }
 
+        UpdateContextSection(sessionContext, showContextBar, colorLevels);
+
         if (!string.IsNullOrWhiteSpace(switchError))
         {
             FooterText.Foreground = BadBrush;
@@ -244,6 +249,41 @@ public partial class QuotaPopupWindow : Window
             else
                 FooterText.Text = "Waiting for data…";
         }
+    }
+
+    private void UpdateContextSection(ActiveSessionContext? ctx, bool showContextBar, bool colorLevels)
+    {
+        if (!showContextBar || ctx is null || ctx.ContextTokens <= 0)
+        {
+            ContextCard.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ContextCard.Visibility = Visibility.Visible;
+        ContextTitleText.Text = ctx.Title;
+        ContextSurfaceText.Text = ctx.Surface == SessionSurfaceKind.Cli ? "CLI" : "IDE";
+
+        double pct = Math.Clamp(ctx.FillPercent, 0.0, 100.0);
+        ContextProgressBar.Value = pct;
+        ContextProgressBar.Foreground = !colorLevels
+            ? AccentBrush
+            : pct >= 80.0
+                ? BadBrush
+                : pct >= 50.0
+                    ? WarnBrush
+                    : SkyBrush;
+
+        string usedStr = TokenPricing.FormatCompactTokens(ctx.ContextTokens);
+        string maxStr = TokenPricing.FormatCompactTokens(ctx.MaxContextTokens);
+        int pctRounded = (int)Math.Round(pct);
+        ContextValueText.Text = $"{usedStr} / {maxStr} ({pctRounded}%)";
+        ContextValueText.Foreground = colorLevels && pct >= 80.0 ? BadBrush : TextBrush;
+
+        ContextCard.ToolTip =
+            $"{ctx.Title}\n" +
+            $"Модель: {ctx.ModelDisplayName}\n" +
+            $"Контекст: {TokenPricing.FormatGroupedInt(ctx.ContextTokens)} / {TokenPricing.FormatGroupedInt(ctx.MaxContextTokens)} ({pct:F1}%)\n" +
+            $"Обновлено: {ctx.UpdatedAt.ToLocalTime():HH:mm:ss}";
     }
 
     private static OtherAccountVM ToOtherVm(AccountQuotaState acc, DateTimeOffset now, string? switchingAccountId, bool colorLevels)

@@ -914,6 +914,7 @@
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="360" />
                             </Grid.ColumnDefinitions>
 
@@ -924,7 +925,18 @@
                                        FontWeight="SemiBold"
                                        VerticalAlignment="Center" />
 
-                            <Border Grid.Column="1"
+                            <CheckBox x:Name="GroupSubagentsCheck"
+                                      Grid.Column="1"
+                                      Style="{StaticResource DarkCheckBoxStyle}"
+                                      Content="Группировать субагентов"
+                                      IsChecked="True"
+                                      VerticalAlignment="Center"
+                                      Margin="0,0,16,0"
+                                      ToolTip="Объединяет субагентов и воркеров роя под родительскую сессию с суммарным расходом"
+                                      Checked="FilterControl_Changed"
+                                      Unchecked="FilterControl_Changed" />
+
+                            <Border Grid.Column="2"
                                     Background="{StaticResource CardBgBrush}"
                                     BorderBrush="{StaticResource BorderBrush}"
                                     BorderThickness="1"
@@ -1018,14 +1030,30 @@
                                                 </Grid.ColumnDefinitions>
 
                                                 <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                                    <StackPanel Orientation="Horizontal">
-                                                        <TextBlock Text="{Binding ExpandChevron}" FontSize="12" Foreground="{StaticResource AccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                    <DockPanel>
+                                                        <TextBlock DockPanel.Dock="Left" Text="{Binding ExpandChevron}" FontSize="12" Foreground="{StaticResource AccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                        <Border DockPanel.Dock="Right"
+                                                                Visibility="{Binding ChildBadgeVisibility}"
+                                                                Background="#28A78BFA"
+                                                                BorderBrush="#55A78BFA"
+                                                                BorderThickness="1"
+                                                                CornerRadius="4"
+                                                                Padding="5,1"
+                                                                Margin="6,0,0,0"
+                                                                VerticalAlignment="Center"
+                                                                ToolTip="{Binding ChildBadgeTooltip}">
+                                                            <TextBlock Text="{Binding ChildBadgeText}"
+                                                                       FontSize="10.5"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="#FFC0AAFF" />
+                                                        </Border>
                                                         <TextBlock Text="{Binding Title}"
                                                                    FontSize="13.5"
                                                                    FontWeight="SemiBold"
                                                                    Foreground="{StaticResource TextBrush}"
-                                                                   TextTrimming="CharacterEllipsis" />
-                                                    </StackPanel>
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   VerticalAlignment="Center" />
+                                                    </DockPanel>
                                                     <TextBlock Text="{Binding Subtitle}"
                                                                FontSize="12"
                                                                Foreground="{StaticResource DimBrush}"
@@ -1138,6 +1166,93 @@
                                                         </DataTemplate>
                                                     </ItemsControl.ItemTemplate>
                                                 </ItemsControl>
+
+                                                <!-- Grouped Child Subagents / Swarm Workers -->
+                                                <StackPanel Visibility="{Binding ChildrenSectionVisibility}" Margin="0,10,0,0">
+                                                    <TextBlock Text="{Binding ChildrenHeaderText}"
+                                                               FontSize="12"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="#FFC0AAFF"
+                                                               Margin="0,0,0,5" />
+                                                    <ItemsControl ItemsSource="{Binding ChildDetails}" Focusable="False">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <Border BorderBrush="#FF263145" BorderThickness="0,1,0,0" Padding="0,5">
+                                                                    <Grid>
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="2.5*" />
+                                                                            <ColumnDefinition Width="96" />
+                                                                            <ColumnDefinition Width="1.6*" />
+                                                                            <ColumnDefinition Width="72" />
+                                                                            <ColumnDefinition Width="90" />
+                                                                            <ColumnDefinition Width="86" />
+                                                                            <ColumnDefinition Width="Auto" />
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <StackPanel Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                                            <TextBlock Text="{Binding Title}"
+                                                                                       FontSize="12.5"
+                                                                                       FontWeight="SemiBold"
+                                                                                       Foreground="{StaticResource TextBrush}"
+                                                                                       TextTrimming="CharacterEllipsis"
+                                                                                       ToolTip="{Binding FullTooltip}" />
+                                                                            <TextBlock Text="{Binding Subtitle}"
+                                                                                       FontSize="11"
+                                                                                       Foreground="{StaticResource DimBrush}"
+                                                                                       TextTrimming="CharacterEllipsis" />
+                                                                        </StackPanel>
+                                                                        <Border Grid.Column="1"
+                                                                                HorizontalAlignment="Left"
+                                                                                VerticalAlignment="Center"
+                                                                                Background="{Binding BadgeBackground}"
+                                                                                BorderBrush="{Binding BadgeBorder}"
+                                                                                BorderThickness="1"
+                                                                                CornerRadius="4"
+                                                                                Padding="6,1">
+                                                                            <TextBlock Text="{Binding SurfaceLabel}"
+                                                                                       FontSize="11"
+                                                                                       FontWeight="SemiBold"
+                                                                                       Foreground="{Binding BadgeForeground}" />
+                                                                        </Border>
+                                                                        <TextBlock Grid.Column="2"
+                                                                                   Text="{Binding ModelLabel}"
+                                                                                   FontSize="12"
+                                                                                   Foreground="{StaticResource SubtleBrush}"
+                                                                                   TextTrimming="CharacterEllipsis"
+                                                                                   VerticalAlignment="Center"
+                                                                                   Margin="0,0,8,0" />
+                                                                        <TextBlock Grid.Column="3"
+                                                                                   Text="{Binding TurnsText}"
+                                                                                   FontSize="12"
+                                                                                   Foreground="{StaticResource SubtleBrush}"
+                                                                                   HorizontalAlignment="Right"
+                                                                                   VerticalAlignment="Center" />
+                                                                        <TextBlock Grid.Column="4"
+                                                                                   Text="{Binding TotalText}"
+                                                                                   FontSize="12.5"
+                                                                                   FontWeight="Bold"
+                                                                                   Foreground="{StaticResource TextBrush}"
+                                                                                   HorizontalAlignment="Right"
+                                                                                   VerticalAlignment="Center" />
+                                                                        <TextBlock Grid.Column="5"
+                                                                                   Text="{Binding CostText}"
+                                                                                   FontSize="12"
+                                                                                   Foreground="{StaticResource SubtleBrush}"
+                                                                                   HorizontalAlignment="Right"
+                                                                                   VerticalAlignment="Center" />
+                                                                        <Button Grid.Column="6"
+                                                                                Style="{StaticResource SmallBtnStyle}"
+                                                                                Content="📋"
+                                                                                Padding="6,2"
+                                                                                Margin="8,0,0,0"
+                                                                                Tag="{Binding ConversationId}"
+                                                                                ToolTip="Копировать ID дочерней сессии"
+                                                                                Click="CopySessionId_Click" />
+                                                                    </Grid>
+                                                                </Border>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+                                                </StackPanel>
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>

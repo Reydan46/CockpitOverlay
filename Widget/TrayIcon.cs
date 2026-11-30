@@ -15,6 +15,7 @@ public sealed class TrayIcon : IDisposable
     private readonly ToolStripMenuItem refreshItem;
     private readonly ToolStripMenuItem widgetItem;
     private readonly ToolStripMenuItem pinItem;
+    private readonly ToolStripMenuItem contextBarItem;
     private readonly ToolStripMenuItem colorItem;
     private readonly ToolStripMenuItem autostartItem;
     private readonly NativeWindow anchor = new();
@@ -26,6 +27,7 @@ public sealed class TrayIcon : IDisposable
     public event Action? ForceRefresh;
     public event Action? ToggleWidget;
     public event Action? TogglePin;
+    public event Action? ToggleContextBar;
     public event Action? ToggleColorLevels;
     public event Action? ToggleAutostart;
     public event Action? Exit;
@@ -54,6 +56,10 @@ public sealed class TrayIcon : IDisposable
         {
             CheckOnClick = false,
         };
+        contextBarItem = new ToolStripMenuItem("Context bar", null, (_, _) => ToggleContextBar?.Invoke())
+        {
+            CheckOnClick = false,
+        };
         colorItem = new ToolStripMenuItem("Color levels", null, (_, _) => ToggleColorLevels?.Invoke())
         {
             CheckOnClick = false,
@@ -71,6 +77,7 @@ public sealed class TrayIcon : IDisposable
         menu.Items.Add(refreshItem);
         menu.Items.Add(widgetItem);
         menu.Items.Add(pinItem);
+        menu.Items.Add(contextBarItem);
         menu.Items.Add(colorItem);
         menu.Items.Add(autostartItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -109,12 +116,14 @@ public sealed class TrayIcon : IDisposable
         bool isRefreshing,
         bool widgetOn,
         bool pinned,
+        bool contextBar,
         bool colorLevels,
         bool autostart)
     {
         widgetItem.Checked = widgetOn;
         pinItem.Checked = pinned;
         pinItem.Enabled = widgetOn;
+        contextBarItem.Checked = contextBar;
         colorItem.Checked = colorLevels;
         autostartItem.Checked = autostart;
         refreshItem.Enabled = snapshot.State == ConnectionState.Connected && !isRefreshing;

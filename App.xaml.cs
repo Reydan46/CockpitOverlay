@@ -19,6 +19,7 @@ public partial class App : Application
     private OverlayConfig config = new();
     private string configPath = string.Empty;
     private QuotaMonitorService? monitor;
+    private ActiveSessionContextMonitor? contextMonitor;
     private TaskbarWidget? widget;
     private QuotaPopupWindow? popup;
     private TokenUsageWindow? tokenWindow;
@@ -76,6 +77,11 @@ public partial class App : Application
         monitor.RefreshingChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
         monitor.SwitchingChanged += () => Dispatcher.BeginInvoke(RefreshViews);
 
+        contextMonitor = new ActiveSessionContextMonitor(
+            () => config.AntigravityDataDir,
+            () => config.AntigravityCliDataDir);
+        contextMonitor.ContextChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
+
         popup = new QuotaPopupWindow();
         popup.RefreshRequested += () => _ = monitor.RefreshAsync(forceRefresh: true);
         popup.OpenTokenUsageRequested += OpenTokenUsageDashboard;
@@ -121,6 +127,14 @@ public partial class App : Application
                 widget.Pinned = config.WidgetPinned;
             RefreshViews();
         };
+        tray.ToggleContextBar += () =>
+        {
+            config.ContextBar = !config.ContextBar;
+            config.Save(configPath);
+            if (widget is not null)
+                widget.ShowContextBar = config.ContextBar;
+            RefreshViews();
+        };
         tray.ToggleColorLevels += () =>
         {
             config.ColorLevels = !config.ColorLevels;
@@ -146,6 +160,7 @@ public partial class App : Application
         SetWidget(config.WidgetEnabled);
         RefreshViews();
         monitor.Start();
+        contextMonitor.Start();
     }
 
     private void SetWidget(bool enabled)
@@ -157,6 +172,7 @@ public partial class App : Application
                 Offset = config.WidgetOffset,
                 Pinned = config.WidgetPinned,
                 ColorLevels = config.ColorLevels,
+                ShowContextBar = config.ContextBar,
             };
             widget.Moved += () =>
             {
@@ -256,7 +272,9 @@ public partial class App : Application
             monitor.IsRefreshing,
             monitor.SwitchingAccountId,
             monitor.LastErrorMessage,
-            config.ColorLevels);
+            config.ColorLevels,
+            contextMonitor?.Current,
+            config.ContextBar);
 
         if (widget is not null && widget.Visible)
         {
@@ -302,16 +320,25 @@ public partial class App : Application
     {
         if (monitor is null) return;
         var snap = monitor.Current;
+        var ctx = contextMonitor?.Current;
 
-        widget?.Update(snap);
+        widget?.Update(snap, ctx);
         if (popup is not null && popup.IsVisible)
-            popup.UpdateView(snap, monitor.IsRefreshing, monitor.SwitchingAccountId, monitor.LastErrorMessage, config.ColorLevels);
+            popup.UpdateView(
+                snap,
+                monitor.IsRefreshing,
+                monitor.SwitchingAccountId,
+                monitor.LastErrorMessage,
+                config.ColorLevels,
+                ctx,
+                config.ContextBar);
 
         tray?.UpdateState(
             snap,
             monitor.IsRefreshing,
             widget is not null,
             config.WidgetPinned,
+            config.ContextBar,
             config.ColorLevels,
             autostartEnabled);
     }
@@ -330,6 +357,8 @@ public partial class App : Application
         tokenWindow = null;
         popup?.Close();
         popup = null;
+        contextMonitor?.Dispose();
+        contextMonitor = null;
         monitor?.Dispose();
         monitor = null;
         Shutdown();
@@ -339,6 +368,7 @@ public partial class App : Application
     {
         widget?.Dispose();
         tray?.Dispose();
+        contextMonitor?.Dispose();
         monitor?.Dispose();
         wakeEvent?.Dispose();
         mutex?.Dispose();
