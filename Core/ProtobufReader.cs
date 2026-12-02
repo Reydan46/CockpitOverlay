@@ -148,4 +148,27 @@ internal ref struct ProtobufReader
         timestampMs = seconds * 1000L + nanos / 1_000_000L;
         return true;
     }
+
+    public static bool TryReadDurationMs(ReadOnlySpan<byte> message, out long durationMs)
+    {
+        durationMs = 0;
+        long seconds = 0;
+        long nanos = 0;
+        var reader = new ProtobufReader(message);
+        while (reader.TryReadTag(out int field, out int wt))
+        {
+            if (field == 1 && wt == WireVarint && reader.TryReadInt64(out var s))
+                seconds = s;
+            else if (field == 2 && wt == WireVarint && reader.TryReadInt64(out var n))
+                nanos = n;
+            else if (!reader.TrySkip(wt))
+                break;
+        }
+
+        if (seconds < 0 || nanos < 0 || (seconds == 0 && nanos == 0))
+            return false;
+
+        durationMs = seconds * 1000L + (nanos + 500_000L) / 1_000_000L;
+        return durationMs > 0;
+    }
 }

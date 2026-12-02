@@ -10,6 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using CockpitOverlay.Core;
 using CockpitOverlay.Native;
@@ -26,6 +27,8 @@ public partial class TokenUsageWindow : Window
     private static readonly SolidColorBrush TextSubtleBrush = Freeze(Color.FromRgb(0xA6, 0xB0, 0xC3));
     private static readonly SolidColorBrush TextDimBrush = Freeze(Color.FromRgb(0x78, 0x83, 0x9B));
     private static readonly SolidColorBrush HighCacheHitBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
+    private static readonly SolidColorBrush FastSpeedBrush = Freeze(Color.FromRgb(0x38, 0xBD, 0xF8));
+    private static readonly SolidColorBrush SlowSpeedBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
     private static readonly SolidColorBrush AccentTextBrush = Freeze(Color.FromRgb(0x8E, 0xA6, 0xFF));
     private static readonly SolidColorBrush GridLineBrush = Freeze(Color.FromArgb(0x55, 0x2A, 0x34, 0x48));
     private static readonly SolidColorBrush AxisLabelBrush = Freeze(Color.FromRgb(0x8A, 0x96, 0xB0));
@@ -142,6 +145,8 @@ public partial class TokenUsageWindow : Window
         string Turns,
         string Input,
         string GenOut,
+        string Speed,
+        Brush SpeedForeground,
         string Total,
         string Cost,
         string ShareText);
@@ -180,6 +185,8 @@ public partial class TokenUsageWindow : Window
         string ThinkingText,
         string OutputText,
         string CacheText,
+        string SpeedText,
+        string SpeedTooltip,
         string TotalText,
         string CostText,
         string ShareText);
@@ -223,6 +230,9 @@ public partial class TokenUsageWindow : Window
         string Cache,
         string CacheHit,
         Brush CacheHitForeground,
+        string Speed,
+        Brush SpeedForeground,
+        string SpeedTooltip,
         string Total,
         string Cost,
         string UpdatedText,
@@ -538,6 +548,16 @@ public partial class TokenUsageWindow : Window
         CardCacheHitValueText.Text = TokenPricing.FormatPercent(snap.CacheHitPercent);
         CardCacheHitSubText.Text = $"из {TokenPricing.FormatCompactTokens(promptTotal)} промпта";
 
+        bool hasGlobalSpeed = snap.AvgTokensPerSecond > 0;
+        KpiSpeedValueText.Text = hasGlobalSpeed ? FormatSpeedCompact(snap.AvgTokensPerSecond) : "—";
+        KpiSpeedValueText.Foreground = hasGlobalSpeed ? GetSpeedBrush(snap.AvgTokensPerSecond) : TextDimBrush;
+        KpiSpeedSubText.Text = hasGlobalSpeed
+            ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · E2E {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}"
+            : "нет данных тайминга";
+        KpiSpeedCardBorder.ToolTip = hasGlobalSpeed
+            ? FormatSpeedTooltip(snap.AvgTokensPerSecond, snap.AvgE2ETokensPerSecond, snap.AvgTtftSeconds, snap.TotalStreamDurationMs, snap.TotalTtftMs)
+            : "В выбранных сессиях нет данных о времени генерации";
+
         KpiCostText.Text = TokenPricing.FormatApproxUsd(snap.TotalCostUsd);
         KpiAvgTurnCostText.Text = $"{TokenPricing.FormatPerTurnUsd(snap.AvgCostPerTurnUsd)}/х";
         KpiSummarySubText.Text = $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сесс. · {TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ход.";
@@ -685,6 +705,7 @@ public partial class TokenUsageWindow : Window
             ["Turns"] = "Ходы",
             ["Input"] = "Input",
             ["GenOut"] = "Out+Thk",
+            ["Speed"] = "tok/s",
             ["Total"] = "Всего",
             ["Cost"] = "API $",
             ["Share"] = "%",
@@ -696,6 +717,7 @@ public partial class TokenUsageWindow : Window
             "Turns" => Order(snap.Models, x => x.TurnCount, modelsSortDesc),
             "Input" => Order(snap.Models, x => x.InputTokens, modelsSortDesc),
             "GenOut" => Order(snap.Models, x => x.OutputTokens + x.ThinkingTokens, modelsSortDesc),
+            "Speed" => Order(snap.Models, x => x.TokensPerSecond, modelsSortDesc),
             "Cost" => Order(snap.Models, x => x.CostUsd, modelsSortDesc),
             "Share" => Order(snap.Models, x => x.SharePercent, modelsSortDesc),
             _ => Order(snap.Models, x => x.TotalTokens, modelsSortDesc),
@@ -714,20 +736,32 @@ public partial class TokenUsageWindow : Window
             ModelsNextBtn);
 
         var activeModel = snap.AppliedFilter.ModelDisplayName;
-        ModelsItemsControl.ItemsSource = pageSlice.Select(m => new ModelRowVM(
-            RawKey: m.ModelDisplayName,
-            RowBackground: string.Equals(activeModel, m.ModelDisplayName, StringComparison.OrdinalIgnoreCase)
-                ? SelectedRowBrush
-                : TransparentRowBrush,
-            Name: m.ModelDisplayName,
-            Subtitle: $"{m.ProviderName} · {m.SessionCount} сесс.",
-            RowTooltip: $"{m.ModelDisplayName}\nInput: {TokenPricing.FormatCompactTokens(m.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(m.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(m.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(m.CacheTokens)}\nНажмите для фильтра по модели",
-            Turns: TokenPricing.FormatGroupedInt(m.TurnCount),
-            Input: TokenPricing.FormatCompactTokens(m.InputTokens),
-            GenOut: TokenPricing.FormatCompactTokens(m.OutputTokens + m.ThinkingTokens),
-            Total: TokenPricing.FormatCompactTokens(m.TotalTokens),
-            Cost: TokenPricing.FormatApproxUsd(m.CostUsd),
-            ShareText: TokenPricing.FormatPercent(m.SharePercent))).ToList();
+        ModelsItemsControl.ItemsSource = pageSlice.Select(m =>
+        {
+            bool hasSpd = m.TokensPerSecond > 0;
+            string sub = hasSpd
+                ? $"{m.ProviderName} · {m.SessionCount} сесс. · TTFT {FormatTtftCompact(m.AvgTtftSeconds)}"
+                : $"{m.ProviderName} · {m.SessionCount} сесс.";
+            string speedTip = hasSpd
+                ? "\n" + FormatSpeedTooltip(m.TokensPerSecond, m.E2ETokensPerSecond, m.AvgTtftSeconds, m.StreamDurationMs, m.TtftMs)
+                : string.Empty;
+            return new ModelRowVM(
+                RawKey: m.ModelDisplayName,
+                RowBackground: string.Equals(activeModel, m.ModelDisplayName, StringComparison.OrdinalIgnoreCase)
+                    ? SelectedRowBrush
+                    : TransparentRowBrush,
+                Name: m.ModelDisplayName,
+                Subtitle: sub,
+                RowTooltip: $"{m.ModelDisplayName}\nInput: {TokenPricing.FormatCompactTokens(m.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(m.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(m.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(m.CacheTokens)}{speedTip}\nНажмите для фильтра по модели",
+                Turns: TokenPricing.FormatGroupedInt(m.TurnCount),
+                Input: TokenPricing.FormatCompactTokens(m.InputTokens),
+                GenOut: TokenPricing.FormatCompactTokens(m.OutputTokens + m.ThinkingTokens),
+                Speed: hasSpd ? FormatSpeedCompact(m.TokensPerSecond) : "—",
+                SpeedForeground: hasSpd ? GetSpeedBrush(m.TokensPerSecond) : TextDimBrush,
+                Total: TokenPricing.FormatCompactTokens(m.TotalTokens),
+                Cost: TokenPricing.FormatApproxUsd(m.CostUsd),
+                ShareText: TokenPricing.FormatPercent(m.SharePercent));
+        }).ToList();
     }
 
     private void ModelsSort_Click(object sender, RoutedEventArgs e)
@@ -986,6 +1020,7 @@ public partial class TokenUsageWindow : Window
             ["Output"] = "Output",
             ["Cache"] = "Cache",
             ["CacheHit"] = "Cache %",
+            ["Speed"] = "tok/s",
             ["Total"] = "Всего",
             ["Cost"] = "API $",
             ["Updated"] = "Обновлено",
@@ -1002,6 +1037,7 @@ public partial class TokenUsageWindow : Window
             "Output" => Order(snap.Sessions, x => x.OutputTokens, sessionsSortDesc),
             "Cache" => Order(snap.Sessions, x => x.CacheTokens, sessionsSortDesc),
             "CacheHit" => Order(snap.Sessions, x => x.CacheHitPercent, sessionsSortDesc),
+            "Speed" => Order(snap.Sessions, x => x.TokensPerSecond, sessionsSortDesc),
             "Total" => Order(snap.Sessions, x => x.TotalTokens, sessionsSortDesc),
             "Cost" => Order(snap.Sessions, x => x.CostUsd, sessionsSortDesc),
             _ => Order(snap.Sessions, x => x.UpdatedAtMs, sessionsSortDesc),
@@ -1032,11 +1068,17 @@ public partial class TokenUsageWindow : Window
             bool hasPath = !string.IsNullOrWhiteSpace(s.WorkspacePath);
             bool folderExists = hasPath && Directory.Exists(s.WorkspacePath);
 
+            bool hasSpeed = s.TokensPerSecond > 0;
             var metaParts = new List<string>
             {
                 $"Шагов: {s.StepCount}",
                 $"Cache Hit: {TokenPricing.FormatPercent(s.CacheHitPercent)}",
             };
+            if (hasSpeed)
+            {
+                metaParts.Add($"Скорость: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
+                metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
+            }
             if (s.CreatedAtMs > 0)
                 metaParts.Add($"Создана: {FormatUpdatedAt(s.CreatedAtMs)}");
             if (!string.IsNullOrWhiteSpace(s.AgentName))
@@ -1048,16 +1090,24 @@ public partial class TokenUsageWindow : Window
                 ? $"ID: {s.ConversationId}   ·   Папка: {s.WorkspacePath}"
                 : $"ID: {s.ConversationId}";
 
-            var breakdownVms = s.ModelBreakdowns.Select(mb => new SessionModelDetailVM(
-                ModelName: mb.ModelDisplayName,
-                TurnsText: $"{mb.TurnCount} ход.",
-                InputText: $"In: {TokenPricing.FormatCompactTokens(mb.InputTokens)}",
-                ThinkingText: $"Think: {TokenPricing.FormatCompactTokens(mb.ThinkingTokens)}",
-                OutputText: $"Out: {TokenPricing.FormatCompactTokens(mb.OutputTokens)}",
-                CacheText: $"Cache: {TokenPricing.FormatCompactTokens(mb.CacheTokens)}",
-                TotalText: TokenPricing.FormatCompactTokens(mb.TotalTokens),
-                CostText: TokenPricing.FormatApproxUsd(mb.CostUsd),
-                ShareText: TokenPricing.FormatPercent(mb.SharePercent))).ToList();
+            var breakdownVms = s.ModelBreakdowns.Select(mb =>
+            {
+                bool mbHasSpd = mb.TokensPerSecond > 0;
+                return new SessionModelDetailVM(
+                    ModelName: mb.ModelDisplayName,
+                    TurnsText: $"{mb.TurnCount} ход.",
+                    InputText: $"In: {TokenPricing.FormatCompactTokens(mb.InputTokens)}",
+                    ThinkingText: $"Think: {TokenPricing.FormatCompactTokens(mb.ThinkingTokens)}",
+                    OutputText: $"Out: {TokenPricing.FormatCompactTokens(mb.OutputTokens)}",
+                    CacheText: $"Cache: {TokenPricing.FormatCompactTokens(mb.CacheTokens)}",
+                    SpeedText: mbHasSpd ? FormatSpeedCompact(mb.TokensPerSecond) : "—",
+                    SpeedTooltip: mbHasSpd
+                        ? FormatSpeedTooltip(mb.TokensPerSecond, mb.E2ETokensPerSecond, mb.AvgTtftSeconds, mb.StreamDurationMs, mb.TtftMs)
+                        : "Нет данных тайминга",
+                    TotalText: TokenPricing.FormatCompactTokens(mb.TotalTokens),
+                    CostText: TokenPricing.FormatApproxUsd(mb.CostUsd),
+                    ShareText: TokenPricing.FormatPercent(mb.SharePercent));
+            }).ToList();
 
             var children = s.ChildSessions;
             bool hasChildren = children.Count > 0;
@@ -1069,11 +1119,16 @@ public partial class TokenUsageWindow : Window
                     if (!string.IsNullOrWhiteSpace(ch.AgentName))
                         subParts.Add($"агент: {ch.AgentName}");
                     subParts.Add($"Cache Hit: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
+                    if (ch.TokensPerSecond > 0)
+                        subParts.Add($"{FormatSpeedCompact(ch.TokensPerSecond)} · TTFT {FormatTtftCompact(ch.AvgTtftSeconds)}");
+                    string chSpeedTip = ch.TokensPerSecond > 0
+                        ? "\n" + FormatSpeedTooltip(ch.TokensPerSecond, ch.E2ETokensPerSecond, ch.AvgTtftSeconds, ch.StreamDurationMs, ch.TtftMs)
+                        : string.Empty;
                     return new SessionChildDetailVM(
                         ConversationId: ch.ConversationId,
                         Title: ch.Title,
                         Subtitle: string.Join(" · ", subParts),
-                        FullTooltip: $"{ch.Title}\nID: {ch.ConversationId}\nInput: {TokenPricing.FormatCompactTokens(ch.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(ch.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(ch.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(ch.CacheTokens)}",
+                        FullTooltip: $"{ch.Title}\nID: {ch.ConversationId}\nInput: {TokenPricing.FormatCompactTokens(ch.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(ch.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(ch.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(ch.CacheTokens)}{chSpeedTip}",
                         SurfaceLabel: ch.SurfaceLabel,
                         BadgeBackground: cbg,
                         BadgeBorder: cbd,
@@ -1122,6 +1177,11 @@ public partial class TokenUsageWindow : Window
                         : s.CacheHitPercent >= 40.0
                             ? TextPrimaryBrush
                             : TextSubtleBrush,
+                Speed: hasSpeed ? FormatSpeedCompact(s.TokensPerSecond) : "—",
+                SpeedForeground: hasSpeed ? GetSpeedBrush(s.TokensPerSecond) : TextDimBrush,
+                SpeedTooltip: hasSpeed
+                    ? FormatSpeedTooltip(s.TokensPerSecond, s.E2ETokensPerSecond, s.AvgTtftSeconds, s.StreamDurationMs, s.TtftMs)
+                    : "Нет данных о времени генерации",
                 Total: TokenPricing.FormatCompactTokens(s.TotalTokens),
                 Cost: TokenPricing.FormatApproxUsd(s.CostUsd),
                 UpdatedText: FormatUpdatedAt(s.UpdatedAtMs),
@@ -1493,48 +1553,245 @@ public partial class TokenUsageWindow : Window
         Canvas.SetTop(ring, pt.Y - 4.5);
         TrendOverlayCanvas.Children.Add(ring);
 
-        var tipStack = new StackPanel();
-        tipStack.Children.Add(new TextBlock
-        {
-            Text = bucket.TooltipTitle,
-            FontSize = 12.5,
-            FontWeight = FontWeights.Bold,
-            Foreground = TextPrimaryBrush,
-            Margin = new Thickness(0, 0, 0, 2),
-        });
-        tipStack.Children.Add(new TextBlock
-        {
-            Text = $"Всего: {TokenPricing.FormatCompactTokens(bucket.TotalTokens)}  ({bucket.TurnCount} ходов · {TokenPricing.FormatApproxUsd(bucket.CostUsd)})",
-            FontSize = 12,
-            Foreground = strokeBrush,
-        });
-        tipStack.Children.Add(new TextBlock
-        {
-            Text = $"In: {TokenPricing.FormatCompactTokens(bucket.InputTokens)} · Think: {TokenPricing.FormatCompactTokens(bucket.ThinkingTokens)} · Out: {TokenPricing.FormatCompactTokens(bucket.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(bucket.CacheTokens)}",
-            FontSize = 11.5,
-            Foreground = AxisLabelBrush,
-            Margin = new Thickness(0, 2, 0, 0),
-        });
-
-        var tipBox = new Border
-        {
-            Background = Freeze(Color.FromArgb(0xF5, 0x16, 0x1C, 0x28)),
-            BorderBrush = Freeze(Color.FromRgb(0x39, 0x48, 0x65)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(10, 7, 10, 7),
-            Child = tipStack,
-        };
+        var tipBox = BuildChartTooltipCard(bucket, activeMetric, strokeBrush);
         tipBox.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
 
-        double tx = pt.X + 12;
-        if (tx + tipBox.DesiredSize.Width > w - 6)
-            tx = Math.Max(6, pt.X - tipBox.DesiredSize.Width - 12);
-        double ty = Math.Clamp(pt.Y - tipBox.DesiredSize.Height / 2, 4, Math.Max(4, h - tipBox.DesiredSize.Height - 28));
+        double tx = pt.X + 14;
+        if (tx + tipBox.DesiredSize.Width > w - 8)
+            tx = Math.Max(8, pt.X - tipBox.DesiredSize.Width - 14);
+        double ty = Math.Clamp(pt.Y - tipBox.DesiredSize.Height / 2, 6, Math.Max(6, h - tipBox.DesiredSize.Height - 28));
 
-        Canvas.SetLeft(tipBox, tx);
-        Canvas.SetTop(tipBox, ty);
+        Canvas.SetLeft(tipBox, Math.Round(tx));
+        Canvas.SetTop(tipBox, Math.Round(ty));
         TrendOverlayCanvas.Children.Add(tipBox);
+    }
+
+    private static FrameworkElement BuildChartTooltipCard(ChartBucketPoint bucket, ChartMetricKind activeMetric, Brush accentBrush)
+    {
+        var content = new StackPanel { Margin = new Thickness(12, 9, 12, 10) };
+
+        // Header: Date (left) + Turns & Cost (right)
+        var header = new DockPanel();
+        var turnsCost = new TextBlock
+        {
+            Text = $"{bucket.TurnCount} ход. · {TokenPricing.FormatApproxUsd(bucket.CostUsd)}",
+            FontSize = 11.5,
+            Foreground = TextSubtleBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(16, 0, 0, 0),
+        };
+        DockPanel.SetDock(turnsCost, Dock.Right);
+        header.Children.Add(turnsCost);
+        header.Children.Add(new TextBlock
+        {
+            Text = bucket.TooltipTitle,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        content.Children.Add(header);
+
+        // Hero value for currently selected chart metric
+        var (heroVal, heroUnit) = FormatChartTooltipHero(bucket, activeMetric);
+        var heroRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 3, 0, 0),
+        };
+        heroRow.Children.Add(new TextBlock
+        {
+            Text = heroVal,
+            FontSize = 17,
+            FontWeight = FontWeights.Bold,
+            Foreground = accentBrush,
+            VerticalAlignment = VerticalAlignment.Bottom,
+        });
+        if (!string.IsNullOrEmpty(heroUnit))
+        {
+            heroRow.Children.Add(new TextBlock
+            {
+                Text = heroUnit,
+                FontSize = 11.5,
+                Foreground = TextDimBrush,
+                Margin = new Thickness(6, 0, 0, 2),
+                VerticalAlignment = VerticalAlignment.Bottom,
+            });
+        }
+        content.Children.Add(heroRow);
+
+        // Divider
+        var dividerBrush = Freeze(Color.FromRgb(0x25, 0x2F, 0x43));
+        content.Children.Add(new Border
+        {
+            Height = 1,
+            Background = dividerBrush,
+            Margin = new Thickness(0, 7, 0, 7),
+        });
+
+        // 2x2 token breakdown grid with color dots & crisp right-aligned numbers
+        var tokGrid = new Grid();
+        tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+        tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        tokGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        tokGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(4) });
+        tokGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        AddTooltipMetricCell(tokGrid, 0, 0, StackInputBrush, "In", TokenPricing.FormatCompactTokens(bucket.InputTokens));
+        AddTooltipMetricCell(tokGrid, 0, 2, StackThinkBrush, "Think", TokenPricing.FormatCompactTokens(bucket.ThinkingTokens));
+        AddTooltipMetricCell(tokGrid, 2, 0, StackOutputBrush, "Out", TokenPricing.FormatCompactTokens(bucket.OutputTokens));
+        AddTooltipMetricCell(tokGrid, 2, 2, StackCacheBrush, "Cache", TokenPricing.FormatCompactTokens(bucket.CacheTokens));
+        content.Children.Add(tokGrid);
+
+        // Speed & TTFT footer strip (when timing data exists)
+        if (bucket.TokensPerSecond > 0)
+        {
+            content.Children.Add(new Border
+            {
+                Height = 1,
+                Background = dividerBrush,
+                Margin = new Thickness(0, 7, 0, 7),
+            });
+
+            var speedGrid = new Grid();
+            speedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            speedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            speedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            AddTooltipStatColumn(speedGrid, 0, "Скорость", FormatSpeedCompact(bucket.TokensPerSecond), FastSpeedBrush, HorizontalAlignment.Left);
+            AddTooltipStatColumn(speedGrid, 1, "E2E", FormatSpeedCompact(bucket.E2ETokensPerSecond), TextPrimaryBrush, HorizontalAlignment.Center);
+            AddTooltipStatColumn(speedGrid, 2, "TTFT", FormatTtftCompact(bucket.AvgTtftSeconds), Freeze(Color.FromRgb(0xF4, 0x72, 0xB6)), HorizontalAlignment.Right);
+            content.Children.Add(speedGrid);
+        }
+
+        return WrapTooltipCard(content, accentBrush, minWidth: 238, shadowBlur: 18);
+    }
+
+    private static Grid WrapTooltipCard(UIElement content, Brush? topAccentBrush, double minWidth, double shadowBlur)
+    {
+        var bgBrush = Freeze(Color.FromRgb(0x0E, 0x13, 0x1D));
+        var borderBrush = Freeze(Color.FromRgb(0x3B, 0x4B, 0x68));
+
+        var root = new Grid
+        {
+            MinWidth = minWidth,
+            UseLayoutRounding = true,
+            SnapsToDevicePixels = true,
+        };
+
+        // Shadow lives on a separate sibling backdrop so WPF keeps crisp ClearType text rendering on the foreground content
+        root.Children.Add(new Border
+        {
+            Background = bgBrush,
+            CornerRadius = new CornerRadius(9),
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = shadowBlur,
+                ShadowDepth = 4,
+                Direction = 270,
+                Opacity = 0.72,
+            },
+        });
+
+        var inner = new StackPanel();
+        if (topAccentBrush is not null)
+        {
+            inner.Children.Add(new Border
+            {
+                Height = 2,
+                Background = topAccentBrush,
+                Margin = new Thickness(8, 0, 8, 0),
+                CornerRadius = new CornerRadius(0, 0, 2, 2),
+            });
+        }
+        inner.Children.Add(content);
+
+        root.Children.Add(new Border
+        {
+            Background = bgBrush,
+            BorderBrush = borderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(9),
+            Child = inner,
+        });
+
+        return root;
+    }
+
+    private static (string Value, string Unit) FormatChartTooltipHero(ChartBucketPoint b, ChartMetricKind metric) => metric switch
+    {
+        ChartMetricKind.TokensPerSecond => (b.TokensPerSecond > 0 ? FormatSpeedCompact(b.TokensPerSecond) : "—", "генерация"),
+        ChartMetricKind.AvgTtftSeconds => (b.AvgTtftSeconds > 0 ? FormatTtftCompact(b.AvgTtftSeconds) : "—", "средний TTFT"),
+        ChartMetricKind.InputTokens => (TokenPricing.FormatCompactTokens(b.InputTokens), "входных"),
+        ChartMetricKind.ThinkingTokens => (TokenPricing.FormatCompactTokens(b.ThinkingTokens), "размышлений"),
+        ChartMetricKind.OutputTokens => (TokenPricing.FormatCompactTokens(b.OutputTokens), "выходных"),
+        ChartMetricKind.CacheTokens => (TokenPricing.FormatCompactTokens(b.CacheTokens), "кэш"),
+        ChartMetricKind.TurnCount => ($"{TokenPricing.FormatGroupedInt(b.TurnCount)}", "ходов"),
+        ChartMetricKind.CostUsd => (TokenPricing.FormatApproxUsd(b.CostUsd), "эквив. API"),
+        _ => (TokenPricing.FormatCompactTokens(b.TotalTokens), "всего токенов"),
+    };
+
+    private static void AddTooltipMetricCell(Grid grid, int row, int col, Brush dotBrush, string label, string value)
+    {
+        var dp = new DockPanel();
+        var valTxt = new TextBlock
+        {
+            Text = value,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        DockPanel.SetDock(valTxt, Dock.Right);
+        dp.Children.Add(valTxt);
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(new Ellipse
+        {
+            Width = 6.5,
+            Height = 6.5,
+            Fill = dotBrush,
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        left.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 11.5,
+            Foreground = TextSubtleBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        dp.Children.Add(left);
+
+        Grid.SetRow(dp, row);
+        Grid.SetColumn(dp, col);
+        grid.Children.Add(dp);
+    }
+
+    private static void AddTooltipStatColumn(Grid grid, int col, string label, string value, Brush valueBrush, HorizontalAlignment align)
+    {
+        var sp = new StackPanel { HorizontalAlignment = align };
+        sp.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 10.5,
+            Foreground = TextDimBrush,
+            HorizontalAlignment = align,
+        });
+        sp.Children.Add(new TextBlock
+        {
+            Text = value,
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = valueBrush,
+            HorizontalAlignment = align,
+            Margin = new Thickness(0, 1, 0, 0),
+        });
+        Grid.SetColumn(sp, col);
+        grid.Children.Add(sp);
     }
 
     private void ChartHost_MouseLeave(object sender, MouseEventArgs e) =>
@@ -1718,45 +1975,115 @@ public partial class TokenUsageWindow : Window
         Canvas.SetTop(highlight, rect.Y - 1);
         HeatmapOverlayCanvas.Children.Add(highlight);
 
-        string dowName = RuDayNamesShort[(int)hit.DateLocal.DayOfWeek];
-        var tipStack = new StackPanel();
-        tipStack.Children.Add(new TextBlock
-        {
-            Text = $"{hit.DateLocal:yyyy-MM-dd} ({dowName})",
-            FontSize = 12,
-            FontWeight = FontWeights.Bold,
-            Foreground = TextPrimaryBrush,
-        });
-        tipStack.Children.Add(new TextBlock
-        {
-            Text = hit.TotalTokens > 0
-                ? $"{TokenPricing.FormatCompactTokens(hit.TotalTokens)} · {hit.TurnCount} ход. · {TokenPricing.FormatApproxUsd(hit.CostUsd)}"
-                : "0 токенов",
-            FontSize = 11.5,
-            Foreground = hit.TotalTokens > 0 ? AccentTextBrush : TextDimBrush,
-            Margin = new Thickness(0, 1, 0, 0),
-        });
-
-        var tipBox = new Border
-        {
-            Background = Freeze(Color.FromArgb(0xF5, 0x16, 0x1C, 0x28)),
-            BorderBrush = Freeze(Color.FromRgb(0x39, 0x48, 0x65)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(8, 5, 8, 5),
-            Child = tipStack,
-        };
+        var tipBox = BuildHeatmapTooltipCard(hit);
         tipBox.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
 
         double w = HeatmapCanvas.ActualWidth;
         double tx = Math.Clamp(rect.X + rect.Width / 2 - tipBox.DesiredSize.Width / 2, 2, Math.Max(2, w - tipBox.DesiredSize.Width - 2));
-        double ty = rect.Y - tipBox.DesiredSize.Height - 6;
-        if (ty < 0)
-            ty = rect.Bottom + 4;
+        double ty = rect.Y - tipBox.DesiredSize.Height - 8;
+        if (ty < -18)
+            ty = rect.Bottom + 8;
 
-        Canvas.SetLeft(tipBox, tx);
-        Canvas.SetTop(tipBox, ty);
+        Canvas.SetLeft(tipBox, Math.Round(tx));
+        Canvas.SetTop(tipBox, Math.Round(ty));
         HeatmapOverlayCanvas.Children.Add(tipBox);
+    }
+
+    private static FrameworkElement BuildHeatmapTooltipCard(HeatmapDayCell hit)
+    {
+        string dowName = RuDayNamesShort[(int)hit.DateLocal.DayOfWeek];
+        string dateLabel = $"{hit.DateLocal:dd.MM.yyyy} ({dowName})";
+        bool hasActivity = hit.TotalTokens > 0;
+        var accentBrush = hasActivity ? AccentTextBrush : TextDimBrush;
+
+        var content = new StackPanel { Margin = new Thickness(11, 8, 11, 9) };
+
+        if (!hasActivity)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            row.Children.Add(new TextBlock
+            {
+                Text = dateLabel,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TextPrimaryBrush,
+            });
+            row.Children.Add(new TextBlock
+            {
+                Text = "·  Нет активности",
+                FontSize = 11.5,
+                Foreground = TextDimBrush,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            content.Children.Add(row);
+        }
+        else
+        {
+            var header = new DockPanel();
+            var turnsCost = new TextBlock
+            {
+                Text = $"{hit.TurnCount} ход. · {TokenPricing.FormatApproxUsd(hit.CostUsd)}",
+                FontSize = 11.5,
+                Foreground = TextSubtleBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0),
+            };
+            DockPanel.SetDock(turnsCost, Dock.Right);
+            header.Children.Add(turnsCost);
+            header.Children.Add(new TextBlock
+            {
+                Text = dateLabel,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TextPrimaryBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            content.Children.Add(header);
+
+            var heroRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 3, 0, 0),
+            };
+            heroRow.Children.Add(new TextBlock
+            {
+                Text = TokenPricing.FormatCompactTokens(hit.TotalTokens),
+                FontSize = 16,
+                FontWeight = FontWeights.Bold,
+                Foreground = accentBrush,
+                VerticalAlignment = VerticalAlignment.Bottom,
+            });
+            heroRow.Children.Add(new TextBlock
+            {
+                Text = "токенов",
+                FontSize = 11.5,
+                Foreground = TextDimBrush,
+                Margin = new Thickness(6, 0, 0, 2),
+                VerticalAlignment = VerticalAlignment.Bottom,
+            });
+            content.Children.Add(heroRow);
+
+            if (hit.TokensPerSecond > 0)
+            {
+                content.Children.Add(new Border
+                {
+                    Height = 1,
+                    Background = Freeze(Color.FromRgb(0x25, 0x2F, 0x43)),
+                    Margin = new Thickness(0, 6, 0, 6),
+                });
+
+                var speedGrid = new Grid();
+                speedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                speedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                AddTooltipStatColumn(speedGrid, 0, "Скорость", FormatSpeedCompact(hit.TokensPerSecond), FastSpeedBrush, HorizontalAlignment.Left);
+                AddTooltipStatColumn(speedGrid, 1, "TTFT", FormatTtftCompact(hit.AvgTtftSeconds), Freeze(Color.FromRgb(0xF4, 0x72, 0xB6)), HorizontalAlignment.Right);
+                content.Children.Add(speedGrid);
+            }
+        }
+
+        return WrapTooltipCard(content, hasActivity ? accentBrush : null, minWidth: hasActivity ? 210 : 185, shadowBlur: 16);
     }
 
     private void HeatmapHost_MouseLeave(object sender, MouseEventArgs e) =>
@@ -2003,6 +2330,8 @@ public partial class TokenUsageWindow : Window
         ChartMetricKind.CacheTokens => Color.FromRgb(0x4A, 0xDE, 0x80),
         ChartMetricKind.TurnCount => Color.FromRgb(0x38, 0xBD, 0xF8),
         ChartMetricKind.CostUsd => Color.FromRgb(0xFB, 0xBF, 0x24),
+        ChartMetricKind.TokensPerSecond => Color.FromRgb(0x22, 0xD3, 0xEE),
+        ChartMetricKind.AvgTtftSeconds => Color.FromRgb(0xF4, 0x72, 0xB6),
         _ => Color.FromRgb(0x6E, 0x8B, 0xFF),
     };
 
@@ -2014,6 +2343,8 @@ public partial class TokenUsageWindow : Window
         ChartMetricKind.CacheTokens => TokenPricing.FormatCompactTokens(snap.CacheReadTokens + snap.CacheWriteTokens),
         ChartMetricKind.TurnCount => $"{TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ход.",
         ChartMetricKind.CostUsd => TokenPricing.FormatApproxUsd(snap.TotalCostUsd),
+        ChartMetricKind.TokensPerSecond => snap.AvgTokensPerSecond > 0 ? $"ср. {FormatSpeedCompact(snap.AvgTokensPerSecond)}" : "—",
+        ChartMetricKind.AvgTtftSeconds => snap.AvgTtftSeconds > 0 ? $"ср. {FormatTtftCompact(snap.AvgTtftSeconds)}" : "—",
         _ => TokenPricing.FormatCompactTokens(snap.TotalTokens),
     };
 
@@ -2021,6 +2352,8 @@ public partial class TokenUsageWindow : Window
     {
         ChartMetricKind.TurnCount => ((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture),
         ChartMetricKind.CostUsd => $"${value.ToString("F2", CultureInfo.InvariantCulture)}",
+        ChartMetricKind.TokensPerSecond => $"{Math.Round(value).ToString(CultureInfo.InvariantCulture)} t/s",
+        ChartMetricKind.AvgTtftSeconds => $"{value.ToString("F1", CultureInfo.InvariantCulture)}с",
         _ => TokenPricing.FormatCompactTokens((long)Math.Round(value)),
     };
 
@@ -2028,7 +2361,66 @@ public partial class TokenUsageWindow : Window
     {
         ChartMetricKind.TurnCount => $"{(long)Math.Round(value)} ход.",
         ChartMetricKind.CostUsd => $"≈ ${value.ToString("F2", CultureInfo.InvariantCulture)}",
+        ChartMetricKind.TokensPerSecond => FormatSpeedCompact(value),
+        ChartMetricKind.AvgTtftSeconds => FormatTtftCompact(value),
         _ => TokenPricing.FormatCompactTokens((long)Math.Round(value)),
+    };
+
+    private static string FormatSpeedCompact(double tokPerSec)
+    {
+        if (tokPerSec <= 0)
+            return "—";
+        return tokPerSec >= 100.0
+            ? $"{Math.Round(tokPerSec).ToString(CultureInfo.InvariantCulture)} t/s"
+            : $"{tokPerSec.ToString("F1", CultureInfo.InvariantCulture)} t/s";
+    }
+
+    private static string FormatTtftCompact(double seconds)
+    {
+        if (seconds <= 0)
+            return "—";
+        if (seconds < 1.0)
+            return $"{Math.Round(seconds * 1000.0).ToString(CultureInfo.InvariantCulture)}мс";
+        if (seconds < 60.0)
+            return $"{seconds.ToString("F1", CultureInfo.InvariantCulture)}с";
+        int mins = (int)(seconds / 60.0);
+        int remSec = (int)Math.Round(seconds % 60.0);
+        return $"{mins}м {remSec}с";
+    }
+
+    private static string FormatDurationCompact(long durationMs)
+    {
+        if (durationMs <= 0)
+            return "0с";
+        double sec = durationMs / 1000.0;
+        if (sec < 60.0)
+            return $"{sec.ToString("F1", CultureInfo.InvariantCulture)}с";
+        int totalSec = (int)Math.Round(sec);
+        int hours = totalSec / 3600;
+        int mins = (totalSec % 3600) / 60;
+        int remSec = totalSec % 60;
+        return hours > 0 ? $"{hours}ч {mins}м" : $"{mins}м {remSec}с";
+    }
+
+    private static string FormatSpeedTooltip(
+        double streamTokPerSec,
+        double e2eTokPerSec,
+        double avgTtftSec,
+        long streamDurationMs,
+        long ttftMs)
+    {
+        return $"Генерация (стриминг): {streamTokPerSec.ToString("F1", CultureInfo.InvariantCulture)} tok/s\n" +
+               $"E2E (с ожиданием TTFT): {e2eTokPerSec.ToString("F1", CultureInfo.InvariantCulture)} tok/s\n" +
+               $"Средний TTFT: {FormatTtftCompact(avgTtftSec)}\n" +
+               $"Время стриминга: {FormatDurationCompact(streamDurationMs)} · Ожидание TTFT: {FormatDurationCompact(ttftMs)}";
+    }
+
+    private static Brush GetSpeedBrush(double tokPerSec) => tokPerSec switch
+    {
+        >= 180.0 => FastSpeedBrush,
+        >= 90.0 => TextPrimaryBrush,
+        > 0.0 => SlowSpeedBrush,
+        _ => TextDimBrush,
     };
 
     private static string FormatUpdatedAt(long updatedAtMs)

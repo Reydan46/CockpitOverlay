@@ -39,6 +39,7 @@ internal static class Program
         Run("TokenPricing: точный расчёт эквивалентной стоимости API и форматирование", TestTokenPricingAndFormatting);
         Run("TokenUsageScanner + Aggregator: склейка IDE + CLI SQLite баз, субагенты, фильтры и кэш", TestDualStoreScannerAndAggregator);
         Run("TokenUsageAggregator: группировка субагентов и роёв под родительскую сессию", TestSubagentGroupingTree);
+        Run("TokenUsageScanner + Aggregator: скорость генерации (tok/s, E2E), TTFT и динамика по дням", TestGenerationSpeedAndTtft);
         Run("ActiveSessionContextMonitor: контекстное окно активной сессии, лимиты моделей и фильтр субагентов", TestActiveSessionContextMonitor);
 
         Console.WriteLine();
@@ -915,6 +916,122 @@ internal static class Program
         // Filtering explicitly by Subagent surface keeps subagents visible (does not hide them under parents)
         var onlySub = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, GroupSubagents = true, Surface = SessionSurfaceKind.Subagent });
         AssertEqual(onlySub.Sessions.Count, 2, "Subagent surface filter shows both subagents flat");
+    }
+
+    private static void TestGenerationSpeedAndTtft()
+    {
+        // 1. Parse field 11 (TTFT) and field 12 (stream duration) from gen_metadata protobuf
+        var usageMsg = ProtoConcat(
+            ProtoVarint(1, 1533),
+            ProtoVarint(2, 5000),
+            ProtoVarint(3, 2105),
+            ProtoVarint(6, 24),
+            ProtoVarint(9, 613),
+            ProtoVarint(10, 1492));
+        var ttftDur = ProtoConcat(ProtoVarint(1, 5), ProtoVarint(2, 307_235_200));      // 5307 ms
+        var streamDur = ProtoConcat(ProtoVarint(1, 12), ProtoVarint(2, 781_160_000));   // 12781 ms
+
+        var genInfo = ProtoConcat(
+            ProtoVarint(3, 1533),
+            ProtoBytes(4, usageMsg),
+            ProtoBytes(11, ttftDur),
+            ProtoBytes(12, streamDur),
+            ProtoString(21, "Gemini 4 Neon (Medium)"));
+
+        var topBlob = ProtoConcat(ProtoBytes(2, new byte[] { 24 }), ProtoBytes(1, genInfo));
+        Assert(TokenUsageScanner.TryParseGenMetadata(topBlob, out var parsed), "TryParseGenMetadata with durations");
+        AssertEqual(parsed.TtftMs, 5307L, "Parsed TTFT ms");
+        AssertEqual(parsed.StreamDurationMs, 12781L, "Parsed StreamDuration ms");
+
+        // 2. Weighted speed & TTFT aggregation across days, models, sessions & grouped subagents
+        var now = new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.FromHours(3));
+        long day1Ms = new DateTimeOffset(2026, 12, 1, 14, 0, 0, TimeSpan.FromHours(3)).ToUnixTimeMilliseconds();
+        long day2Ms = new DateTimeOffset(2026, 12, 2, 10, 0, 0, TimeSpan.FromHours(3)).ToUnixTimeMilliseconds();
+
+        var sessions = new List<SessionUsageEntry>
+        {
+            new(
+                ConversationId: "sess-parent",
+                Title: "Main Session",
+                WorkspaceName: "Repo",
+                WorkspacePath: @"D:\Repo",
+                Surface: SessionSurfaceKind.VsCode,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: null,
+                ParentConversationId: null,
+                GroupId: null,
+                StepCount: 6,
+                CreatedAtMs: day1Ms,
+                LastModifiedAtMs: day2Ms,
+                Buckets: new[]
+                {
+                    // Day 1: 1000 gen tokens in 5s stream (200 tok/s), TTFT 5s => E2E 100 tok/s
+                    new GenerationTurnBucket(day1Ms, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini",
+                        CallCount: 1, InputTokens: 5000, ThinkingTokens: 400, OutputTokens: 600, CacheReadTokens: 10_000, CacheWriteTokens: 0,
+                        TtftMs: 5_000, StreamDurationMs: 5_000, TimedCallCount: 1, TimedGeneratedTokens: 1_000),
+                    // Day 2: 2000 gen tokens in 20s stream (100 tok/s), TTFT 10s => E2E 66.7 tok/s
+                    new GenerationTurnBucket(day2Ms, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini",
+                        CallCount: 1, InputTokens: 5000, ThinkingTokens: 500, OutputTokens: 1500, CacheReadTokens: 10_000, CacheWriteTokens: 0,
+                        TtftMs: 10_000, StreamDurationMs: 20_000, TimedCallCount: 1, TimedGeneratedTokens: 2_000),
+                }),
+            new(
+                ConversationId: "sess-child",
+                Title: "Child Subagent",
+                WorkspaceName: "Repo",
+                WorkspacePath: @"D:\Repo",
+                Surface: SessionSurfaceKind.Subagent,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: "research",
+                ParentConversationId: "sess-parent",
+                GroupId: null,
+                StepCount: 2,
+                CreatedAtMs: day2Ms,
+                LastModifiedAtMs: day2Ms,
+                Buckets: new[]
+                {
+                    // Day 2 child: 3000 gen tokens in 10s stream (300 tok/s), TTFT 3s
+                    new GenerationTurnBucket(day2Ms, "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)", "Google Gemini",
+                        CallCount: 1, InputTokens: 2000, ThinkingTokens: 1000, OutputTokens: 2000, CacheReadTokens: 5_000, CacheWriteTokens: 0,
+                        TtftMs: 3_000, StreamDurationMs: 10_000, TimedCallCount: 1, TimedGeneratedTokens: 3_000),
+                }),
+        };
+
+        var report = new TokenScanReport("ide", "cli", true, false, 2, 0, 2, 1, now, sessions);
+        var snap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 7, GroupSubagents = true }, nowOverride: now);
+
+        // Total weighted: 6000 gen tokens / 35s stream = 171.428 tok/s; E2E = 6000 / (18s + 35s) = 113.207 tok/s; avg TTFT = 18s / 3 = 6.0s
+        Assert(Math.Abs(snap.AvgTokensPerSecond - (6000.0 / 35.0)) < 0.05, $"Snapshot AvgTokensPerSecond expected ~171.43, got {snap.AvgTokensPerSecond}");
+        Assert(Math.Abs(snap.AvgE2ETokensPerSecond - (6000.0 / 53.0)) < 0.05, $"Snapshot AvgE2ETokensPerSecond expected ~113.21, got {snap.AvgE2ETokensPerSecond}");
+        Assert(Math.Abs(snap.AvgTtftSeconds - 6.0) < 0.01, $"Snapshot AvgTtftSeconds expected 6.0, got {snap.AvgTtftSeconds}");
+
+        // Model speeds
+        var neon = snap.Models.First(m => m.ModelDisplayName == "Gemini 4 Neon (Medium)");
+        Assert(Math.Abs(neon.TokensPerSecond - 120.0) < 0.05, $"Neon weighted speed = 3000 / 25s = 120 tok/s, got {neon.TokensPerSecond}");
+        Assert(Math.Abs(neon.AvgTtftSeconds - 7.5) < 0.01, $"Neon avg TTFT = 15s / 2 = 7.5s, got {neon.AvgTtftSeconds}");
+
+        var hydrogen = snap.Models.First(m => m.ModelDisplayName == "Gemini 4 Hydrogen (High)");
+        Assert(Math.Abs(hydrogen.TokensPerSecond - 300.0) < 0.05, $"Hydrogen speed = 300 tok/s, got {hydrogen.TokensPerSecond}");
+
+        // Grouped session absorbs child timing
+        AssertEqual(snap.Sessions.Count, 1, "Grouped into 1 parent session");
+        var parentRow = snap.Sessions[0];
+        Assert(Math.Abs(parentRow.TokensPerSecond - (6000.0 / 35.0)) < 0.05, "Grouped parent session speed includes child");
+        Assert(Math.Abs(parentRow.AvgTtftSeconds - 6.0) < 0.01, "Grouped parent session TTFT includes child");
+
+        // Daily chart buckets carry per-day weighted speeds & TTFT!
+        var ptDay1 = snap.ChartPoints.First(p => p.BucketStartLocal.Date == new DateTime(2026, 12, 1));
+        var ptDay2 = snap.ChartPoints.First(p => p.BucketStartLocal.Date == new DateTime(2026, 12, 2));
+        Assert(Math.Abs(ptDay1.GetMetricValue(ChartMetricKind.TokensPerSecond) - 200.0) < 0.05, "Day 1 chart speed = 200 tok/s");
+        Assert(Math.Abs(ptDay1.GetMetricValue(ChartMetricKind.AvgTtftSeconds) - 5.0) < 0.01, "Day 1 chart TTFT = 5.0s");
+        Assert(Math.Abs(ptDay2.GetMetricValue(ChartMetricKind.TokensPerSecond) - (5000.0 / 30.0)) < 0.05, "Day 2 chart speed = 5000 / 30s = 166.7 tok/s");
+        Assert(Math.Abs(ptDay2.GetMetricValue(ChartMetricKind.AvgTtftSeconds) - 6.5) < 0.01, "Day 2 chart TTFT = 13s / 2 = 6.5s");
+
+        // Heatmap cells also carry per-day speed & TTFT
+        var hmDay1 = snap.Heatmap.Cells.First(c => c.DateLocal.Date == new DateTime(2026, 12, 1));
+        Assert(Math.Abs(hmDay1.TokensPerSecond - 200.0) < 0.05, "Heatmap Day 1 speed = 200 tok/s");
+        Assert(Math.Abs(hmDay1.AvgTtftSeconds - 5.0) < 0.01, "Heatmap Day 1 TTFT = 5.0s");
     }
 
     private static void TestActiveSessionContextMonitor()

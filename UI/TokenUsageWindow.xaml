@@ -467,8 +467,8 @@
                       PreviewMouseWheel="MainScroller_PreviewMouseWheel">
             <StackPanel Margin="18,14,18,22">
 
-                <!-- Row 1: Compact 7-Card Horizontal KPI Strip -->
-                <UniformGrid Columns="7" Margin="0,0,0,12">
+                <!-- Row 1: Compact 8-Card Horizontal KPI Strip -->
+                <UniformGrid Columns="8" Margin="0,0,0,12">
                     <Border Background="{StaticResource PanelBgBrush}"
                             BorderBrush="{StaticResource AccentBorderBrush}"
                             BorderThickness="1"
@@ -547,6 +547,20 @@
                         </StackPanel>
                     </Border>
 
+                    <Border x:Name="KpiSpeedCardBorder"
+                            Background="{StaticResource PanelBgBrush}"
+                            BorderBrush="{StaticResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="13,11"
+                            Margin="0,0,9,0">
+                        <StackPanel>
+                            <TextBlock Text="🚀 Скорость" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" />
+                            <TextBlock x:Name="KpiSpeedValueText" Text="—" FontSize="23" FontWeight="Bold" Foreground="#FF38BDF8" Margin="0,4,0,2" />
+                            <TextBlock x:Name="KpiSpeedSubText" Text="TTFT — · E2E —" FontSize="11.5" Foreground="{StaticResource DimBrush}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Border>
+
                     <Border Background="{StaticResource PanelBgBrush}"
                             BorderBrush="{StaticResource BorderBrush}"
                             BorderThickness="1"
@@ -611,6 +625,8 @@
                                     <RadioButton GroupName="MetricGroup" Style="{StaticResource PillRadioStyle}" Padding="8,3" Content="Cache" Tag="CacheTokens" Checked="MetricTab_Checked" />
                                     <RadioButton GroupName="MetricGroup" Style="{StaticResource PillRadioStyle}" Padding="8,3" Content="Ходы" Tag="TurnCount" Checked="MetricTab_Checked" />
                                     <RadioButton GroupName="MetricGroup" Style="{StaticResource PillRadioStyle}" Padding="8,3" Content="$" Tag="CostUsd" Checked="MetricTab_Checked" />
+                                    <RadioButton GroupName="MetricGroup" Style="{StaticResource PillRadioStyle}" Padding="8,3" Content="tok/s" Tag="TokensPerSecond" Checked="MetricTab_Checked" />
+                                    <RadioButton GroupName="MetricGroup" Style="{StaticResource PillRadioStyle}" Padding="8,3" Content="TTFT" Tag="AvgTtftSeconds" Checked="MetricTab_Checked" />
                                 </WrapPanel>
 
                                 <StackPanel x:Name="StackLegendPanel" Orientation="Horizontal" Visibility="Collapsed" VerticalAlignment="Center">
@@ -638,7 +654,8 @@
                     <!-- Right: 365d Heatmap (top) + Sources Breakdown (bottom) -->
                     <StackPanel Grid.Column="2">
                         <!-- 365d Heatmap -->
-                        <Border Background="{StaticResource PanelBgBrush}"
+                        <Border Panel.ZIndex="10"
+                                Background="{StaticResource PanelBgBrush}"
                                 BorderBrush="{StaticResource BorderBrush}"
                                 BorderThickness="1"
                                 CornerRadius="12"
@@ -665,7 +682,7 @@
                                       MouseLeave="HeatmapHost_MouseLeave"
                                       MouseLeftButtonUp="HeatmapHost_MouseLeftButtonUp">
                                     <Canvas x:Name="HeatmapCanvas" ClipToBounds="True" SizeChanged="HeatmapCanvas_SizeChanged" />
-                                    <Canvas x:Name="HeatmapOverlayCanvas" IsHitTestVisible="False" ClipToBounds="True" />
+                                    <Canvas x:Name="HeatmapOverlayCanvas" IsHitTestVisible="False" ClipToBounds="False" />
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -771,20 +788,22 @@
                             <Grid Margin="6,0,6,5">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="60" />
+                                    <ColumnDefinition Width="52" />
+                                    <ColumnDefinition Width="66" />
+                                    <ColumnDefinition Width="68" />
+                                    <ColumnDefinition Width="66" />
                                     <ColumnDefinition Width="72" />
-                                    <ColumnDefinition Width="76" />
-                                    <ColumnDefinition Width="78" />
-                                    <ColumnDefinition Width="78" />
-                                    <ColumnDefinition Width="56" />
+                                    <ColumnDefinition Width="72" />
+                                    <ColumnDefinition Width="50" />
                                 </Grid.ColumnDefinitions>
                                 <Button Grid.Column="0" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Left" Tag="Name" Content="Модель" Click="ModelsSort_Click" />
                                 <Button Grid.Column="1" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Turns" Content="Ходы" Click="ModelsSort_Click" />
                                 <Button Grid.Column="2" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Input" Content="Input" Click="ModelsSort_Click" />
                                 <Button Grid.Column="3" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="GenOut" Content="Out+Thk" Click="ModelsSort_Click" />
-                                <Button Grid.Column="4" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Total" Content="Всего ↓" Click="ModelsSort_Click" />
-                                <Button Grid.Column="5" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Cost" Content="API $" Click="ModelsSort_Click" />
-                                <Button Grid.Column="6" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Share" Content="%" Click="ModelsSort_Click" />
+                                <Button Grid.Column="4" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Speed" Content="tok/s" Click="ModelsSort_Click" />
+                                <Button Grid.Column="5" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Total" Content="Всего ↓" Click="ModelsSort_Click" />
+                                <Button Grid.Column="6" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Cost" Content="API $" Click="ModelsSort_Click" />
+                                <Button Grid.Column="7" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Share" Content="%" Click="ModelsSort_Click" />
                             </Grid>
 
                             <ItemsControl x:Name="ModelsItemsControl" Focusable="False">
@@ -798,12 +817,13 @@
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="60" />
+                                                    <ColumnDefinition Width="52" />
+                                                    <ColumnDefinition Width="66" />
+                                                    <ColumnDefinition Width="68" />
+                                                    <ColumnDefinition Width="66" />
                                                     <ColumnDefinition Width="72" />
-                                                    <ColumnDefinition Width="76" />
-                                                    <ColumnDefinition Width="78" />
-                                                    <ColumnDefinition Width="78" />
-                                                    <ColumnDefinition Width="56" />
+                                                    <ColumnDefinition Width="72" />
+                                                    <ColumnDefinition Width="50" />
                                                 </Grid.ColumnDefinitions>
                                                 <StackPanel Grid.Column="0" Margin="0,0,8,0">
                                                     <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
@@ -812,9 +832,10 @@
                                                 <TextBlock Grid.Column="1" Text="{Binding Turns}" FontSize="13" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                                 <TextBlock Grid.Column="2" Text="{Binding Input}" FontSize="13" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                                 <TextBlock Grid.Column="3" Text="{Binding GenOut}" FontSize="13" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="4" Text="{Binding Total}" FontSize="13.5" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="5" Text="{Binding Cost}" FontSize="13" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="6" Text="{Binding ShareText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="4" Text="{Binding Speed}" FontSize="13" FontWeight="SemiBold" Foreground="{Binding SpeedForeground}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="5" Text="{Binding Total}" FontSize="13.5" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="6" Text="{Binding Cost}" FontSize="13" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="7" Text="{Binding ShareText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                             </Grid>
                                         </Button>
                                     </DataTemplate>
@@ -978,18 +999,19 @@
 
                         <Grid Margin="6,0,6,5">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="2.6*" />
-                                <ColumnDefinition Width="110" />
-                                <ColumnDefinition Width="1.7*" />
-                                <ColumnDefinition Width="58" />
-                                <ColumnDefinition Width="78" />
-                                <ColumnDefinition Width="80" />
-                                <ColumnDefinition Width="78" />
-                                <ColumnDefinition Width="82" />
+                                <ColumnDefinition Width="2.4*" />
+                                <ColumnDefinition Width="106" />
+                                <ColumnDefinition Width="1.55*" />
+                                <ColumnDefinition Width="54" />
+                                <ColumnDefinition Width="72" />
                                 <ColumnDefinition Width="74" />
-                                <ColumnDefinition Width="84" />
-                                <ColumnDefinition Width="86" />
-                                <ColumnDefinition Width="110" />
+                                <ColumnDefinition Width="72" />
+                                <ColumnDefinition Width="76" />
+                                <ColumnDefinition Width="68" />
+                                <ColumnDefinition Width="72" />
+                                <ColumnDefinition Width="80" />
+                                <ColumnDefinition Width="82" />
+                                <ColumnDefinition Width="106" />
                             </Grid.ColumnDefinitions>
                             <Button Grid.Column="0" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Left" Tag="Title" Content="Диалог" Click="SessionsSort_Click" />
                             <Button Grid.Column="1" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Left" Tag="Surface" Content="Источник" Click="SessionsSort_Click" />
@@ -1000,9 +1022,10 @@
                             <Button Grid.Column="6" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Output" Content="Output" Click="SessionsSort_Click" />
                             <Button Grid.Column="7" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Cache" Content="Cache" Click="SessionsSort_Click" />
                             <Button Grid.Column="8" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="CacheHit" Content="Cache %" Click="SessionsSort_Click" />
-                            <Button Grid.Column="9" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Total" Content="Всего" Click="SessionsSort_Click" />
-                            <Button Grid.Column="10" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Cost" Content="API $" Click="SessionsSort_Click" />
-                            <Button Grid.Column="11" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Updated" Content="Обновлено ↓" Click="SessionsSort_Click" />
+                            <Button Grid.Column="9" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Speed" Content="tok/s" Click="SessionsSort_Click" />
+                            <Button Grid.Column="10" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Total" Content="Всего" Click="SessionsSort_Click" />
+                            <Button Grid.Column="11" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Cost" Content="API $" Click="SessionsSort_Click" />
+                            <Button Grid.Column="12" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Updated" Content="Обновлено ↓" Click="SessionsSort_Click" />
                         </Grid>
 
                         <ItemsControl x:Name="SessionsItemsControl" Focusable="False">
@@ -1015,18 +1038,19 @@
                                                 Click="SessionRow_Click">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="2.6*" />
-                                                    <ColumnDefinition Width="110" />
-                                                    <ColumnDefinition Width="1.7*" />
-                                                    <ColumnDefinition Width="58" />
-                                                    <ColumnDefinition Width="78" />
-                                                    <ColumnDefinition Width="80" />
-                                                    <ColumnDefinition Width="78" />
-                                                    <ColumnDefinition Width="82" />
+                                                    <ColumnDefinition Width="2.4*" />
+                                                    <ColumnDefinition Width="106" />
+                                                    <ColumnDefinition Width="1.55*" />
+                                                    <ColumnDefinition Width="54" />
+                                                    <ColumnDefinition Width="72" />
                                                     <ColumnDefinition Width="74" />
-                                                    <ColumnDefinition Width="84" />
-                                                    <ColumnDefinition Width="86" />
-                                                    <ColumnDefinition Width="110" />
+                                                    <ColumnDefinition Width="72" />
+                                                    <ColumnDefinition Width="76" />
+                                                    <ColumnDefinition Width="68" />
+                                                    <ColumnDefinition Width="72" />
+                                                    <ColumnDefinition Width="80" />
+                                                    <ColumnDefinition Width="82" />
+                                                    <ColumnDefinition Width="106" />
                                                 </Grid.ColumnDefinitions>
 
                                                 <StackPanel Grid.Column="0" Margin="0,0,10,0">
@@ -1090,9 +1114,10 @@
                                                 <TextBlock Grid.Column="6" Text="{Binding Output}" FontSize="13" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                                 <TextBlock Grid.Column="7" Text="{Binding Cache}" FontSize="13" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                                 <TextBlock Grid.Column="8" Text="{Binding CacheHit}" FontSize="13" FontWeight="SemiBold" Foreground="{Binding CacheHitForeground}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="9" Text="{Binding Total}" FontSize="13.5" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="10" Text="{Binding Cost}" FontSize="13" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="11" Text="{Binding UpdatedText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="9" Text="{Binding Speed}" FontSize="13" FontWeight="SemiBold" Foreground="{Binding SpeedForeground}" ToolTip="{Binding SpeedTooltip}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="10" Text="{Binding Total}" FontSize="13.5" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="11" Text="{Binding Cost}" FontSize="13" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="12" Text="{Binding UpdatedText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                             </Grid>
                                         </Button>
 
@@ -1140,17 +1165,18 @@
                                                     <ItemsControl.ItemTemplate>
                                                         <DataTemplate>
                                                             <Border BorderBrush="#FF263145" BorderThickness="0,1,0,0" Padding="0,5">
-                                                                <Grid>
+                                                                <Grid ToolTip="{Binding SpeedTooltip}">
                                                                     <Grid.ColumnDefinitions>
-                                                                        <ColumnDefinition Width="2.5*" />
-                                                                        <ColumnDefinition Width="80" />
-                                                                        <ColumnDefinition Width="95" />
-                                                                        <ColumnDefinition Width="95" />
-                                                                        <ColumnDefinition Width="95" />
-                                                                        <ColumnDefinition Width="95" />
-                                                                        <ColumnDefinition Width="95" />
+                                                                        <ColumnDefinition Width="2.4*" />
+                                                                        <ColumnDefinition Width="72" />
+                                                                        <ColumnDefinition Width="88" />
+                                                                        <ColumnDefinition Width="92" />
+                                                                        <ColumnDefinition Width="88" />
                                                                         <ColumnDefinition Width="90" />
-                                                                        <ColumnDefinition Width="70" />
+                                                                        <ColumnDefinition Width="92" />
+                                                                        <ColumnDefinition Width="86" />
+                                                                        <ColumnDefinition Width="84" />
+                                                                        <ColumnDefinition Width="64" />
                                                                     </Grid.ColumnDefinitions>
                                                                     <TextBlock Grid.Column="0" Text="{Binding ModelName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" />
                                                                     <TextBlock Grid.Column="1" Text="{Binding TurnsText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" />
@@ -1158,9 +1184,10 @@
                                                                     <TextBlock Grid.Column="3" Text="{Binding ThinkingText}" FontSize="12.5" Foreground="{StaticResource ThinkingColorBrush}" HorizontalAlignment="Right" />
                                                                     <TextBlock Grid.Column="4" Text="{Binding OutputText}" FontSize="12.5" Foreground="{StaticResource OutputColorBrush}" HorizontalAlignment="Right" />
                                                                     <TextBlock Grid.Column="5" Text="{Binding CacheText}" FontSize="12.5" Foreground="{StaticResource CacheColorBrush}" HorizontalAlignment="Right" />
-                                                                    <TextBlock Grid.Column="6" Text="{Binding TotalText}" FontSize="12.5" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" />
-                                                                    <TextBlock Grid.Column="7" Text="{Binding CostText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" />
-                                                                    <TextBlock Grid.Column="8" Text="{Binding ShareText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" />
+                                                                    <TextBlock Grid.Column="6" Text="{Binding SpeedText}" FontSize="12.5" FontWeight="SemiBold" Foreground="#FF38BDF8" HorizontalAlignment="Right" />
+                                                                    <TextBlock Grid.Column="7" Text="{Binding TotalText}" FontSize="12.5" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Right" />
+                                                                    <TextBlock Grid.Column="8" Text="{Binding CostText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" />
+                                                                    <TextBlock Grid.Column="9" Text="{Binding ShareText}" FontSize="12.5" Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" />
                                                                 </Grid>
                                                             </Border>
                                                         </DataTemplate>

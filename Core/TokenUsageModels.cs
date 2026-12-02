@@ -29,7 +29,11 @@ public sealed record GenerationTurnBucket(
     long ThinkingTokens,
     long OutputTokens,
     long CacheReadTokens,
-    long CacheWriteTokens)
+    long CacheWriteTokens,
+    long TtftMs = 0,
+    long StreamDurationMs = 0,
+    int TimedCallCount = 0,
+    long TimedGeneratedTokens = 0)
 {
     public long TotalCacheTokens => CacheReadTokens + CacheWriteTokens;
     public long TotalTokens => InputTokens + ThinkingTokens + OutputTokens + CacheReadTokens + CacheWriteTokens;

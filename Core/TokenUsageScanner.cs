@@ -17,7 +17,7 @@ namespace CockpitOverlay.Core;
 /// </summary>
 public sealed class TokenUsageScanner
 {
-    public const int CurrentCacheSchemaVersion = 1;
+    public const int CurrentCacheSchemaVersion = 2;
 
     private static readonly JsonSerializerOptions CacheJsonOptions = new()
     {
@@ -459,6 +459,11 @@ public sealed class TokenUsageScanner
 
                     long minuteKey = callTs > 0 ? (callTs / 60_000L) * 60_000L : 0;
                     var key = (minuteKey, gen.ModelKey);
+                    bool hasTiming = gen.StreamDurationMs > 0;
+                    long timedGenTokens = hasTiming ? gen.OutputTokens + gen.ThinkingTokens : 0;
+                    long callTtftMs = hasTiming ? gen.TtftMs : 0;
+                    long callStreamMs = hasTiming ? gen.StreamDurationMs : 0;
+                    int callTimedCount = hasTiming ? 1 : 0;
 
                     if (!bucketMap.TryGetValue(key, out var existing))
                     {
@@ -472,7 +477,11 @@ public sealed class TokenUsageScanner
                             ThinkingTokens: gen.ThinkingTokens,
                             OutputTokens: gen.OutputTokens,
                             CacheReadTokens: gen.CacheReadTokens,
-                            CacheWriteTokens: gen.CacheWriteTokens);
+                            CacheWriteTokens: gen.CacheWriteTokens,
+                            TtftMs: callTtftMs,
+                            StreamDurationMs: callStreamMs,
+                            TimedCallCount: callTimedCount,
+                            TimedGeneratedTokens: timedGenTokens);
                     }
                     else
                     {
@@ -484,6 +493,10 @@ public sealed class TokenUsageScanner
                             OutputTokens = existing.OutputTokens + gen.OutputTokens,
                             CacheReadTokens = existing.CacheReadTokens + gen.CacheReadTokens,
                             CacheWriteTokens = existing.CacheWriteTokens + gen.CacheWriteTokens,
+                            TtftMs = existing.TtftMs + callTtftMs,
+                            StreamDurationMs = existing.StreamDurationMs + callStreamMs,
+                            TimedCallCount = existing.TimedCallCount + callTimedCount,
+                            TimedGeneratedTokens = existing.TimedGeneratedTokens + timedGenTokens,
                         };
                     }
                 }
@@ -593,6 +606,8 @@ public sealed class TokenUsageScanner
         RawUsage primaryUsage = default;
         bool hasFallbackUsage = false;
         RawUsage fallbackUsage = default;
+        long ttftMs = 0;
+        long streamDurationMs = 0;
 
         var top = new ProtobufReader(data);
         while (top.TryReadTag(out int field, out int wt))
@@ -629,6 +644,16 @@ public sealed class TokenUsageScanner
                     {
                         primaryUsage = ParseUsageSubmessage(uMsg);
                         hasPrimaryUsage = true;
+                    }
+                    else if (gf == 11 && gwt == ProtobufReader.WireLengthDelimited && gr.TryReadLengthDelimited(out var ttftMsg))
+                    {
+                        if (ProtobufReader.TryReadDurationMs(ttftMsg, out var d))
+                            ttftMs = d;
+                    }
+                    else if (gf == 12 && gwt == ProtobufReader.WireLengthDelimited && gr.TryReadLengthDelimited(out var streamMsg))
+                    {
+                        if (ProtobufReader.TryReadDurationMs(streamMsg, out var d))
+                            streamDurationMs = d;
                     }
                     else if (gf == 17 && gwt == ProtobufReader.WireLengthDelimited && gr.TryReadLengthDelimited(out var wrapMsg))
                     {
@@ -716,7 +741,9 @@ public sealed class TokenUsageScanner
             CacheReadTokens: Math.Max(0, u.CacheReadTokens),
             CacheWriteTokens: Math.Max(0, u.CacheWriteTokens),
             TrajectorySource: trajectorySource,
-            RootCascadeId: rootCascadeId);
+            RootCascadeId: rootCascadeId,
+            TtftMs: Math.Max(0, ttftMs),
+            StreamDurationMs: Math.Max(0, streamDurationMs));
         return true;
     }
 
@@ -1130,7 +1157,9 @@ public sealed class TokenUsageScanner
         long CacheReadTokens,
         long CacheWriteTokens,
         string TrajectorySource,
-        string RootCascadeId);
+        string RootCascadeId,
+        long TtftMs = 0,
+        long StreamDurationMs = 0);
 
     internal readonly record struct DbFingerprint(
         long DbSize,
