@@ -443,11 +443,13 @@ public partial class App : Application
             if (underCursor is not null)
                 return underCursor;
 
-            var cursorScreen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(pt.X, pt.Y));
-            var onSameScreen = widgets.Values.FirstOrDefault(w =>
-                w.Visible && string.Equals(w.DeviceName, cursorScreen.DeviceName, StringComparison.OrdinalIgnoreCase));
-            if (onSameScreen is not null)
-                return onSameScreen;
+            if (Win32.TryGetMonitorDeviceName(pt, out var cursorDevice))
+            {
+                var onSameScreen = widgets.Values.FirstOrDefault(w =>
+                    w.Visible && string.Equals(w.DeviceName, cursorDevice, StringComparison.OrdinalIgnoreCase));
+                if (onSameScreen is not null)
+                    return onSameScreen;
+            }
         }
 
         return widgets.Values.FirstOrDefault(w => w.Visible && w.IsPrimary)

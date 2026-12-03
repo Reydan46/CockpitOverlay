@@ -15,6 +15,8 @@ public static class Win32
     public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
 
+    public const uint WM_NULL = 0x0000;
+    public const uint WM_APP = 0x8000;
     public const uint WM_LBUTTONDOWN = 0x201;
     public const uint WM_LBUTTONUP = 0x202;
     public const uint WM_RBUTTONDOWN = 0x204;
@@ -26,7 +28,27 @@ public static class Win32
     public const int MA_NOACTIVATE = 3;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
 
+    public const uint NIM_ADD = 0x00000000;
+    public const uint NIM_MODIFY = 0x00000001;
+    public const uint NIM_DELETE = 0x00000002;
+    public const uint NIF_MESSAGE = 0x00000001;
+    public const uint NIF_ICON = 0x00000002;
+    public const uint NIF_TIP = 0x00000004;
+
+    public const uint MF_STRING = 0x00000000;
+    public const uint MF_GRAYED = 0x00000001;
+    public const uint MF_CHECKED = 0x00000008;
+    public const uint MF_POPUP = 0x00000010;
+    public const uint MF_SEPARATOR = 0x00000800;
+    public const uint TPM_RIGHTBUTTON = 0x0002;
+    public const uint TPM_NONOTIFY = 0x0080;
+    public const uint TPM_RETURNCMD = 0x0100;
+
+    public const int SM_CXSMICON = 49;
+    public const int SM_CYSMICON = 50;
     public const int SM_CXDRAG = 68;
+    public const int IDI_APPLICATION = 32512;
+    public const uint LR_DEFAULTCOLOR = 0x0000;
     public const int IDC_HAND = 32649;
     public const int IDC_SIZEWE = 32644;
     public const uint SWP_NOSIZE = 0x1;
@@ -126,6 +148,51 @@ public static class Win32
         public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct NOTIFYICONDATA
+    {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public IntPtr hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string szInfo;
+        public uint uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public IntPtr hBalloonIcon;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ICONINFO
+    {
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAP
+    {
+        public int bmType;
+        public int bmWidth;
+        public int bmHeight;
+        public int bmWidthBytes;
+        public ushort bmPlanes;
+        public ushort bmBitsPixel;
+        public IntPtr bmBits;
+    }
+
     [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
 
@@ -158,6 +225,23 @@ public static class Win32
     [DllImport("user32")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT e);
     [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string lpString);
+    [DllImport("user32")] public static extern IntPtr CreatePopupMenu();
+    [DllImport("user32", CharSet = CharSet.Unicode, EntryPoint = "AppendMenuW")]
+    public static extern bool AppendMenu(IntPtr hMenu, uint uFlags, nuint uIDNewItem, string? lpNewItem);
+    [DllImport("user32")]
+    public static extern uint TrackPopupMenuEx(IntPtr hMenu, uint uFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+    [DllImport("user32")] public static extern bool DestroyMenu(IntPtr hMenu);
+    [DllImport("user32")]
+    public static extern IntPtr CreateIconFromResourceEx(
+        byte[] presbits, uint dwResSize, bool fIcon, uint dwVer, int cxDesired, int cyDesired, uint flags);
+    [DllImport("user32", EntryPoint = "LoadIconW")]
+    public static extern IntPtr LoadIcon(IntPtr hInstance, IntPtr lpIconName);
+    [DllImport("user32")] public static extern IntPtr CopyIcon(IntPtr hIcon);
+    [DllImport("user32")] public static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32")] public static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
     [DllImport("user32")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
 
     [DllImport("user32", CharSet = CharSet.Unicode)]
@@ -168,6 +252,46 @@ public static class Win32
 
     [DllImport("user32")]
     public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    /// <summary>
+    /// Gets the working area rectangle of the monitor nearest to the specified screen coordinates.
+    /// </summary>
+    public static bool TryGetMonitorWorkArea(POINT pt, out RECT workArea)
+    {
+        var hMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if (hMonitor != IntPtr.Zero)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfo(hMonitor, ref mi))
+            {
+                workArea = mi.rcWork;
+                return true;
+            }
+        }
+
+        workArea = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Gets the GDI device name of the monitor nearest to the specified screen coordinates.
+    /// </summary>
+    public static bool TryGetMonitorDeviceName(POINT pt, out string deviceName)
+    {
+        var hMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if (hMonitor != IntPtr.Zero)
+        {
+            var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+            if (GetMonitorInfoEx(hMonitor, ref mi) && !string.IsNullOrWhiteSpace(mi.szDevice))
+            {
+                deviceName = mi.szDevice.Trim();
+                return true;
+            }
+        }
+
+        deviceName = string.Empty;
+        return false;
+    }
 
     [DllImport("user32", CharSet = CharSet.Unicode)]
     public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder lpClassName, int nMaxCount);
@@ -218,6 +342,15 @@ public static class Win32
     [DllImport("gdi32")] public static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
     [DllImport("gdi32")] public static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32", EntryPoint = "GetObjectW")]
+    public static extern int GetObject(IntPtr hgdiobj, int cbBuffer, out BITMAP lpvObject);
+
+    [DllImport("shell32", CharSet = CharSet.Unicode, EntryPoint = "Shell_NotifyIconW")]
+    public static extern bool Shell_NotifyIcon(uint dwMessage, ref NOTIFYICONDATA lpData);
+
+    [DllImport("shell32", CharSet = CharSet.Unicode, EntryPoint = "ExtractIconExW")]
+    public static extern uint ExtractIconEx(
+        string lpszFile, int nIconIndex, IntPtr phiconLarge, out IntPtr phiconSmall, uint nIcons);
 
     [DllImport("dwmapi.dll", PreserveSig = true)]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

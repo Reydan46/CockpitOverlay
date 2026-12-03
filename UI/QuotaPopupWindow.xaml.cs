@@ -100,11 +100,19 @@ public partial class QuotaPopupWindow : Window
         double popupWPhys = (ActualWidth > 0 ? ActualWidth : 356) * targetScale;
         double popupHPhys = (ActualHeight > 0 ? ActualHeight : 220) * targetScale;
 
-        var screen = System.Windows.Forms.Screen.FromPoint(
-            new System.Drawing.Point(
-                (lastAnchorRect.Left + lastAnchorRect.Right) / 2,
-                (lastAnchorRect.Top + lastAnchorRect.Bottom) / 2));
-        var wa = screen.WorkingArea;
+        var anchorCenter = new Win32.POINT(
+            (lastAnchorRect.Left + lastAnchorRect.Right) / 2,
+            (lastAnchorRect.Top + lastAnchorRect.Bottom) / 2);
+        if (!Win32.TryGetMonitorWorkArea(anchorCenter, out var wa))
+        {
+            wa = new Win32.RECT
+            {
+                Left = 0,
+                Top = 0,
+                Right = Math.Max(1, (int)Math.Round(SystemParameters.PrimaryScreenWidth * targetScale)),
+                Bottom = Math.Max(1, (int)Math.Round(SystemParameters.PrimaryScreenHeight * targetScale)),
+            };
+        }
 
         double marginPhys = 8 * targetScale;
         double leftPhys = (lastAnchorRect.Left + lastAnchorRect.Right) / 2.0 - popupWPhys / 2.0;

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Media;
@@ -45,6 +46,7 @@ internal static class Program
         Run("ActiveSessionContextMonitor: контекстное окно активной сессии, лимиты моделей и фильтр субагентов", TestActiveSessionContextMonitor);
         Run("TaskbarWidget: dirty-check (Skip / MoveOnly / FullRender), кэш замороженных кистей и TrimWorkingSet", TestTaskbarWidgetRenderOptimization);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
+        Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -539,12 +541,65 @@ internal static class Program
         }
 
         Assert(icoPath is not null, "Assets/app.ico должен существовать");
+        var icoBytes = File.ReadAllBytes(icoPath!);
         foreach (int sz in new[] { 16, 24, 32 })
         {
-            using var icon = new System.Drawing.Icon(icoPath!, sz, sz);
-            AssertEqual(icon.Width, sz, $"Icon width {sz}");
-            AssertEqual(icon.Height, sz, $"Icon height {sz}");
+            IntPtr hIcon = TrayIcon.CreateIconFromIcoBytes(icoBytes, sz, sz);
+            Assert(hIcon != IntPtr.Zero, $"CreateIconFromIcoBytes должен вернуть валидный HICON для {sz}x{sz}");
+            try
+            {
+                Assert(Win32.GetIconInfo(hIcon, out var iconInfo), $"GetIconInfo должен успешно отрабатывать для {sz}x{sz}");
+                try
+                {
+                    IntPtr hBmp = iconInfo.hbmColor != IntPtr.Zero ? iconInfo.hbmColor : iconInfo.hbmMask;
+                    Assert(hBmp != IntPtr.Zero, $"GetIconInfo должен вернуть bitmap для {sz}x{sz}");
+                    int res = Win32.GetObject(hBmp, Marshal.SizeOf<Win32.BITMAP>(), out var bmp);
+                    Assert(res > 0, $"GetObject должен вернуть информацию о bitmap для {sz}x{sz}");
+                    AssertEqual(bmp.bmWidth, sz, $"Icon width {sz}");
+                    int expectedHeight = iconInfo.hbmColor != IntPtr.Zero ? sz : sz * 2;
+                    AssertEqual(bmp.bmHeight, expectedHeight, $"Icon height {sz}");
+                }
+                finally
+                {
+                    if (iconInfo.hbmColor != IntPtr.Zero) Win32.DeleteObject(iconInfo.hbmColor);
+                    if (iconInfo.hbmMask != IntPtr.Zero) Win32.DeleteObject(iconInfo.hbmMask);
+                }
+            }
+            finally
+            {
+                Win32.DestroyIcon(hIcon);
+            }
         }
+    }
+
+    private static void TestWin32TrayAndMonitorHelpers()
+    {
+        AssertEqual(TrayIcon.TruncateTooltip("CockpitOverlay"), "CockpitOverlay", "Short tooltip unchanged");
+        var exact127 = new string('a', 127);
+        AssertEqual(TrayIcon.TruncateTooltip(exact127), exact127, "127-char tooltip unchanged");
+        var long150 = new string('b', 150);
+        AssertEqual(TrayIcon.TruncateTooltip(long150).Length, 127, "150-char tooltip truncated to 127");
+
+        AssertEqual(TrayIcon.EscapeMenuText("A & B"), "A && B", "Ampersand escaped for Win32 menu");
+        AssertEqual(TrayIcon.CreateIconFromIcoBytes(ReadOnlySpan<byte>.Empty, 16, 16), IntPtr.Zero, "Empty ICO returns IntPtr.Zero");
+        AssertEqual(TrayIcon.CreateIconFromIcoBytes(new byte[] { 1, 2, 3, 4, 5, 6, 7 }, 16, 16), IntPtr.Zero, "Malformed ICO returns IntPtr.Zero");
+
+        Assert(Win32.TryGetMonitorWorkArea(new Win32.POINT(0, 0), out var wa), "TryGetMonitorWorkArea succeeds for (0,0)");
+        Assert(wa.Width > 0 && wa.Height > 0, $"WorkArea must have positive dimensions, got {wa.Width}x{wa.Height}");
+
+        Assert(Win32.TryGetMonitorDeviceName(new Win32.POINT(0, 0), out var dev), "TryGetMonitorDeviceName succeeds for (0,0)");
+        Assert(!string.IsNullOrWhiteSpace(dev), "Monitor device name must be non-empty");
+
+        var referenced = typeof(TrayIcon).Assembly.GetReferencedAssemblies()
+            .Select(a => a.Name)
+            .Where(n => n is not null)
+            .ToList();
+        Assert(!referenced.Any(n => string.Equals(n, "System.Windows.Forms", StringComparison.OrdinalIgnoreCase)),
+            "CockpitOverlay must not reference System.Windows.Forms");
+        Assert(!referenced.Any(n =>
+                string.Equals(n, "System.Drawing", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(n, "System.Drawing.Common", StringComparison.OrdinalIgnoreCase)),
+            "CockpitOverlay must not reference System.Drawing / System.Drawing.Common");
     }
 
     private static void TestAppVersion()

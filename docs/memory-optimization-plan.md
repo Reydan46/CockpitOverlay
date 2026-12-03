@@ -36,13 +36,15 @@
 
 ---
 
-## Этап 2. Полное удаление зависимости от WinForms
+## Этап 2. Полное удаление зависимости от WinForms — ✅ выполнен (v0.5.2)
 
 **Цель:** дополнительно убрать ещё **~5–10 МБ Private** и **~20–30 МБ Working Set** (`System.Windows.Forms`, `System.Drawing.Common`, `gdiplus.dll`).
 
-1. Убрать `<UseWindowsForms>true</UseWindowsForms>` из `CockpitOverlay.csproj`.
-2. Переписать `Widget/TrayIcon.cs` на чистый Win32: `Shell_NotifyIconW`, `CreatePopupMenu` / `AppendMenuW` / `TrackPopupMenuEx`, скрытое message-only окно для обработки кликов.
-3. Заменить `System.Windows.Forms.Screen` в `App.xaml.cs`, `UI/QuotaPopupWindow.xaml.cs` и `Widget/TaskbarDiscovery.cs` на Win32 `MonitorFromPoint` / `EnumDisplayMonitors` / `GetMonitorInfoW`.
+**Фактический результат (после Этапов 1–2):** ~**15 МБ Private Working Set** / ~**55 МБ Working Set** (против ~72 МБ / ~185 МБ baseline и ~75 МБ Working Set после Этапа 1).
+
+- [x] 1. Убрать `<UseWindowsForms>true</UseWindowsForms>` из `CockpitOverlay.csproj`.
+- [x] 2. Переписать `Widget/TrayIcon.cs` на чистый Win32: `Shell_NotifyIconW`, `CreatePopupMenu` / `AppendMenuW` / `TrackPopupMenuEx`, скрытое окно (с обработкой `TaskbarCreated`) для обработки кликов.
+- [x] 3. Заменить `System.Windows.Forms.Screen` в `App.xaml.cs` и `UI/QuotaPopupWindow.xaml.cs` на Win32 `MonitorFromPoint` / `GetMonitorInfoW` (в `Widget/TaskbarDiscovery.cs` уже использовался Win32).
 
 ---
 
