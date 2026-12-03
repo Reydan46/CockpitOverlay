@@ -420,6 +420,8 @@ internal static class Program
                   "widgetEnabled": false,
                   "widgetOffset": -10,
                   "widgetPinned": true,
+                  "widgetStyle": "invalid-style",
+                  "widgetFont": "   ",
                   "pollIntervalSeconds": 2,
                   "cockpitDataDir": "  C:\\data  ",
                   "switchPlatform": "   ",
@@ -431,6 +433,10 @@ internal static class Program
             AssertEqual(cfg.WidgetEnabled, false, "WidgetEnabled");
             AssertEqual(cfg.WidgetOffset, 0, "WidgetOffset clamped to >= 0");
             AssertEqual(cfg.WidgetPinned, true, "WidgetPinned");
+            AssertEqual(cfg.WidgetStyle, OverlayConfig.WidgetStyleClassic, "Invalid WidgetStyle normalized to classic");
+            AssertEqual(cfg.WidgetShowIcon, false, "WidgetShowIcon default");
+            AssertEqual(cfg.WidgetShowBarLabels, true, "WidgetShowBarLabels default");
+            AssertEqual(cfg.WidgetFont, (string?)null, "Whitespace WidgetFont normalized to null");
             AssertEqual(cfg.ColorLevels, true, "ColorLevels default");
             AssertEqual(cfg.PollIntervalSeconds, OverlayConfig.MinPollIntervalSeconds, "PollInterval clamped");
             AssertEqual(cfg.CockpitDataDir, @"C:\data", "CockpitDataDir trimmed");
@@ -438,6 +444,10 @@ internal static class Program
             AssertEqual(cfg.DashboardZoom, OverlayConfig.MaxDashboardZoom, "DashboardZoom clamped to max");
 
             cfg.WidgetOffset = 120;
+            cfg.WidgetStyle = " BARS ";
+            cfg.WidgetShowIcon = true;
+            cfg.WidgetShowBarLabels = false;
+            cfg.WidgetFont = "  Cascadia Mono  ";
             cfg.PollIntervalSeconds = 45;
             cfg.ColorLevels = false;
             cfg.SwitchPlatform = "antigravity";
@@ -446,6 +456,10 @@ internal static class Program
 
             var reloaded = OverlayConfig.Load(path);
             AssertEqual(reloaded.WidgetOffset, 120, "Saved WidgetOffset");
+            AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleBars, "Saved WidgetStyle normalized to bars");
+            AssertEqual(reloaded.WidgetShowIcon, true, "Saved WidgetShowIcon");
+            AssertEqual(reloaded.WidgetShowBarLabels, false, "Saved WidgetShowBarLabels");
+            AssertEqual(reloaded.WidgetFont, "Cascadia Mono", "Saved WidgetFont trimmed");
             AssertEqual(reloaded.PollIntervalSeconds, 45, "Saved PollIntervalSeconds");
             AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
             AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
@@ -1184,6 +1198,10 @@ internal static class Program
             light: false,
             hover: false,
             colorLevels: true,
+            widgetStyle: OverlayConfig.WidgetStyleClassic,
+            showIcon: false,
+            showBarLabels: true,
+            widgetFont: null,
             showQuota: true,
             fiveHourPercent: 85,
             fiveHourResetText: "3h12m",
@@ -1222,14 +1240,38 @@ internal static class Program
         var ctxChangedKey = baseKey with { ContextFillPermille = 426 };
         var themeChangedKey = baseKey with { Light = true };
         var colorLevelsChangedKey = baseKey with { ColorLevels = false };
+        var styleChangedKey = baseKey with { WidgetStyle = OverlayConfig.WidgetStyleBars };
+        var iconChangedKey = baseKey with { ShowIcon = true };
+        var barLabelsChangedKey = baseKey with { ShowBarLabels = false };
+        var fontChangedKey = baseKey with { WidgetFont = "Cascadia Mono" };
 
-        foreach (var changed in new[] { hoveredKey, pctChangedKey, timeChangedKey, ctxChangedKey, themeChangedKey, colorLevelsChangedKey })
+        foreach (var changed in new[] { hoveredKey, pctChangedKey, timeChangedKey, ctxChangedKey, themeChangedKey, colorLevelsChangedKey, styleChangedKey, iconChangedKey, barLabelsChangedKey, fontChangedKey })
         {
             AssertEqual(
                 TaskbarWidget.DecideRenderAction(baseKey, changed, 100, 1000, 140, 48, 100, 1000, 140, 48),
                 TaskbarWidget.RenderAction.FullRender,
                 $"Changed visual state ({changed}) must trigger FullRender");
         }
+
+        // QuotaBarColor checks for all ranges (dark/light) and colorLevels=false
+        AssertEqual(TaskbarWidget.QuotaBarColor(80, true, false), Color.FromRgb(0x22, 0xC5, 0x5E), "QuotaBarColor >=50 dark");
+        AssertEqual(TaskbarWidget.QuotaBarColor(80, true, true), Color.FromRgb(0x16, 0xA3, 0x4A), "QuotaBarColor >=50 light");
+        AssertEqual(TaskbarWidget.QuotaBarColor(35, true, false), Color.FromRgb(0xFA, 0xCC, 0x15), "QuotaBarColor 20-49 dark");
+        AssertEqual(TaskbarWidget.QuotaBarColor(35, true, true), Color.FromRgb(0xD9, 0x77, 0x06), "QuotaBarColor 20-49 light");
+        AssertEqual(TaskbarWidget.QuotaBarColor(10, true, false), Color.FromRgb(0xF8, 0x51, 0x49), "QuotaBarColor <20 dark");
+        AssertEqual(TaskbarWidget.QuotaBarColor(10, true, true), Color.FromRgb(0xDC, 0x26, 0x26), "QuotaBarColor <20 light");
+        AssertEqual(TaskbarWidget.QuotaBarColor(10, false, false), Color.FromRgb(0x6E, 0x8B, 0xFF), "QuotaBarColor colorLevels=false dark");
+        AssertEqual(TaskbarWidget.QuotaBarColor(10, false, true), Color.FromRgb(0x3B, 0x82, 0xF6), "QuotaBarColor colorLevels=false light");
+
+        // Typeface caching & resolution
+        var tf1 = TaskbarWidget.GetTypeface("Cascadia Mono", System.Windows.FontWeights.Normal);
+        var tf2 = TaskbarWidget.GetTypeface("  Cascadia Mono ", System.Windows.FontWeights.Normal);
+        var tfOther = TaskbarWidget.GetTypeface("Consolas", System.Windows.FontWeights.Normal);
+        Assert(ReferenceEquals(tf1, tf2), "Same font and weight must reuse cached Typeface");
+        Assert(!ReferenceEquals(tf1, tfOther), "Different fonts must return distinct Typeface instances");
+
+        // Frozen Antigravity icon geometry
+        Assert(TaskbarWidget.AntigravityIconGeometry is not null && TaskbarWidget.AntigravityIconGeometry.IsFrozen, "AntigravityIconGeometry must be non-null and frozen");
 
         var c1 = Color.FromRgb(0xF8, 0xFA, 0xFC);
         var b1 = TaskbarWidget.GetFrozenBrush(c1);

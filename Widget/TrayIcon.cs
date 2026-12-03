@@ -26,7 +26,12 @@ public sealed class TrayIcon : IDisposable
     private const uint CmdColorLevels = 1006;
     private const uint CmdAutostart = 1007;
     private const uint CmdExit = 1008;
+    private const uint CmdStyleClassic = 1009;
+    private const uint CmdStyleBars = 1010;
+    private const uint CmdShowIcon = 1011;
+    private const uint CmdShowBarLabels = 1012;
     private const uint CmdDisplayBase = 2000;
+    private const uint CmdFontBase = 3000;
 
     private static Win32.WndProc? proc;
     private static bool classRegistered;
@@ -45,6 +50,10 @@ public sealed class TrayIcon : IDisposable
     private bool contextBar;
     private bool colorLevels;
     private bool autostart;
+    private string widgetStyle = OverlayConfig.WidgetStyleClassic;
+    private bool showIcon;
+    private bool showBarLabels = true;
+    private string? widgetFont;
     private List<(string DeviceName, string Label, bool Enabled)> displays = new();
     private bool disposed;
 
@@ -58,6 +67,10 @@ public sealed class TrayIcon : IDisposable
     public event Action? TogglePin;
     public event Action? ToggleContextBar;
     public event Action? ToggleColorLevels;
+    public event Action<string>? WidgetStyleSelected;
+    public event Action? ToggleShowIcon;
+    public event Action? ToggleShowBarLabels;
+    public event Action<string?>? WidgetFontSelected;
     public event Action? ToggleAutostart;
     public event Action? Exit;
     public event Action? MenuOpened;
@@ -106,13 +119,21 @@ public sealed class TrayIcon : IDisposable
         bool pinned,
         bool contextBar,
         bool colorLevels,
-        bool autostart)
+        bool autostart,
+        string widgetStyle,
+        bool showIcon,
+        bool showBarLabels,
+        string? widgetFont)
     {
         this.widgetOn = widgetOn;
         this.pinned = pinned;
         this.contextBar = contextBar;
         this.colorLevels = colorLevels;
         this.autostart = autostart;
+        this.widgetStyle = OverlayConfig.NormalizeWidgetStyle(widgetStyle);
+        this.showIcon = showIcon;
+        this.showBarLabels = showBarLabels;
+        this.widgetFont = string.IsNullOrWhiteSpace(widgetFont) ? null : widgetFont.Trim();
         refreshEnabled = snapshot.State == ConnectionState.Connected && !isRefreshing;
 
         string nextTooltip;
@@ -161,9 +182,14 @@ public sealed class TrayIcon : IDisposable
         IsMenuOpen = true;
         uint cmd = 0;
         List<(string DeviceName, string Label, bool Enabled)> displaySnapshot;
+        var fontOptions = new List<string?>();
         IntPtr hMenu = IntPtr.Zero;
         IntPtr hDisplays = IntPtr.Zero;
+        IntPtr hStyle = IntPtr.Zero;
+        IntPtr hFont = IntPtr.Zero;
         bool displaysAttached = false;
+        bool styleAttached = false;
+        bool fontAttached = false;
 
         try
         {
@@ -172,7 +198,9 @@ public sealed class TrayIcon : IDisposable
 
             hMenu = Win32.CreatePopupMenu();
             hDisplays = Win32.CreatePopupMenu();
-            if (hMenu == IntPtr.Zero || hDisplays == IntPtr.Zero)
+            hStyle = Win32.CreatePopupMenu();
+            hFont = Win32.CreatePopupMenu();
+            if (hMenu == IntPtr.Zero || hDisplays == IntPtr.Zero || hStyle == IntPtr.Zero || hFont == IntPtr.Zero)
                 return;
 
             Win32.AppendMenu(hMenu, Win32.MF_STRING | Win32.MF_GRAYED, 0, $"CockpitOverlay v{AppVersion.DisplayVersion}");
@@ -224,6 +252,70 @@ public sealed class TrayIcon : IDisposable
                 Win32.MF_STRING | (colorLevels ? Win32.MF_CHECKED : 0u),
                 CmdColorLevels,
                 "Color levels");
+
+            bool isBars = string.Equals(widgetStyle, OverlayConfig.WidgetStyleBars, StringComparison.Ordinal);
+            Win32.AppendMenu(
+                hStyle,
+                Win32.MF_STRING | (!isBars ? Win32.MF_CHECKED : 0u),
+                CmdStyleClassic,
+                "Classic (numbers)");
+            Win32.AppendMenu(
+                hStyle,
+                Win32.MF_STRING | (isBars ? Win32.MF_CHECKED : 0u),
+                CmdStyleBars,
+                "Bars (progress)");
+            if (Win32.AppendMenu(hMenu, Win32.MF_POPUP, (nuint)(nint)hStyle, "Widget style"))
+                styleAttached = true;
+
+            Win32.AppendMenu(
+                hMenu,
+                Win32.MF_STRING | (showIcon ? Win32.MF_CHECKED : 0u),
+                CmdShowIcon,
+                "Show icon");
+            Win32.AppendMenu(
+                hMenu,
+                Win32.MF_STRING | (showBarLabels ? Win32.MF_CHECKED : 0u) | (isBars ? 0u : Win32.MF_GRAYED),
+                CmdShowBarLabels,
+                "Show bar labels (5h/7d)");
+
+            fontOptions.Add(null);
+            Win32.AppendMenu(
+                hFont,
+                Win32.MF_STRING | (widgetFont is null ? Win32.MF_CHECKED : 0u),
+                CmdFontBase,
+                "System default (Segoe UI)");
+
+            bool matchedPreset = false;
+            foreach (var preset in OverlayConfig.WidgetFontPresets)
+            {
+                bool isCurrent = widgetFont is not null &&
+                    string.Equals(widgetFont, preset, StringComparison.OrdinalIgnoreCase);
+                if (isCurrent)
+                    matchedPreset = true;
+
+                uint fontCmd = CmdFontBase + (uint)fontOptions.Count;
+                fontOptions.Add(preset);
+                Win32.AppendMenu(
+                    hFont,
+                    Win32.MF_STRING | (isCurrent ? Win32.MF_CHECKED : 0u),
+                    fontCmd,
+                    EscapeMenuText(preset));
+            }
+
+            if (widgetFont is not null && !matchedPreset)
+            {
+                uint customCmd = CmdFontBase + (uint)fontOptions.Count;
+                fontOptions.Add(widgetFont);
+                Win32.AppendMenu(
+                    hFont,
+                    Win32.MF_STRING | Win32.MF_CHECKED,
+                    customCmd,
+                    EscapeMenuText(widgetFont));
+            }
+
+            if (Win32.AppendMenu(hMenu, Win32.MF_POPUP, (nuint)(nint)hFont, "Widget font"))
+                fontAttached = true;
+
             Win32.AppendMenu(
                 hMenu,
                 Win32.MF_STRING | (autostart ? Win32.MF_CHECKED : 0u),
@@ -248,6 +340,10 @@ public sealed class TrayIcon : IDisposable
         {
             if (!displaysAttached && hDisplays != IntPtr.Zero)
                 Win32.DestroyMenu(hDisplays);
+            if (!styleAttached && hStyle != IntPtr.Zero)
+                Win32.DestroyMenu(hStyle);
+            if (!fontAttached && hFont != IntPtr.Zero)
+                Win32.DestroyMenu(hFont);
             if (hMenu != IntPtr.Zero)
                 Win32.DestroyMenu(hMenu);
 
@@ -278,6 +374,18 @@ public sealed class TrayIcon : IDisposable
             case CmdColorLevels:
                 ToggleColorLevels?.Invoke();
                 break;
+            case CmdStyleClassic:
+                WidgetStyleSelected?.Invoke(OverlayConfig.WidgetStyleClassic);
+                break;
+            case CmdStyleBars:
+                WidgetStyleSelected?.Invoke(OverlayConfig.WidgetStyleBars);
+                break;
+            case CmdShowIcon:
+                ToggleShowIcon?.Invoke();
+                break;
+            case CmdShowBarLabels:
+                ToggleShowBarLabels?.Invoke();
+                break;
             case CmdAutostart:
                 ToggleAutostart?.Invoke();
                 break;
@@ -285,7 +393,13 @@ public sealed class TrayIcon : IDisposable
                 Exit?.Invoke();
                 break;
             default:
-                if (cmd >= CmdDisplayBase)
+                if (cmd >= CmdFontBase)
+                {
+                    int idx = (int)(cmd - CmdFontBase);
+                    if ((uint)idx < (uint)fontOptions.Count)
+                        WidgetFontSelected?.Invoke(fontOptions[idx]);
+                }
+                else if (cmd >= CmdDisplayBase)
                 {
                     int idx = (int)(cmd - CmdDisplayBase);
                     if ((uint)idx < (uint)displaySnapshot.Count)

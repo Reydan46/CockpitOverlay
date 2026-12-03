@@ -18,6 +18,18 @@ public sealed class OverlayConfig
     public const int DefaultPollIntervalSeconds = 30;
     public const double MinDashboardZoom = 0.75;
     public const double MaxDashboardZoom = 1.60;
+    public const string WidgetStyleClassic = "classic";
+    public const string WidgetStyleBars = "bars";
+    public static readonly string[] WidgetFontPresets =
+    [
+        "Segoe UI Variable Text",
+        "Segoe UI",
+        "Cascadia Mono",
+        "Consolas",
+        "Bahnschrift",
+        "Calibri",
+        "Arial",
+    ];
     private const string StartupRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupValueName = "CockpitOverlay";
 
@@ -26,6 +38,10 @@ public sealed class OverlayConfig
     public List<string>? WidgetDisplays { get; set; } = null;
     public Dictionary<string, int>? WidgetDisplayOffsets { get; set; } = null;
     public bool WidgetPinned { get; set; } = false;
+    public string WidgetStyle { get; set; } = WidgetStyleClassic;
+    public bool WidgetShowIcon { get; set; } = false;
+    public bool WidgetShowBarLabels { get; set; } = true;
+    public string? WidgetFont { get; set; } = null;
     public bool ColorLevels { get; set; } = true;
     public bool ContextBar { get; set; } = true;
     public int PollIntervalSeconds { get; set; } = DefaultPollIntervalSeconds;
@@ -67,9 +83,18 @@ public sealed class OverlayConfig
         }
     }
 
+    public static string NormalizeWidgetStyle(string? value)
+    {
+        if (string.Equals(value?.Trim(), WidgetStyleBars, StringComparison.OrdinalIgnoreCase))
+            return WidgetStyleBars;
+        return WidgetStyleClassic;
+    }
+
     public void Normalize()
     {
         if (WidgetOffset < 0) WidgetOffset = 0;
+        WidgetStyle = NormalizeWidgetStyle(WidgetStyle);
+        WidgetFont = string.IsNullOrWhiteSpace(WidgetFont) ? null : WidgetFont.Trim();
         if (WidgetDisplays is not null)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

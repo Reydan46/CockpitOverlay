@@ -167,6 +167,41 @@ public partial class App : Application
                 w.ColorLevels = config.ColorLevels;
             RefreshViews();
         };
+        tray.WidgetStyleSelected += style =>
+        {
+            var normalized = OverlayConfig.NormalizeWidgetStyle(style);
+            if (string.Equals(config.WidgetStyle, normalized, StringComparison.Ordinal))
+                return;
+            config.WidgetStyle = normalized;
+            config.Save(configPath);
+            foreach (var w in widgets.Values)
+                w.WidgetStyle = config.WidgetStyle;
+            RefreshViews();
+        };
+        tray.ToggleShowIcon += () =>
+        {
+            config.WidgetShowIcon = !config.WidgetShowIcon;
+            config.Save(configPath);
+            foreach (var w in widgets.Values)
+                w.ShowIcon = config.WidgetShowIcon;
+            RefreshViews();
+        };
+        tray.ToggleShowBarLabels += () =>
+        {
+            config.WidgetShowBarLabels = !config.WidgetShowBarLabels;
+            config.Save(configPath);
+            foreach (var w in widgets.Values)
+                w.ShowBarLabels = config.WidgetShowBarLabels;
+            RefreshViews();
+        };
+        tray.WidgetFontSelected += font =>
+        {
+            config.WidgetFont = string.IsNullOrWhiteSpace(font) ? null : font.Trim();
+            config.Save(configPath);
+            foreach (var w in widgets.Values)
+                w.WidgetFont = config.WidgetFont;
+            RefreshViews();
+        };
         tray.ToggleAutostart += () =>
         {
             var next = !autostartEnabled;
@@ -267,6 +302,10 @@ public partial class App : Application
             Pinned = config.WidgetPinned,
             ColorLevels = config.ColorLevels,
             ShowContextBar = config.ContextBar,
+            WidgetStyle = config.WidgetStyle,
+            ShowIcon = config.WidgetShowIcon,
+            ShowBarLabels = config.WidgetShowBarLabels,
+            WidgetFont = config.WidgetFont,
         };
         w.Moved += () =>
         {
@@ -510,7 +549,11 @@ public partial class App : Application
             config.WidgetPinned,
             config.ContextBar,
             config.ColorLevels,
-            autostartEnabled);
+            autostartEnabled,
+            config.WidgetStyle,
+            config.WidgetShowIcon,
+            config.WidgetShowBarLabels,
+            config.WidgetFont);
     }
 
     private void Quit()
