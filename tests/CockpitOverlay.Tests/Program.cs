@@ -5,9 +5,12 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Windows.Media;
+using System.Windows.Threading;
 using CockpitOverlay.Core;
 using CockpitOverlay.Native;
+using CockpitOverlay.UI;
 using CockpitOverlay.Widget;
 
 namespace CockpitOverlay.Tests;
@@ -47,6 +50,7 @@ internal static class Program
         Run("TaskbarWidget: dirty-check (Skip / MoveOnly / FullRender), кэш замороженных кистей и TrimWorkingSet", TestTaskbarWidgetRenderOptimization);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
+        Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -421,7 +425,14 @@ internal static class Program
                   "widgetOffset": -10,
                   "widgetPinned": true,
                   "widgetStyle": "invalid-style",
+                  "widgetBarTimeAlign": "unknown",
                   "widgetFont": "   ",
+                  "widgetFontScale": 5.0,
+                  "widgetPaddingX": -3,
+                  "widgetGap": 99,
+                  "widgetBarWidth": 5,
+                  "widgetBarHeight": -1.0,
+                  "widgetIconSize": 100,
                   "pollIntervalSeconds": 2,
                   "cockpitDataDir": "  C:\\data  ",
                   "switchPlatform": "   ",
@@ -436,7 +447,15 @@ internal static class Program
             AssertEqual(cfg.WidgetStyle, OverlayConfig.WidgetStyleClassic, "Invalid WidgetStyle normalized to classic");
             AssertEqual(cfg.WidgetShowIcon, false, "WidgetShowIcon default");
             AssertEqual(cfg.WidgetShowBarLabels, true, "WidgetShowBarLabels default");
+            AssertEqual(cfg.WidgetShowBarPercent, false, "WidgetShowBarPercent default");
+            AssertEqual(cfg.WidgetBarTimeAlign, OverlayConfig.BarTimeAlignLeft, "Invalid WidgetBarTimeAlign normalized to left");
             AssertEqual(cfg.WidgetFont, (string?)null, "Whitespace WidgetFont normalized to null");
+            AssertEqual(cfg.WidgetFontScale, OverlayConfig.MaxWidgetFontScale, "WidgetFontScale clamped to max");
+            AssertEqual(cfg.WidgetPaddingX, OverlayConfig.MinWidgetPaddingX, "WidgetPaddingX clamped to min");
+            AssertEqual(cfg.WidgetGap, OverlayConfig.MaxWidgetGap, "WidgetGap clamped to max");
+            AssertEqual(cfg.WidgetBarWidth, OverlayConfig.MinWidgetBarWidth, "WidgetBarWidth clamped to min");
+            AssertEqual(cfg.WidgetBarHeight, OverlayConfig.DefaultWidgetBarHeight, "Non-positive WidgetBarHeight reset to default");
+            AssertEqual(cfg.WidgetIconSize, OverlayConfig.MaxWidgetIconSize, "WidgetIconSize clamped to max");
             AssertEqual(cfg.ColorLevels, true, "ColorLevels default");
             AssertEqual(cfg.PollIntervalSeconds, OverlayConfig.MinPollIntervalSeconds, "PollInterval clamped");
             AssertEqual(cfg.CockpitDataDir, @"C:\data", "CockpitDataDir trimmed");
@@ -447,7 +466,15 @@ internal static class Program
             cfg.WidgetStyle = " BARS ";
             cfg.WidgetShowIcon = true;
             cfg.WidgetShowBarLabels = false;
+            cfg.WidgetShowBarPercent = true;
+            cfg.WidgetBarTimeAlign = " CENTER ";
             cfg.WidgetFont = "  Cascadia Mono  ";
+            cfg.WidgetFontScale = 1.15;
+            cfg.WidgetPaddingX = 14;
+            cfg.WidgetGap = 12;
+            cfg.WidgetBarWidth = 64;
+            cfg.WidgetBarHeight = 6.5;
+            cfg.WidgetIconSize = 20;
             cfg.PollIntervalSeconds = 45;
             cfg.ColorLevels = false;
             cfg.SwitchPlatform = "antigravity";
@@ -459,11 +486,38 @@ internal static class Program
             AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleBars, "Saved WidgetStyle normalized to bars");
             AssertEqual(reloaded.WidgetShowIcon, true, "Saved WidgetShowIcon");
             AssertEqual(reloaded.WidgetShowBarLabels, false, "Saved WidgetShowBarLabels");
+            AssertEqual(reloaded.WidgetShowBarPercent, true, "Saved WidgetShowBarPercent");
+            AssertEqual(reloaded.WidgetBarTimeAlign, OverlayConfig.BarTimeAlignCenter, "Saved WidgetBarTimeAlign normalized to center");
             AssertEqual(reloaded.WidgetFont, "Cascadia Mono", "Saved WidgetFont trimmed");
+            AssertEqual(reloaded.WidgetFontScale, 1.15, "Saved WidgetFontScale");
+            AssertEqual(reloaded.WidgetPaddingX, 14, "Saved WidgetPaddingX");
+            AssertEqual(reloaded.WidgetGap, 12, "Saved WidgetGap");
+            AssertEqual(reloaded.WidgetBarWidth, 64, "Saved WidgetBarWidth");
+            AssertEqual(reloaded.WidgetBarHeight, 6.5, "Saved WidgetBarHeight");
+            AssertEqual(reloaded.WidgetIconSize, 20, "Saved WidgetIconSize");
             AssertEqual(reloaded.PollIntervalSeconds, 45, "Saved PollIntervalSeconds");
             AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
             AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
             AssertEqual(reloaded.DashboardZoom, 1.2, "Saved DashboardZoom");
+
+            reloaded.ResetWidgetAppearance();
+            AssertEqual(reloaded.WidgetEnabled, false, "ResetWidgetAppearance preserves WidgetEnabled");
+            AssertEqual(reloaded.WidgetPinned, true, "ResetWidgetAppearance preserves WidgetPinned");
+            AssertEqual(reloaded.WidgetOffset, 120, "ResetWidgetAppearance preserves WidgetOffset");
+            AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleClassic, "ResetWidgetAppearance resets WidgetStyle");
+            AssertEqual(reloaded.WidgetShowIcon, false, "ResetWidgetAppearance resets WidgetShowIcon");
+            AssertEqual(reloaded.WidgetShowBarLabels, true, "ResetWidgetAppearance resets WidgetShowBarLabels");
+            AssertEqual(reloaded.WidgetShowBarPercent, false, "ResetWidgetAppearance resets WidgetShowBarPercent");
+            AssertEqual(reloaded.WidgetBarTimeAlign, OverlayConfig.BarTimeAlignLeft, "ResetWidgetAppearance resets WidgetBarTimeAlign");
+            AssertEqual(reloaded.WidgetFont, (string?)null, "ResetWidgetAppearance resets WidgetFont");
+            AssertEqual(reloaded.ColorLevels, true, "ResetWidgetAppearance resets ColorLevels");
+            AssertEqual(reloaded.ContextBar, true, "ResetWidgetAppearance resets ContextBar");
+            AssertEqual(reloaded.WidgetFontScale, OverlayConfig.DefaultWidgetFontScale, "ResetWidgetAppearance resets WidgetFontScale");
+            AssertEqual(reloaded.WidgetPaddingX, OverlayConfig.DefaultWidgetPaddingX, "ResetWidgetAppearance resets WidgetPaddingX");
+            AssertEqual(reloaded.WidgetGap, OverlayConfig.DefaultWidgetGap, "ResetWidgetAppearance resets WidgetGap");
+            AssertEqual(reloaded.WidgetBarWidth, OverlayConfig.DefaultWidgetBarWidth, "ResetWidgetAppearance resets WidgetBarWidth");
+            AssertEqual(reloaded.WidgetBarHeight, OverlayConfig.DefaultWidgetBarHeight, "ResetWidgetAppearance resets WidgetBarHeight");
+            AssertEqual(reloaded.WidgetIconSize, OverlayConfig.DefaultWidgetIconSize, "ResetWidgetAppearance resets WidgetIconSize");
         }
         finally
         {
@@ -1201,7 +1255,15 @@ internal static class Program
             widgetStyle: OverlayConfig.WidgetStyleClassic,
             showIcon: false,
             showBarLabels: true,
+            showBarPercent: false,
+            barTimeAlign: OverlayConfig.BarTimeAlignLeft,
             widgetFont: null,
+            fontScale: OverlayConfig.DefaultWidgetFontScale,
+            paddingX: OverlayConfig.DefaultWidgetPaddingX,
+            elementGap: OverlayConfig.DefaultWidgetGap,
+            barWidth: OverlayConfig.DefaultWidgetBarWidth,
+            barHeight: OverlayConfig.DefaultWidgetBarHeight,
+            iconSize: OverlayConfig.DefaultWidgetIconSize,
             showQuota: true,
             fiveHourPercent: 85,
             fiveHourResetText: "3h12m",
@@ -1243,9 +1305,22 @@ internal static class Program
         var styleChangedKey = baseKey with { WidgetStyle = OverlayConfig.WidgetStyleBars };
         var iconChangedKey = baseKey with { ShowIcon = true };
         var barLabelsChangedKey = baseKey with { ShowBarLabels = false };
+        var barPercentChangedKey = baseKey with { ShowBarPercent = true };
+        var barTimeAlignChangedKey = baseKey with { BarTimeAlign = OverlayConfig.BarTimeAlignRight };
         var fontChangedKey = baseKey with { WidgetFont = "Cascadia Mono" };
+        var fontScaleChangedKey = baseKey with { FontScaleMilli = 1150 };
+        var paddingChangedKey = baseKey with { PaddingX = 14 };
+        var gapChangedKey = baseKey with { ElementGap = 14 };
+        var barWidthChangedKey = baseKey with { BarWidth = 60 };
+        var barHeightChangedKey = baseKey with { BarHeightDeci = 65 };
+        var iconSizeChangedKey = baseKey with { IconSize = 20 };
 
-        foreach (var changed in new[] { hoveredKey, pctChangedKey, timeChangedKey, ctxChangedKey, themeChangedKey, colorLevelsChangedKey, styleChangedKey, iconChangedKey, barLabelsChangedKey, fontChangedKey })
+        foreach (var changed in new[]
+        {
+            hoveredKey, pctChangedKey, timeChangedKey, ctxChangedKey, themeChangedKey,
+            colorLevelsChangedKey, styleChangedKey, iconChangedKey, barLabelsChangedKey, barPercentChangedKey, barTimeAlignChangedKey, fontChangedKey,
+            fontScaleChangedKey, paddingChangedKey, gapChangedKey, barWidthChangedKey, barHeightChangedKey, iconSizeChangedKey
+        })
         {
             AssertEqual(
                 TaskbarWidget.DecideRenderAction(baseKey, changed, 100, 1000, 140, 48, 100, 1000, 140, 48),
@@ -1497,6 +1572,76 @@ internal static class Program
             value >>= 7;
         }
         target.Add((byte)value);
+    }
+
+    private static void TestWidgetAppearanceWindowLifecycle()
+    {
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var win = new WidgetAppearanceWindow();
+                int changeEvents = 0;
+                win.SettingsChanged += () => changeEvents++;
+
+                var input = new OverlayConfig
+                {
+                    WidgetStyle = OverlayConfig.WidgetStyleBars,
+                    WidgetFont = "Custom Test Font",
+                    ColorLevels = false,
+                    ContextBar = false,
+                    WidgetShowIcon = true,
+                    WidgetShowBarLabels = false,
+                    WidgetShowBarPercent = true,
+                    WidgetBarTimeAlign = OverlayConfig.BarTimeAlignCenter,
+                    WidgetPinned = true,
+                    WidgetFontScale = 1.20,
+                    WidgetPaddingX = 16,
+                    WidgetGap = 14,
+                    WidgetBarWidth = 72,
+                    WidgetBarHeight = 7.5,
+                    WidgetIconSize = 21,
+                };
+
+                win.LoadFromConfig(input);
+                AssertEqual(changeEvents, 0, "LoadFromConfig must not fire SettingsChanged");
+
+                var output = new OverlayConfig();
+                win.ApplyToConfig(output);
+                AssertEqual(output.WidgetStyle, OverlayConfig.WidgetStyleBars, "Round-trip WidgetStyle");
+                AssertEqual(output.WidgetFont, "Custom Test Font", "Round-trip custom WidgetFont");
+                AssertEqual(output.ColorLevels, false, "Round-trip ColorLevels");
+                AssertEqual(output.ContextBar, false, "Round-trip ContextBar");
+                AssertEqual(output.WidgetShowIcon, true, "Round-trip WidgetShowIcon");
+                AssertEqual(output.WidgetShowBarLabels, false, "Round-trip WidgetShowBarLabels");
+                AssertEqual(output.WidgetShowBarPercent, true, "Round-trip WidgetShowBarPercent");
+                AssertEqual(output.WidgetBarTimeAlign, OverlayConfig.BarTimeAlignCenter, "Round-trip WidgetBarTimeAlign");
+                AssertEqual(output.WidgetPinned, true, "Round-trip WidgetPinned");
+                AssertEqual(output.WidgetFontScale, 1.20, "Round-trip WidgetFontScale");
+                AssertEqual(output.WidgetPaddingX, 16, "Round-trip WidgetPaddingX");
+                AssertEqual(output.WidgetGap, 14, "Round-trip WidgetGap");
+                AssertEqual(output.WidgetBarWidth, 72, "Round-trip WidgetBarWidth");
+                AssertEqual(output.WidgetBarHeight, 7.5, "Round-trip WidgetBarHeight");
+                AssertEqual(output.WidgetIconSize, 21, "Round-trip WidgetIconSize");
+
+                win.Close();
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA test failed: {threadError}", threadError);
     }
 
     private static void RunLocalSmoke()

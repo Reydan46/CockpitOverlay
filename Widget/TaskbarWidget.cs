@@ -60,7 +60,15 @@ public sealed class TaskbarWidget : IDisposable
     public string WidgetStyle { get; set; } = OverlayConfig.WidgetStyleClassic;
     public bool ShowIcon { get; set; } = false;
     public bool ShowBarLabels { get; set; } = true;
+    public bool ShowBarPercent { get; set; } = false;
+    public string BarTimeAlign { get; set; } = OverlayConfig.BarTimeAlignLeft;
     public string? WidgetFont { get; set; } = null;
+    public double FontScale { get; set; } = OverlayConfig.DefaultWidgetFontScale;
+    public int PaddingX { get; set; } = OverlayConfig.DefaultWidgetPaddingX;
+    public int ElementGap { get; set; } = OverlayConfig.DefaultWidgetGap;
+    public int BarWidth { get; set; } = OverlayConfig.DefaultWidgetBarWidth;
+    public double BarHeight { get; set; } = OverlayConfig.DefaultWidgetBarHeight;
+    public int IconSize { get; set; } = OverlayConfig.DefaultWidgetIconSize;
     public int Offset { get; set; }
     public Win32.RECT ScreenRect { get; private set; }
     public double CurrentScale => Scale;
@@ -331,7 +339,15 @@ public sealed class TaskbarWidget : IDisposable
         string WidgetStyle,
         bool ShowIcon,
         bool ShowBarLabels,
+        bool ShowBarPercent,
+        string BarTimeAlign,
         string WidgetFont,
+        int FontScaleMilli,
+        int PaddingX,
+        int ElementGap,
+        int BarWidth,
+        int BarHeightDeci,
+        int IconSize,
         bool ShowQuota,
         int? FiveHourPercent,
         string FiveHourResetText,
@@ -355,7 +371,15 @@ public sealed class TaskbarWidget : IDisposable
         string widgetStyle,
         bool showIcon,
         bool showBarLabels,
+        bool showBarPercent,
+        string? barTimeAlign,
         string? widgetFont,
+        double fontScale,
+        int paddingX,
+        int elementGap,
+        int barWidth,
+        double barHeight,
+        int iconSize,
         bool showQuota,
         int? fiveHourPercent,
         string fiveHourResetText,
@@ -375,7 +399,15 @@ public sealed class TaskbarWidget : IDisposable
             WidgetStyle: OverlayConfig.NormalizeWidgetStyle(widgetStyle),
             ShowIcon: showIcon,
             ShowBarLabels: showBarLabels,
+            ShowBarPercent: showBarPercent,
+            BarTimeAlign: OverlayConfig.NormalizeBarTimeAlign(barTimeAlign),
             WidgetFont: ResolveFontFamilyKey(widgetFont),
+            FontScaleMilli: (int)Math.Round(fontScale * 1000),
+            PaddingX: paddingX,
+            ElementGap: elementGap,
+            BarWidth: barWidth,
+            BarHeightDeci: (int)Math.Round(barHeight * 10),
+            IconSize: iconSize,
             ShowQuota: showQuota,
             FiveHourPercent: fiveHourPercent,
             FiveHourResetText: fiveHourResetText,
@@ -427,6 +459,17 @@ public sealed class TaskbarWidget : IDisposable
         Color offlineSubColor = default;
         RenderStateKey stateKey;
 
+        double fs = double.IsNaN(FontScale) || double.IsInfinity(FontScale) || FontScale <= 0
+            ? OverlayConfig.DefaultWidgetFontScale
+            : Math.Round(Math.Clamp(FontScale, OverlayConfig.MinWidgetFontScale, OverlayConfig.MaxWidgetFontScale), 2);
+        int clampedPadX = Math.Clamp(PaddingX, OverlayConfig.MinWidgetPaddingX, OverlayConfig.MaxWidgetPaddingX);
+        int clampedGap = Math.Clamp(ElementGap, OverlayConfig.MinWidgetGap, OverlayConfig.MaxWidgetGap);
+        int clampedBarW = Math.Clamp(BarWidth, OverlayConfig.MinWidgetBarWidth, OverlayConfig.MaxWidgetBarWidth);
+        double clampedBarH = double.IsNaN(BarHeight) || double.IsInfinity(BarHeight) || BarHeight <= 0
+            ? OverlayConfig.DefaultWidgetBarHeight
+            : Math.Round(Math.Clamp(BarHeight, OverlayConfig.MinWidgetBarHeight, OverlayConfig.MaxWidgetBarHeight), 1);
+        int clampedIconSize = Math.Clamp(IconSize, OverlayConfig.MinWidgetIconSize, OverlayConfig.MaxWidgetIconSize);
+
         if (showQuota)
         {
             var active = snap!.ActiveAccount!;
@@ -451,7 +494,15 @@ public sealed class TaskbarWidget : IDisposable
                 WidgetStyle,
                 ShowIcon,
                 ShowBarLabels,
+                ShowBarPercent,
+                BarTimeAlign,
                 WidgetFont,
+                fs,
+                clampedPadX,
+                clampedGap,
+                clampedBarW,
+                clampedBarH,
+                clampedIconSize,
                 showQuota: true,
                 active.FiveHour?.Percentage,
                 t5,
@@ -475,7 +526,15 @@ public sealed class TaskbarWidget : IDisposable
                 WidgetStyle,
                 ShowIcon,
                 ShowBarLabels,
+                ShowBarPercent,
+                BarTimeAlign,
                 WidgetFont,
+                fs,
+                clampedPadX,
+                clampedGap,
+                clampedBarW,
+                clampedBarH,
+                clampedIconSize,
                 showQuota: false,
                 null,
                 string.Empty,
@@ -529,20 +588,22 @@ public sealed class TaskbarWidget : IDisposable
         if (showQuota)
         {
             if (string.Equals(OverlayConfig.NormalizeWidgetStyle(WidgetStyle), OverlayConfig.WidgetStyleBars, StringComparison.Ordinal))
-                RenderBarsQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!, t5, tW, stateKey);
+                RenderBarsQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!, t5, tW, stateKey, fs, clampedPadX, clampedGap, clampedBarW, clampedBarH, clampedIconSize);
             else
-                RenderTwoColumnQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!, t5, tW, stateKey);
+                RenderTwoColumnQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!, t5, tW, stateKey, fs, clampedPadX, clampedGap, clampedIconSize);
         }
         else
         {
-            double padX = 10 * s;
-            double iconSize = Math.Round(17 * s);
-            double iconGap = 7 * s;
+            double padX = clampedPadX * s;
+            double iconSize = Math.Round(clampedIconSize * s);
+            double iconGap = clampedGap * 0.7 * s;
             double iconBlockW = ShowIcon ? iconSize + iconGap : 0;
-            double w1 = Text(offlineTitle, FontWeights.SemiBold, 13 * s, fg).Width;
-            double w2 = Text(offlineSubtitle, FontWeights.Normal, 11.5 * s, offlineSubColor).Width;
+            double titleSize = 13 * s * fs;
+            double subSize = 11.5 * s * fs;
+            double w1 = Text(offlineTitle, FontWeights.SemiBold, titleSize, fg).Width;
+            double w2 = Text(offlineSubtitle, FontWeights.Normal, subSize, offlineSubColor).Width;
             int contentW = Math.Max((int)Math.Ceiling(padX * 2 + iconBlockW + Math.Max(w1, w2)), (int)Math.Ceiling(92 * s + iconBlockW));
-            RenderOfflineVisual(s, light, fg, contentW, padX, iconBlockW, iconSize, offlineTitle, offlineSubtitle, offlineSubColor, stateKey);
+            RenderOfflineVisual(s, light, fg, contentW, padX, iconBlockW, iconSize, titleSize, subSize, offlineTitle, offlineSubtitle, offlineSubColor, stateKey);
         }
     }
 
@@ -555,18 +616,22 @@ public sealed class TaskbarWidget : IDisposable
         AccountQuotaState active,
         string t5,
         string tW,
-        RenderStateKey stateKey)
+        RenderStateKey stateKey,
+        double fs,
+        int clampedPadX,
+        int clampedGap,
+        int clampedIconSize)
     {
 
-        double padX = 10 * s;
-        double colGap = 10 * s;
+        double padX = clampedPadX * s;
+        double colGap = clampedGap * s;
         double sepW = Math.Max(1, Math.Round(s));
-        double iconSize = Math.Round(17 * s);
-        double iconGap = 7 * s;
+        double iconSize = Math.Round(clampedIconSize * s);
+        double iconGap = clampedGap * 0.7 * s;
         double iconBlockW = ShowIcon ? iconSize + iconGap : 0;
 
-        double pctSize = 15 * s;
-        double timeSize = 12 * s;
+        double pctSize = 15 * s * fs;
+        double timeSize = 12 * s * fs;
 
         double pctReserve = Text("100%", FontWeights.SemiBold, pctSize, fg).Width;
 
@@ -652,25 +717,34 @@ public sealed class TaskbarWidget : IDisposable
         AccountQuotaState active,
         string t5,
         string tW,
-        RenderStateKey stateKey)
+        RenderStateKey stateKey,
+        double fs,
+        int clampedPadX,
+        int clampedGap,
+        int clampedBarW,
+        double clampedBarH,
+        int clampedIconSize)
     {
-        double padX = 9 * s;
-        double iconSize = Math.Round(17 * s);
-        double iconGap = 7 * s;
+        double padX = clampedPadX * s;
+        double iconSize = Math.Round(clampedIconSize * s);
+        double iconGap = clampedGap * 0.7 * s;
         double iconBlockW = ShowIcon ? iconSize + iconGap : 0;
 
-        double labelSize = 11 * s;
-        double timeSize = 11.5 * s;
+        double labelSize = 11 * s * fs;
+        double pctSize = 11.5 * s * fs;
+        double timeSize = 11.5 * s * fs;
 
         double labelW = ShowBarLabels
             ? Math.Max(
                 Text("5h", FontWeights.Normal, labelSize, muted).Width,
                 Text("7d", FontWeights.Normal, labelSize, muted).Width)
             : 0;
-        double labelToBarGap = ShowBarLabels ? 6 * s : 0;
-        double barW = Math.Round(46 * s);
-        double barH = Math.Max(4.0, Math.Round(4.5 * s));
-        double barToTimeGap = 7 * s;
+        double labelToBarGap = ShowBarLabels ? clampedGap * 0.6 * s : 0;
+        double barW = Math.Round(clampedBarW * s);
+        double barH = Math.Max(3.0, Math.Round(clampedBarH * s));
+        double barToTimeGap = clampedGap * 0.7 * s;
+        double pctW = ShowBarPercent ? Text("100%", FontWeights.SemiBold, pctSize, fg).Width : 0;
+        double pctToTimeGap = ShowBarPercent ? clampedGap * 0.6 * s : 0;
 
         double timeW = Math.Max(
             Text("6d23h", FontWeights.Normal, timeSize, secondary).Width,
@@ -678,7 +752,7 @@ public sealed class TaskbarWidget : IDisposable
                 Text(t5, FontWeights.Normal, timeSize, secondary).Width,
                 Text(tW, FontWeights.Normal, timeSize, secondary).Width));
 
-        int contentW = (int)Math.Ceiling(padX * 2 + iconBlockW + labelW + labelToBarGap + barW + barToTimeGap + timeW);
+        int contentW = (int)Math.Ceiling(padX * 2 + iconBlockW + labelW + labelToBarGap + barW + barToTimeGap + pctW + pctToTimeGap + timeW);
         var (x, y, w, h) = Bounds(contentW);
         if (w <= 0 || h <= 0) return;
 
@@ -706,16 +780,17 @@ public sealed class TaskbarWidget : IDisposable
 
             double labelX = Math.Round(padX + iconBlockW);
             double barX = Math.Round(labelX + labelW + labelToBarGap);
-            double timeX = Math.Round(barX + barW + barToTimeGap);
+            double pctX = Math.Round(barX + barW + barToTimeGap);
+            double timeX = Math.Round(pctX + pctW + pctToTimeGap);
 
             DrawQuotaBarRow(
-                dc, labelX, barX, barW, barH, timeX, mid1,
-                labelSize, timeSize, light, secondary, muted,
+                dc, labelX, barX, barW, barH, pctX, pctW, timeX, timeW, mid1,
+                labelSize, pctSize, timeSize, light, fg, secondary, muted,
                 "5h", active.FiveHour?.Percentage, t5, active.IsStale);
 
             DrawQuotaBarRow(
-                dc, labelX, barX, barW, barH, timeX, mid2,
-                labelSize, timeSize, light, secondary, muted,
+                dc, labelX, barX, barW, barH, pctX, pctW, timeX, timeW, mid2,
+                labelSize, pctSize, timeSize, light, fg, secondary, muted,
                 "7d", active.Weekly?.Percentage, tW, active.IsStale);
 
             if (drawCtxBar)
@@ -737,11 +812,16 @@ public sealed class TaskbarWidget : IDisposable
         double barX,
         double barW,
         double barH,
+        double pctX,
+        double pctW,
         double timeX,
+        double timeW,
         double midY,
         double labelSize,
+        double pctSize,
         double timeSize,
         bool light,
+        Color fg,
         Color secondary,
         Color muted,
         string label,
@@ -787,8 +867,25 @@ public sealed class TaskbarWidget : IDisposable
                 radius);
         }
 
+        if (ShowBarPercent)
+        {
+            var pctColor = PercentColor(percentage, ColorLevels, light, fg, muted);
+            if (isStale)
+                pctColor = Color.FromArgb(190, pctColor.R, pctColor.G, pctColor.B);
+            string pctStr = percentage is not null ? $"{percentage.Value}%" : "—";
+            var pctFt = Text(pctStr, FontWeights.SemiBold, pctSize, pctColor);
+            double drawX = Math.Round(pctX + pctW - pctFt.Width);
+            dc.DrawText(pctFt, new Point(drawX, Math.Round(midY - pctFt.Height / 2.0)));
+        }
+
         var timeFt = Text(resetText, FontWeights.Normal, timeSize, timeColor);
-        dc.DrawText(timeFt, new Point(timeX, Math.Round(midY - timeFt.Height / 2.0)));
+        double timeDrawX = OverlayConfig.NormalizeBarTimeAlign(BarTimeAlign) switch
+        {
+            OverlayConfig.BarTimeAlignCenter => Math.Round(timeX + (timeW - timeFt.Width) / 2.0),
+            OverlayConfig.BarTimeAlignRight => Math.Round(timeX + timeW - timeFt.Width),
+            _ => timeX,
+        };
+        dc.DrawText(timeFt, new Point(timeDrawX, Math.Round(midY - timeFt.Height / 2.0)));
     }
 
     internal static Color QuotaBarColor(int? percentage, bool colorLevels, bool light)
@@ -892,6 +989,8 @@ public sealed class TaskbarWidget : IDisposable
         double padX,
         double iconBlockW,
         double iconSize,
+        double titleSize,
+        double subSize,
         string title,
         string subtitle,
         Color subColor,
@@ -922,8 +1021,8 @@ public sealed class TaskbarWidget : IDisposable
 
             double textAreaLeft = padX + iconBlockW;
             double textAreaW = Math.Max(1, w - textAreaLeft - padX);
-            var t1 = Text(title, FontWeights.SemiBold, 13 * s, fg, textAreaW);
-            var t2 = Text(subtitle, FontWeights.Normal, 11.5 * s, subColor, textAreaW);
+            var t1 = Text(title, FontWeights.SemiBold, titleSize, fg, textAreaW);
+            var t2 = Text(subtitle, FontWeights.Normal, subSize, subColor, textAreaW);
 
             dc.DrawText(t1, new Point(Math.Round(textAreaLeft + (textAreaW - t1.Width) / 2), Math.Round(mid1 - t1.Height / 2)));
             dc.DrawText(t2, new Point(Math.Round(textAreaLeft + (textAreaW - t2.Width) / 2), Math.Round(mid2 - t2.Height / 2)));

@@ -29,6 +29,7 @@ public partial class App : Application
     private readonly Dictionary<string, TaskbarWidget> widgets = new(StringComparer.OrdinalIgnoreCase);
     private TaskbarWidget? hoverWidget;
     private QuotaPopupWindow? popup;
+    private WidgetAppearanceWindow? appearanceWindow;
     private TokenUsageWindow? tokenWindow;
     private readonly TokenUsageScanner tokenScanner = new();
     private TrayIcon? tray;
@@ -37,6 +38,8 @@ public partial class App : Application
     private DispatcherTimer? closeHoverTimer;
     private DispatcherTimer? uiTickTimer;
     private DispatcherTimer? displaySyncTimer;
+    private DispatcherTimer? configSaveTimer;
+    private bool configDirty;
     private bool autostartEnabled;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -95,7 +98,7 @@ public partial class App : Application
         openHoverTimer.Tick += (_, _) =>
         {
             openHoverTimer.Stop();
-            if (tray?.IsMenuOpen == true) return;
+            if (tray?.IsMenuOpen == true || appearanceWindow is { IsVisible: true }) return;
             ShowPopup(hoverWidget);
         };
 
@@ -115,6 +118,9 @@ public partial class App : Application
         displaySyncTimer.Tick += (_, _) => SyncWidgets();
         displaySyncTimer.Start();
 
+        configSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        configSaveTimer.Tick += (_, _) => FlushConfigSave();
+
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
         tray = new TrayIcon();
@@ -130,6 +136,7 @@ public partial class App : Application
             SyncWidgets();
             RefreshViews();
         };
+        tray.OpenWidgetAppearance += () => Dispatcher.BeginInvoke(OpenWidgetAppearanceWindow);
         tray.DisplayToggled += (deviceName, enabled) =>
         {
             var taskbars = TaskbarDiscovery.GetTaskbars();
@@ -141,65 +148,6 @@ public partial class App : Application
                 config.WidgetEnabled = true;
             config.Save(configPath);
             SyncWidgets();
-            RefreshViews();
-        };
-        tray.TogglePin += () =>
-        {
-            config.WidgetPinned = !config.WidgetPinned;
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.Pinned = config.WidgetPinned;
-            RefreshViews();
-        };
-        tray.ToggleContextBar += () =>
-        {
-            config.ContextBar = !config.ContextBar;
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.ShowContextBar = config.ContextBar;
-            RefreshViews();
-        };
-        tray.ToggleColorLevels += () =>
-        {
-            config.ColorLevels = !config.ColorLevels;
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.ColorLevels = config.ColorLevels;
-            RefreshViews();
-        };
-        tray.WidgetStyleSelected += style =>
-        {
-            var normalized = OverlayConfig.NormalizeWidgetStyle(style);
-            if (string.Equals(config.WidgetStyle, normalized, StringComparison.Ordinal))
-                return;
-            config.WidgetStyle = normalized;
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.WidgetStyle = config.WidgetStyle;
-            RefreshViews();
-        };
-        tray.ToggleShowIcon += () =>
-        {
-            config.WidgetShowIcon = !config.WidgetShowIcon;
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.ShowIcon = config.WidgetShowIcon;
-            RefreshViews();
-        };
-        tray.ToggleShowBarLabels += () =>
-        {
-            config.WidgetShowBarLabels = !config.WidgetShowBarLabels;
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.ShowBarLabels = config.WidgetShowBarLabels;
-            RefreshViews();
-        };
-        tray.WidgetFontSelected += font =>
-        {
-            config.WidgetFont = string.IsNullOrWhiteSpace(font) ? null : font.Trim();
-            config.Save(configPath);
-            foreach (var w in widgets.Values)
-                w.WidgetFont = config.WidgetFont;
             RefreshViews();
         };
         tray.ToggleAutostart += () =>
@@ -305,7 +253,15 @@ public partial class App : Application
             WidgetStyle = config.WidgetStyle,
             ShowIcon = config.WidgetShowIcon,
             ShowBarLabels = config.WidgetShowBarLabels,
+            ShowBarPercent = config.WidgetShowBarPercent,
+            BarTimeAlign = config.WidgetBarTimeAlign,
             WidgetFont = config.WidgetFont,
+            FontScale = config.WidgetFontScale,
+            PaddingX = config.WidgetPaddingX,
+            ElementGap = config.WidgetGap,
+            BarWidth = config.WidgetBarWidth,
+            BarHeight = config.WidgetBarHeight,
+            IconSize = config.WidgetIconSize,
         };
         w.Moved += () =>
         {
@@ -326,7 +282,7 @@ public partial class App : Application
         };
         w.HoverEntered += () =>
         {
-            if (tray?.IsMenuOpen == true) return;
+            if (tray?.IsMenuOpen == true || appearanceWindow is { IsVisible: true }) return;
             hoverWidget = w;
             closeHoverTimer?.Stop();
             if (popup is { IsVisible: true })
@@ -373,6 +329,109 @@ public partial class App : Application
             HidePopup();
         else
             ShowPopup();
+    }
+
+    private void OpenWidgetAppearanceWindow()
+    {
+        openHoverTimer?.Stop();
+        HidePopup();
+
+        if (appearanceWindow is not null)
+        {
+            appearanceWindow.LoadFromConfig(config);
+            if (appearanceWindow.WindowState == WindowState.Minimized)
+                appearanceWindow.WindowState = WindowState.Normal;
+            appearanceWindow.Topmost = true;
+            appearanceWindow.Activate();
+            appearanceWindow.Focus();
+            return;
+        }
+
+        var win = new WidgetAppearanceWindow();
+        win.LoadFromConfig(config);
+        win.SettingsChanged += () =>
+        {
+            win.ApplyToConfig(config);
+            config.Normalize();
+            ApplyAppearanceToWidgets();
+            ScheduleConfigSave();
+        };
+        win.ResetRequested += () =>
+        {
+            config.ResetWidgetAppearance();
+            win.LoadFromConfig(config);
+            ApplyAppearanceToWidgets();
+            FlushConfigSave();
+        };
+        win.Closed += (_, _) =>
+        {
+            FlushConfigSave();
+            appearanceWindow = null;
+        };
+
+        var targetWidget = hoverWidget ?? FindWidgetForCursorOrPrimary();
+        Win32.RECT anchorRect;
+        double anchorScale;
+        if (targetWidget is not null && targetWidget.Visible)
+        {
+            anchorRect = targetWidget.ScreenRect;
+            anchorScale = targetWidget.CurrentScale;
+        }
+        else
+        {
+            Win32.GetCursorPos(out var pt);
+            anchorRect = new Win32.RECT { Left = pt.X - 10, Top = pt.Y - 10, Right = pt.X + 10, Bottom = pt.Y + 10 };
+            anchorScale = 1.0;
+        }
+
+        appearanceWindow = win;
+        win.PositionAbove(anchorRect, anchorScale);
+        win.Show();
+        win.PositionAbove(anchorRect, anchorScale);
+        win.Topmost = true;
+        win.Activate();
+        win.Focus();
+    }
+
+    private void ApplyAppearanceToWidgets()
+    {
+        foreach (var w in widgets.Values)
+        {
+            w.Pinned = config.WidgetPinned;
+            w.ColorLevels = config.ColorLevels;
+            w.ShowContextBar = config.ContextBar;
+            w.WidgetStyle = config.WidgetStyle;
+            w.ShowIcon = config.WidgetShowIcon;
+            w.ShowBarLabels = config.WidgetShowBarLabels;
+            w.ShowBarPercent = config.WidgetShowBarPercent;
+            w.BarTimeAlign = config.WidgetBarTimeAlign;
+            w.WidgetFont = config.WidgetFont;
+            w.FontScale = config.WidgetFontScale;
+            w.PaddingX = config.WidgetPaddingX;
+            w.ElementGap = config.WidgetGap;
+            w.BarWidth = config.WidgetBarWidth;
+            w.BarHeight = config.WidgetBarHeight;
+            w.IconSize = config.WidgetIconSize;
+        }
+
+        RefreshViews();
+    }
+
+    private void ScheduleConfigSave()
+    {
+        configDirty = true;
+        configSaveTimer?.Stop();
+        configSaveTimer?.Start();
+    }
+
+    private void FlushConfigSave()
+    {
+        configSaveTimer?.Stop();
+        if (!configDirty)
+            return;
+
+        configDirty = false;
+        config.Save(configPath);
     }
 
     private void OpenTokenUsageDashboard()
@@ -546,14 +605,7 @@ public partial class App : Application
             snap,
             monitor.IsRefreshing,
             config.WidgetEnabled && widgets.Count > 0,
-            config.WidgetPinned,
-            config.ContextBar,
-            config.ColorLevels,
-            autostartEnabled,
-            config.WidgetStyle,
-            config.WidgetShowIcon,
-            config.WidgetShowBarLabels,
-            config.WidgetFont);
+            autostartEnabled);
     }
 
     private void Quit()
@@ -563,6 +615,7 @@ public partial class App : Application
         closeHoverTimer?.Stop();
         uiTickTimer?.Stop();
         displaySyncTimer?.Stop();
+        FlushConfigSave();
 
         foreach (var w in widgets.Values)
             w.Dispose();
@@ -570,6 +623,8 @@ public partial class App : Application
         hoverWidget = null;
         tray?.Dispose();
         tray = null;
+        appearanceWindow?.Close();
+        appearanceWindow = null;
         tokenWindow?.Close();
         tokenWindow = null;
         popup?.Close();

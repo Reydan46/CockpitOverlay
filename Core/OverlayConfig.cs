@@ -18,8 +18,29 @@ public sealed class OverlayConfig
     public const int DefaultPollIntervalSeconds = 30;
     public const double MinDashboardZoom = 0.75;
     public const double MaxDashboardZoom = 1.60;
+    public const double MinWidgetFontScale = 0.80;
+    public const double MaxWidgetFontScale = 1.30;
+    public const double DefaultWidgetFontScale = 1.0;
+    public const int MinWidgetPaddingX = 4;
+    public const int MaxWidgetPaddingX = 24;
+    public const int DefaultWidgetPaddingX = 10;
+    public const int MinWidgetGap = 4;
+    public const int MaxWidgetGap = 24;
+    public const int DefaultWidgetGap = 10;
+    public const int MinWidgetBarWidth = 28;
+    public const int MaxWidgetBarWidth = 96;
+    public const int DefaultWidgetBarWidth = 46;
+    public const double MinWidgetBarHeight = 3.0;
+    public const double MaxWidgetBarHeight = 9.0;
+    public const double DefaultWidgetBarHeight = 4.5;
+    public const int MinWidgetIconSize = 12;
+    public const int MaxWidgetIconSize = 24;
+    public const int DefaultWidgetIconSize = 17;
     public const string WidgetStyleClassic = "classic";
     public const string WidgetStyleBars = "bars";
+    public const string BarTimeAlignLeft = "left";
+    public const string BarTimeAlignCenter = "center";
+    public const string BarTimeAlignRight = "right";
     public static readonly string[] WidgetFontPresets =
     [
         "Segoe UI Variable Text",
@@ -41,7 +62,15 @@ public sealed class OverlayConfig
     public string WidgetStyle { get; set; } = WidgetStyleClassic;
     public bool WidgetShowIcon { get; set; } = false;
     public bool WidgetShowBarLabels { get; set; } = true;
+    public bool WidgetShowBarPercent { get; set; } = false;
+    public string WidgetBarTimeAlign { get; set; } = BarTimeAlignLeft;
     public string? WidgetFont { get; set; } = null;
+    public double WidgetFontScale { get; set; } = DefaultWidgetFontScale;
+    public int WidgetPaddingX { get; set; } = DefaultWidgetPaddingX;
+    public int WidgetGap { get; set; } = DefaultWidgetGap;
+    public int WidgetBarWidth { get; set; } = DefaultWidgetBarWidth;
+    public double WidgetBarHeight { get; set; } = DefaultWidgetBarHeight;
+    public int WidgetIconSize { get; set; } = DefaultWidgetIconSize;
     public bool ColorLevels { get; set; } = true;
     public bool ContextBar { get; set; } = true;
     public int PollIntervalSeconds { get; set; } = DefaultPollIntervalSeconds;
@@ -90,11 +119,32 @@ public sealed class OverlayConfig
         return WidgetStyleClassic;
     }
 
+    public static string NormalizeBarTimeAlign(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.Equals(trimmed, BarTimeAlignCenter, StringComparison.OrdinalIgnoreCase))
+            return BarTimeAlignCenter;
+        if (string.Equals(trimmed, BarTimeAlignRight, StringComparison.OrdinalIgnoreCase))
+            return BarTimeAlignRight;
+        return BarTimeAlignLeft;
+    }
+
     public void Normalize()
     {
         if (WidgetOffset < 0) WidgetOffset = 0;
         WidgetStyle = NormalizeWidgetStyle(WidgetStyle);
+        WidgetBarTimeAlign = NormalizeBarTimeAlign(WidgetBarTimeAlign);
         WidgetFont = string.IsNullOrWhiteSpace(WidgetFont) ? null : WidgetFont.Trim();
+        if (double.IsNaN(WidgetFontScale) || double.IsInfinity(WidgetFontScale) || WidgetFontScale <= 0)
+            WidgetFontScale = DefaultWidgetFontScale;
+        WidgetFontScale = Math.Round(Math.Clamp(WidgetFontScale, MinWidgetFontScale, MaxWidgetFontScale), 2);
+        WidgetPaddingX = Math.Clamp(WidgetPaddingX, MinWidgetPaddingX, MaxWidgetPaddingX);
+        WidgetGap = Math.Clamp(WidgetGap, MinWidgetGap, MaxWidgetGap);
+        WidgetBarWidth = Math.Clamp(WidgetBarWidth, MinWidgetBarWidth, MaxWidgetBarWidth);
+        if (double.IsNaN(WidgetBarHeight) || double.IsInfinity(WidgetBarHeight) || WidgetBarHeight <= 0)
+            WidgetBarHeight = DefaultWidgetBarHeight;
+        WidgetBarHeight = Math.Round(Math.Clamp(WidgetBarHeight, MinWidgetBarHeight, MaxWidgetBarHeight), 1);
+        WidgetIconSize = Math.Clamp(WidgetIconSize, MinWidgetIconSize, MaxWidgetIconSize);
         if (WidgetDisplays is not null)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -222,6 +272,24 @@ public sealed class OverlayConfig
         }
 
         WidgetDisplayOffsets[existingKey ?? deviceName.Trim()] = clamped;
+    }
+
+    public void ResetWidgetAppearance()
+    {
+        WidgetStyle = WidgetStyleClassic;
+        WidgetShowIcon = false;
+        WidgetShowBarLabels = true;
+        WidgetShowBarPercent = false;
+        WidgetBarTimeAlign = BarTimeAlignLeft;
+        WidgetFont = null;
+        ColorLevels = true;
+        ContextBar = true;
+        WidgetFontScale = DefaultWidgetFontScale;
+        WidgetPaddingX = DefaultWidgetPaddingX;
+        WidgetGap = DefaultWidgetGap;
+        WidgetBarWidth = DefaultWidgetBarWidth;
+        WidgetBarHeight = DefaultWidgetBarHeight;
+        WidgetIconSize = DefaultWidgetIconSize;
     }
 
     public void Save(string path)
