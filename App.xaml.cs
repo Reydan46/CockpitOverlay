@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime;
 using System.Threading;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using CockpitOverlay.Core;
 using CockpitOverlay.Native;
@@ -39,6 +42,7 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
         mutex = new Mutex(true, InstanceName, out bool isFirst);
         if (!isFirst)
@@ -86,13 +90,6 @@ public partial class App : Application
             () => config.AntigravityDataDir,
             () => config.AntigravityCliDataDir);
         contextMonitor.ContextChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
-
-        popup = new QuotaPopupWindow();
-        popup.RefreshRequested += () => _ = monitor.RefreshAsync(forceRefresh: true);
-        popup.OpenTokenUsageRequested += OpenTokenUsageDashboard;
-        popup.SwitchAccountRequested += id => _ = monitor.SwitchAccountAsync(id);
-        popup.MouseEnter += (_, _) => closeHoverTimer?.Stop();
-        popup.MouseLeave += (_, _) => ScheduleClosePopup();
 
         openHoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
         openHoverTimer.Tick += (_, _) =>
@@ -293,13 +290,10 @@ public partial class App : Application
             if (tray?.IsMenuOpen == true) return;
             hoverWidget = w;
             closeHoverTimer?.Stop();
-            if (popup is not null)
-            {
-                if (popup.IsVisible)
-                    ShowPopup(w);
-                else
-                    openHoverTimer?.Start();
-            }
+            if (popup is { IsVisible: true })
+                ShowPopup(w);
+            else
+                openHoverTimer?.Start();
         };
         w.HoverLeft += () =>
         {
@@ -311,10 +305,32 @@ public partial class App : Application
         return w;
     }
 
+    private QuotaPopupWindow EnsurePopup()
+    {
+        if (popup is not null)
+            return popup;
+
+        var created = new QuotaPopupWindow();
+        created.RefreshRequested += () =>
+        {
+            if (monitor is not null)
+                _ = monitor.RefreshAsync(forceRefresh: true);
+        };
+        created.OpenTokenUsageRequested += OpenTokenUsageDashboard;
+        created.SwitchAccountRequested += id =>
+        {
+            if (monitor is not null)
+                _ = monitor.SwitchAccountAsync(id);
+        };
+        created.MouseEnter += (_, _) => closeHoverTimer?.Stop();
+        created.MouseLeave += (_, _) => ScheduleClosePopup();
+        popup = created;
+        return created;
+    }
+
     private void TogglePopupFromTrayOrWidget()
     {
-        if (popup is null) return;
-        if (popup.IsVisible)
+        if (popup is { IsVisible: true })
             HidePopup();
         else
             ShowPopup();
@@ -344,9 +360,29 @@ public partial class App : Application
             config.DashboardZoom = z;
             config.Save(configPath);
         };
-        tokenWindow.Closed += (_, _) => tokenWindow = null;
+        tokenWindow.Closed += (_, _) =>
+        {
+            tokenWindow = null;
+            ReclaimDashboardMemory();
+        };
         tokenWindow.Show();
         BringWindowToFront(tokenWindow);
+    }
+
+    private void ReclaimDashboardMemory()
+    {
+        tokenScanner.ReleaseMemoryCache();
+        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
+        {
+            if (tokenWindow is not null)
+                return;
+
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Win32.TrimWorkingSet();
+        });
     }
 
     private static void BringWindowToFront(Window win)
@@ -359,10 +395,11 @@ public partial class App : Application
 
     private void ShowPopup(TaskbarWidget? anchor = null)
     {
-        if (popup is null || monitor is null) return;
+        if (monitor is null) return;
         if (tray?.IsMenuOpen == true) return;
 
-        popup.UpdateView(
+        var p = EnsurePopup();
+        p.UpdateView(
             monitor.Current,
             monitor.IsRefreshing,
             monitor.SwitchingAccountId,
@@ -387,12 +424,12 @@ public partial class App : Application
             anchorScale = 1.0;
         }
 
-        popup.PositionAbove(anchorRect, anchorScale);
+        p.PositionAbove(anchorRect, anchorScale);
 
-        if (!popup.IsVisible)
+        if (!p.IsVisible)
         {
-            popup.Show();
-            popup.PositionAbove(anchorRect, anchorScale);
+            p.Show();
+            p.PositionAbove(anchorRect, anchorScale);
         }
     }
 
@@ -472,7 +509,6 @@ public partial class App : Application
             config.ContextBar,
             config.ColorLevels,
             autostartEnabled);
-        RefreshTrayDisplays();
     }
 
     private void Quit()

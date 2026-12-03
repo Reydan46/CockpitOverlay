@@ -23,6 +23,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Remove="tests\**" />
     <Page Remove="tests\**" />
     <None Remove="tests\**" />

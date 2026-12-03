@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -36,6 +37,17 @@ public sealed class TaskbarWidget : IDisposable
     private int lastW;
     private int trayLeft;
     private int barLeft;
+
+    private RenderStateKey? lastRenderState;
+    private int lastContentW;
+    private int lastRenderedX = int.MinValue;
+    private int lastRenderedY = int.MinValue;
+    private int lastRenderedW;
+    private int lastRenderedH;
+
+    private static readonly object ThemeSync = new();
+    private static bool? cachedLightTaskbar;
+    private static bool themeWatcherSubscribed;
 
     private readonly DispatcherTimer attachTimer;
 
@@ -182,6 +194,13 @@ public sealed class TaskbarWidget : IDisposable
             }
         }
 
+        lastRenderState = null;
+        lastContentW = 0;
+        lastRenderedX = int.MinValue;
+        lastRenderedY = int.MinValue;
+        lastRenderedW = 0;
+        lastRenderedH = 0;
+
         Render();
         Win32.ShowWindow(hwnd, Win32.SW_SHOWNA);
     }
@@ -293,6 +312,85 @@ public sealed class TaskbarWidget : IDisposable
         };
     }
 
+    internal enum RenderAction
+    {
+        Skip,
+        MoveOnly,
+        FullRender,
+    }
+
+    internal readonly record struct RenderStateKey(
+        int ScaleMilli,
+        bool Light,
+        bool Hover,
+        bool ColorLevels,
+        bool ShowQuota,
+        int? FiveHourPercent,
+        string FiveHourResetText,
+        int? WeeklyPercent,
+        string WeeklyResetText,
+        bool IsStale,
+        bool DrawContextBar,
+        int ContextFillPermille,
+        string OfflineTitle,
+        string OfflineSubtitle,
+        uint OfflineSubColorArgb);
+
+    private static uint ToArgb(Color c) =>
+        ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+
+    internal static RenderStateKey BuildRenderStateKey(
+        double scale,
+        bool light,
+        bool hover,
+        bool colorLevels,
+        bool showQuota,
+        int? fiveHourPercent,
+        string fiveHourResetText,
+        int? weeklyPercent,
+        string weeklyResetText,
+        bool isStale,
+        bool drawContextBar,
+        int contextFillPermille,
+        string offlineTitle,
+        string offlineSubtitle,
+        uint offlineSubColorArgb) =>
+        new(
+            ScaleMilli: (int)Math.Round(scale * 1000),
+            Light: light,
+            Hover: hover,
+            ColorLevels: colorLevels,
+            ShowQuota: showQuota,
+            FiveHourPercent: fiveHourPercent,
+            FiveHourResetText: fiveHourResetText,
+            WeeklyPercent: weeklyPercent,
+            WeeklyResetText: weeklyResetText,
+            IsStale: isStale,
+            DrawContextBar: drawContextBar,
+            ContextFillPermille: contextFillPermille,
+            OfflineTitle: offlineTitle,
+            OfflineSubtitle: offlineSubtitle,
+            OfflineSubColorArgb: offlineSubColorArgb);
+
+    internal static RenderAction DecideRenderAction(
+        RenderStateKey? previous,
+        RenderStateKey current,
+        int lastX,
+        int lastY,
+        int lastW,
+        int lastH,
+        int x,
+        int y,
+        int w,
+        int h)
+    {
+        if (!previous.HasValue || !previous.Value.Equals(current) || lastW != w || lastH != h)
+            return RenderAction.FullRender;
+        if (lastX != x || lastY != y)
+            return RenderAction.MoveOnly;
+        return RenderAction.Skip;
+    }
+
     public void Render()
     {
         if (hwnd == IntPtr.Zero) return;
@@ -306,18 +404,115 @@ public sealed class TaskbarWidget : IDisposable
         var snap = snapshot;
         bool showQuota = snap is not null && snap.State == ConnectionState.Connected && snap.ActiveAccount is not null;
 
+        string t5 = string.Empty;
+        string tW = string.Empty;
+        string offlineTitle = string.Empty;
+        string offlineSubtitle = string.Empty;
+        Color offlineSubColor = default;
+        RenderStateKey stateKey;
+
         if (showQuota)
         {
-            RenderTwoColumnQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!);
+            var active = snap!.ActiveAccount!;
+            var now = DateTimeOffset.UtcNow;
+            t5 = active.FiveHour is not null
+                ? ResetTimeFormatter.FormatCompact(active.FiveHour.ResetAt, now)
+                : "—";
+            tW = active.Weekly is not null
+                ? ResetTimeFormatter.FormatCompact(active.Weekly.ResetAt, now)
+                : "—";
+
+            bool drawCtxBar = ShowContextBar && sessionContext is { ContextTokens: > 0 };
+            int ctxFillPermille = drawCtxBar
+                ? (int)Math.Round(Math.Clamp(sessionContext!.FillPercent, 0.0, 100.0) * 10)
+                : 0;
+
+            stateKey = BuildRenderStateKey(
+                s,
+                light,
+                hover,
+                ColorLevels,
+                showQuota: true,
+                active.FiveHour?.Percentage,
+                t5,
+                active.Weekly?.Percentage,
+                tW,
+                active.IsStale,
+                drawCtxBar,
+                ctxFillPermille,
+                string.Empty,
+                string.Empty,
+                0);
         }
         else
         {
-            var (title, subtitle, subColor) = OfflineLines(snap, light, secondary, muted);
+            (offlineTitle, offlineSubtitle, offlineSubColor) = OfflineLines(snap, light, secondary, muted);
+            stateKey = BuildRenderStateKey(
+                s,
+                light,
+                hover,
+                ColorLevels,
+                showQuota: false,
+                null,
+                string.Empty,
+                null,
+                string.Empty,
+                false,
+                false,
+                0,
+                offlineTitle,
+                offlineSubtitle,
+                ToArgb(offlineSubColor));
+        }
+
+        if (lastRenderState.HasValue && lastRenderState.Value.Equals(stateKey) && lastContentW > 0)
+        {
+            var (x, y, w, h) = Bounds(lastContentW);
+            if (w <= 0 || h <= 0) return;
+
+            var action = DecideRenderAction(
+                lastRenderState,
+                stateKey,
+                lastRenderedX,
+                lastRenderedY,
+                lastRenderedW,
+                lastRenderedH,
+                x, y, w, h);
+
+            if (action == RenderAction.Skip)
+                return;
+
+            if (action == RenderAction.MoveOnly)
+            {
+                lastW = w;
+                ScreenRect = new Win32.RECT { Left = x, Top = y, Right = x + w, Bottom = y + h };
+                lastRenderedX = x;
+                lastRenderedY = y;
+
+                var pos = new Win32.POINT(x, y);
+                if (child)
+                    Win32.ScreenToClient(taskbar, ref pos);
+
+                Win32.SetWindowPos(
+                    hwnd,
+                    child ? IntPtr.Zero : Win32.HWND_TOPMOST,
+                    pos.X, pos.Y, w, h,
+                    Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+                return;
+            }
+        }
+
+        if (showQuota)
+        {
+            RenderTwoColumnQuota(s, light, fg, secondary, muted, snap!.ActiveAccount!, t5, tW, stateKey);
+        }
+        else
+        {
             double padX = 10 * s;
-            double w1 = Text(title, FontWeights.SemiBold, 13 * s, fg).Width;
-            double w2 = Text(subtitle, FontWeights.Normal, 11.5 * s, subColor).Width;
+            double w1 = Text(offlineTitle, FontWeights.SemiBold, 13 * s, fg).Width;
+            double w2 = Text(offlineSubtitle, FontWeights.Normal, 11.5 * s, offlineSubColor).Width;
             int contentW = Math.Max((int)Math.Ceiling(padX * 2 + Math.Max(w1, w2)), (int)Math.Ceiling(92 * s));
-            RenderOfflineVisual(s, light, fg, contentW, padX, title, subtitle, subColor);
+            RenderOfflineVisual(s, light, fg, contentW, padX, offlineTitle, offlineSubtitle, offlineSubColor, stateKey);
         }
     }
 
@@ -327,15 +522,11 @@ public sealed class TaskbarWidget : IDisposable
         Color fg,
         Color secondary,
         Color muted,
-        AccountQuotaState active)
+        AccountQuotaState active,
+        string t5,
+        string tW,
+        RenderStateKey stateKey)
     {
-        var now = DateTimeOffset.UtcNow;
-        var t5 = active.FiveHour is not null
-            ? ResetTimeFormatter.FormatCompact(active.FiveHour.ResetAt, now)
-            : "—";
-        var tW = active.Weekly is not null
-            ? ResetTimeFormatter.FormatCompact(active.Weekly.ResetAt, now)
-            : "—";
 
         double padX = 10 * s;
         double colGap = 10 * s;
@@ -387,7 +578,7 @@ public sealed class TaskbarWidget : IDisposable
             double sepTop = Math.Round(h * (drawCtxBar ? 0.19 : 0.23));
             double sepH = Math.Round(h * (drawCtxBar ? 0.50 : 0.54));
             dc.DrawRectangle(
-                new SolidColorBrush(sepColor),
+                GetFrozenBrush(sepColor),
                 null,
                 new Rect(sepX, sepTop, sepW, sepH));
 
@@ -403,6 +594,12 @@ public sealed class TaskbarWidget : IDisposable
         }
 
         CommitVisual(dv, x, y, w, h);
+        lastRenderState = stateKey;
+        lastContentW = contentW;
+        lastRenderedX = x;
+        lastRenderedY = y;
+        lastRenderedW = w;
+        lastRenderedH = h;
     }
 
     private void DrawContextProgressBar(
@@ -422,7 +619,7 @@ public sealed class TaskbarWidget : IDisposable
 
         var trackColor = light ? Color.FromArgb(42, 0, 0, 0) : Color.FromArgb(46, 255, 255, 255);
         dc.DrawRoundedRectangle(
-            new SolidColorBrush(trackColor),
+            GetFrozenBrush(trackColor),
             null,
             new Rect(barX, barY, barW, barH),
             radius,
@@ -432,7 +629,7 @@ public sealed class TaskbarWidget : IDisposable
         double fillW = Math.Clamp(barW * (pct / 100.0), barH, barW);
         var fillColor = ContextBarColor(pct, ColorLevels, light);
         dc.DrawRoundedRectangle(
-            new SolidColorBrush(fillColor),
+            GetFrozenBrush(fillColor),
             null,
             new Rect(barX, barY, fillW, barH),
             radius,
@@ -494,7 +691,8 @@ public sealed class TaskbarWidget : IDisposable
         double padX,
         string title,
         string subtitle,
-        Color subColor)
+        Color subColor,
+        RenderStateKey stateKey)
     {
         var (x, y, w, h) = Bounds(contentW);
         if (w <= 0 || h <= 0) return;
@@ -521,15 +719,21 @@ public sealed class TaskbarWidget : IDisposable
         }
 
         CommitVisual(dv, x, y, w, h);
+        lastRenderState = stateKey;
+        lastContentW = contentW;
+        lastRenderedX = x;
+        lastRenderedY = y;
+        lastRenderedW = w;
+        lastRenderedH = h;
     }
 
     private void DrawFrameBackground(DrawingContext dc, double s, bool light, int w, int h)
     {
-        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), null, new Rect(0, 0, w, h));
+        dc.DrawRectangle(GetFrozenBrush(Color.FromArgb(1, 0, 0, 0)), null, new Rect(0, 0, w, h));
         if (hover)
         {
             var bg = light ? Color.FromArgb(28, 0, 0, 0) : Color.FromArgb(30, 255, 255, 255);
-            dc.DrawRoundedRectangle(new SolidColorBrush(bg), null, new Rect(1, 3 * s, w - 2, h - 6 * s), 5 * s, 5 * s);
+            dc.DrawRoundedRectangle(GetFrozenBrush(bg), null, new Rect(1, 3 * s, w - 2, h - 6 * s), 5 * s, 5 * s);
         }
     }
 
@@ -607,6 +811,24 @@ public sealed class TaskbarWidget : IDisposable
     }
 
     private static readonly FontFamily UiFont = new("Segoe UI Variable Text, Segoe UI");
+    private static readonly Typeface RegularTypeface = new(UiFont, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+    private static readonly Typeface SemiBoldTypeface = new(UiFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+    private static readonly ConcurrentDictionary<Color, SolidColorBrush> BrushCache = new();
+
+    internal static SolidColorBrush GetFrozenBrush(Color color) =>
+        BrushCache.GetOrAdd(color, static c =>
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        });
+
+    private static Typeface GetTypeface(FontWeight weight)
+    {
+        if (weight == FontWeights.SemiBold) return SemiBoldTypeface;
+        if (weight == FontWeights.Normal) return RegularTypeface;
+        return new Typeface(UiFont, FontStyles.Normal, weight, FontStretches.Normal);
+    }
 
     private static FormattedText Text(string text, FontWeight weight, double size, Color color, double maxWidth = 10000)
     {
@@ -614,9 +836,9 @@ public sealed class TaskbarWidget : IDisposable
             text,
             CultureInfo.CurrentCulture,
             FlowDirection.LeftToRight,
-            new Typeface(UiFont, FontStyles.Normal, weight, FontStretches.Normal),
+            GetTypeface(weight),
             size,
-            new SolidColorBrush(color),
+            GetFrozenBrush(color),
             1.0)
         {
             MaxLineCount = 1,
@@ -625,16 +847,46 @@ public sealed class TaskbarWidget : IDisposable
         };
     }
 
+    internal static void InvalidateThemeCache()
+    {
+        lock (ThemeSync)
+        {
+            cachedLightTaskbar = null;
+        }
+    }
+
+    private static void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+            InvalidateThemeCache();
+    }
+
     private static bool LightTaskbar()
     {
-        try
+        lock (ThemeSync)
         {
-            using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            return k?.GetValue("SystemUsesLightTheme") is int v && v == 1;
-        }
-        catch
-        {
-            return false;
+            if (!themeWatcherSubscribed)
+            {
+                SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+                themeWatcherSubscribed = true;
+            }
+
+            if (cachedLightTaskbar.HasValue)
+                return cachedLightTaskbar.Value;
+
+            bool isLight = false;
+            try
+            {
+                using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+                isLight = k?.GetValue("SystemUsesLightTheme") is int v && v == 1;
+            }
+            catch
+            {
+                isLight = false;
+            }
+
+            cachedLightTaskbar = isLight;
+            return isLight;
         }
     }
 

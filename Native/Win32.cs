@@ -186,6 +186,31 @@ public static class Win32
     [DllImport("kernel32", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandle(string? name);
 
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetProcessWorkingSetSizeEx(
+        IntPtr hProcess,
+        nint dwMinimumWorkingSetSize,
+        nint dwMaximumWorkingSetSize,
+        uint flags);
+
+    /// <summary>
+    /// Trims the current process working set once to return freed pages back to the OS.
+    /// </summary>
+    public static bool TrimWorkingSet()
+    {
+        try
+        {
+            return SetProcessWorkingSetSizeEx(GetCurrentProcess(), -1, -1, 0);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     [DllImport("gdi32")]
     public static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER bi, uint usage, out IntPtr bits, IntPtr section, uint offset);
 

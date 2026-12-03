@@ -35,6 +35,26 @@ public sealed class TokenUsageScanner
         this.cacheFilePath = cacheFilePath;
     }
 
+    internal bool HasMemoryCache
+    {
+        get
+        {
+            lock (syncLock)
+                return memoryCache is not null;
+        }
+    }
+
+    /// <summary>
+    /// Drops the in-memory parsed DB cache while keeping the on-disk JSON cache intact.
+    /// </summary>
+    public void ReleaseMemoryCache()
+    {
+        lock (syncLock)
+        {
+            memoryCache = null;
+        }
+    }
+
     public static (string IdeDir, string CliDir) ResolveDataDirectories(
         string? customIdeDir = null,
         string? customCliDir = null)

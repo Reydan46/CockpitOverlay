@@ -4,8 +4,10 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Windows.Media;
 using CockpitOverlay.Core;
 using CockpitOverlay.Native;
+using CockpitOverlay.Widget;
 
 namespace CockpitOverlay.Tests;
 
@@ -41,6 +43,8 @@ internal static class Program
         Run("TokenUsageAggregator: группировка субагентов и роёв под родительскую сессию", TestSubagentGroupingTree);
         Run("TokenUsageScanner + Aggregator: скорость генерации (tok/s, E2E), TTFT и динамика по дням", TestGenerationSpeedAndTtft);
         Run("ActiveSessionContextMonitor: контекстное окно активной сессии, лимиты моделей и фильтр субагентов", TestActiveSessionContextMonitor);
+        Run("TaskbarWidget: dirty-check (Skip / MoveOnly / FullRender), кэш замороженных кистей и TrimWorkingSet", TestTaskbarWidgetRenderOptimization);
+        Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -1111,6 +1115,122 @@ internal static class Program
             AssertEqual(ctx.MaxContextTokens, 1_000_000L, "Gemini 1M limit");
             Assert(Math.Abs(ctx.FillPercent - 15.0) < 0.01, $"Expected ~15.0% fill, got {ctx.FillPercent}");
             AssertEqual(ctx.Surface, SessionSurfaceKind.VsCode, "Detected IDE surface");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestTaskbarWidgetRenderOptimization()
+    {
+        var baseKey = TaskbarWidget.BuildRenderStateKey(
+            scale: 1.25,
+            light: false,
+            hover: false,
+            colorLevels: true,
+            showQuota: true,
+            fiveHourPercent: 85,
+            fiveHourResetText: "3h12m",
+            weeklyPercent: 60,
+            weeklyResetText: "4d",
+            isStale: false,
+            drawContextBar: true,
+            contextFillPermille: 425,
+            offlineTitle: string.Empty,
+            offlineSubtitle: string.Empty,
+            offlineSubColorArgb: 0);
+
+        AssertEqual(
+            TaskbarWidget.DecideRenderAction(null, baseKey, 0, 0, 0, 0, 100, 1000, 140, 48),
+            TaskbarWidget.RenderAction.FullRender,
+            "First render without previous key must be FullRender");
+
+        AssertEqual(
+            TaskbarWidget.DecideRenderAction(baseKey, baseKey, 100, 1000, 140, 48, 100, 1000, 140, 48),
+            TaskbarWidget.RenderAction.Skip,
+            "Unchanged state and bounds must Skip");
+
+        AssertEqual(
+            TaskbarWidget.DecideRenderAction(baseKey, baseKey, 100, 1000, 140, 48, 132, 1000, 140, 48),
+            TaskbarWidget.RenderAction.MoveOnly,
+            "Changed X/Y with identical state and size must MoveOnly");
+
+        AssertEqual(
+            TaskbarWidget.DecideRenderAction(baseKey, baseKey, 100, 1000, 140, 48, 100, 1000, 144, 48),
+            TaskbarWidget.RenderAction.FullRender,
+            "Changed width must FullRender");
+
+        var hoveredKey = baseKey with { Hover = true };
+        var pctChangedKey = baseKey with { FiveHourPercent = 84 };
+        var timeChangedKey = baseKey with { FiveHourResetText = "3h11m" };
+        var ctxChangedKey = baseKey with { ContextFillPermille = 426 };
+        var themeChangedKey = baseKey with { Light = true };
+        var colorLevelsChangedKey = baseKey with { ColorLevels = false };
+
+        foreach (var changed in new[] { hoveredKey, pctChangedKey, timeChangedKey, ctxChangedKey, themeChangedKey, colorLevelsChangedKey })
+        {
+            AssertEqual(
+                TaskbarWidget.DecideRenderAction(baseKey, changed, 100, 1000, 140, 48, 100, 1000, 140, 48),
+                TaskbarWidget.RenderAction.FullRender,
+                $"Changed visual state ({changed}) must trigger FullRender");
+        }
+
+        var c1 = Color.FromRgb(0xF8, 0xFA, 0xFC);
+        var b1 = TaskbarWidget.GetFrozenBrush(c1);
+        var b2 = TaskbarWidget.GetFrozenBrush(Color.FromRgb(0xF8, 0xFA, 0xFC));
+        Assert(b1.IsFrozen, "Cached brush must be frozen");
+        Assert(ReferenceEquals(b1, b2), "Same color must reuse cached SolidColorBrush instance");
+
+        Assert(Win32.TrimWorkingSet(), "Win32.TrimWorkingSet must succeed on current process");
+    }
+
+    private static void TestTokenUsageScannerReleaseMemoryCache()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayReleaseCache_" + Guid.NewGuid().ToString("N"));
+        var ideDir = Path.Combine(tempRoot, "antigravity");
+        var cliDir = Path.Combine(tempRoot, "antigravity-cli");
+        var cacheFile = Path.Combine(tempRoot, "token-cache.json");
+        Directory.CreateDirectory(Path.Combine(ideDir, "conversations"));
+        Directory.CreateDirectory(Path.Combine(cliDir, "conversations"));
+
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var convId = "cccccccc-1111-2222-3333-444444444444";
+            CreateSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), new[]
+            {
+                (convId, "Cache Release Test", "", 2, now.ToString("yyyy-MM-dd HH:mm:ss+00:00"), "[\"file:///D:/App\"]", "", "", "", 0, ""),
+            });
+
+            CreateConversationDb(
+                Path.Combine(ideDir, "conversations", convId + ".db"),
+                convId,
+                sourceCode: 22,
+                workspaceUri: "file:///D:/App",
+                stepSec: now.ToUnixTimeSeconds() - 60,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 10_000L, 200L, 400L, 50_000L),
+                });
+
+            var scanner = new TokenUsageScanner(cacheFile);
+            Assert(!scanner.HasMemoryCache, "Before first Scan memoryCache is null");
+
+            var first = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            AssertEqual(first.CacheMisses, 1, "First scan misses cache");
+            Assert(scanner.HasMemoryCache, "After Scan memoryCache is populated");
+            Assert(File.Exists(cacheFile), "Disk cache file is persisted");
+
+            scanner.ReleaseMemoryCache();
+            Assert(!scanner.HasMemoryCache, "ReleaseMemoryCache drops in-memory cache");
+            Assert(File.Exists(cacheFile), "Disk cache file remains intact after ReleaseMemoryCache");
+
+            var second = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            AssertEqual(second.CacheHits, 1, "Second scan reloads from disk cache with hit");
+            AssertEqual(second.CacheMisses, 0, "Second scan has 0 cache misses");
+            AssertEqual(second.Sessions.Count, 1, "Reloaded session count matches");
+            Assert(scanner.HasMemoryCache, "memoryCache is repopulated after reloading from disk");
         }
         finally
         {
