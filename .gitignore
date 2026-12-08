@@ -37,3 +37,6 @@ token-usage-cache.json
 .deploy-target
 *-error.log
 *.log
+
+# Rust host build artifacts
+rust-host/target/

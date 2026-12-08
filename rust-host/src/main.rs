@@ -1,0 +1,1089 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code)]
+
+mod config;
+mod context_monitor;
+mod d2d_renderer;
+mod discovery;
+mod ipc;
+mod ipc_server;
+mod protobuf;
+mod protocol;
+mod quota_extractor;
+mod quota_popup;
+mod reset_time;
+mod sqlite;
+mod taskbar_discovery;
+mod taskbar_widget;
+mod tray_icon;
+mod ws_monitor;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST, GetMonitorInfoW, MONITORINFOEXW};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, INFINITE,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage, MSG,
+    WM_APP, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+};
+
+use crate::config::OverlayConfig;
+use crate::d2d_renderer::D2dRenderer;
+use crate::ipc::{ActiveSessionContext, AnchorRect, ConnectionState, HostToUiMessage, OverlaySnapshot, UiToHostMessage};
+use crate::ipc_server::{UiHostBridge, UiMode};
+use crate::quota_popup::{PopupEvent, QuotaPopup};
+use crate::taskbar_widget::{TaskbarWidget, WidgetAppearance, WidgetEvent};
+use crate::tray_icon::{TrayEvent, TrayIcon};
+use crate::ws_monitor::{MonitorCommand, MonitorUpdate, QuotaMonitorHandle};
+
+const APP_VERSION: &str = env!("COCKPIT_APP_VERSION");
+const INSTANCE_MUTEX_NAME: &str = "CockpitOverlay.SingleInstance";
+const INSTANCE_WAKE_NAME: &str = "CockpitOverlay.SingleInstance.Wake";
+const HOST_CLASS_NAME: &str = "CockpitOverlayRustMessageHost";
+const EVENT_MODIFY_STATE_FLAG: u32 = 0x0002;
+
+const WM_APP_EVENT: u32 = WM_APP + 10;
+const TIMER_OPEN_HOVER: usize = 1;
+const TIMER_CLOSE_HOVER: usize = 2;
+const TIMER_UI_TICK: usize = 3;
+const TIMER_DISPLAY_SYNC: usize = 4;
+
+enum AppEvent {
+    MonitorUpdated(MonitorUpdate),
+    ContextUpdated(Option<ActiveSessionContext>),
+    UiMessage(UiToHostMessage),
+    Wake,
+    ThemeChanged,
+    DisplayChanged,
+}
+
+thread_local! {
+    static HOST_HWND_CELL: RefCell<isize> = const { RefCell::new(0) };
+    static HOST_EVENT_TX: RefCell<Option<mpsc::Sender<AppEvent>>> = const { RefCell::new(None) };
+}
+
+struct CliArgs {
+    config_path: Option<PathBuf>,
+    ui_exe: Option<PathBuf>,
+    pipe_name: String,
+    show_version: bool,
+    run_check: bool,
+    allow_multiple: bool,
+}
+
+fn parse_args() -> CliArgs {
+    let mut out = CliArgs {
+        config_path: None,
+        ui_exe: None,
+        pipe_name: "CockpitOverlay.Ipc".to_string(),
+        show_version: false,
+        run_check: false,
+        allow_multiple: false,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" => out.show_version = true,
+            "--check" => out.run_check = true,
+            "--allow-multiple" => out.allow_multiple = true,
+            "--config" if i + 1 < args.len() => {
+                i += 1;
+                out.config_path = Some(PathBuf::from(&args[i]));
+            }
+            "--ui-exe" if i + 1 < args.len() => {
+                i += 1;
+                out.ui_exe = Some(PathBuf::from(&args[i]));
+            }
+            "--pipe" if i + 1 < args.len() => {
+                i += 1;
+                if !args[i].trim().is_empty() {
+                    out.pipe_name = args[i].trim().to_string();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn main() {
+    let cli = parse_args();
+    if cli.show_version {
+        println!("cockpit-overlay-host {APP_VERSION}");
+        return;
+    }
+    if cli.run_check {
+        let probe = HostToUiMessage::Shutdown;
+        if let Ok(json) = serde_json::to_string(&probe) {
+            println!("ok: {json}");
+        }
+        return;
+    }
+
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let mutex_handle = if cli.allow_multiple {
+        std::ptr::null_mut()
+    } else {
+        let mutex_name = to_wide(INSTANCE_MUTEX_NAME);
+        let h = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+        if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let wake_name = to_wide(INSTANCE_WAKE_NAME);
+            unsafe {
+                let ev = OpenEventW(EVENT_MODIFY_STATE_FLAG, 0, wake_name.as_ptr());
+                if !ev.is_null() {
+                    SetEvent(ev);
+                    CloseHandle(ev);
+                }
+                CloseHandle(h);
+            }
+            return;
+        }
+        h
+    };
+
+    let config_path = cli.config_path.unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("cockpit-overlay.json")))
+            .unwrap_or_else(|| PathBuf::from("cockpit-overlay.json"))
+    });
+
+    run_host(config_path, cli.ui_exe, cli.pipe_name);
+
+    if !mutex_handle.is_null() {
+        unsafe {
+            CloseHandle(mutex_handle);
+        }
+    }
+}
+
+fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
+    let renderer = Rc::new(RefCell::new(
+        D2dRenderer::new().expect("failed to initialize Direct2D software renderer"),
+    ));
+
+    let (ev_tx, ev_rx) = mpsc::channel::<AppEvent>();
+    HOST_EVENT_TX.with(|c| *c.borrow_mut() = Some(ev_tx.clone()));
+
+    let host_hwnd = create_host_window();
+    HOST_HWND_CELL.with(|c| *c.borrow_mut() = host_hwnd);
+
+    let post_event = |tx: &mpsc::Sender<AppEvent>, ev: AppEvent| {
+        if tx.send(ev).is_ok() && host_hwnd != 0 {
+            unsafe {
+                PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+            }
+        }
+    };
+
+    // Single-instance wake listener
+    let wake_stop = Arc::new(AtomicBool::new(false));
+    let wake_name = to_wide(INSTANCE_WAKE_NAME);
+    let wake_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wake_name.as_ptr()) };
+    let wake_thread = if !wake_event.is_null() {
+        let stop_flag = Arc::clone(&wake_stop);
+        let tx = ev_tx.clone();
+        let ev_raw = wake_event as isize;
+        Some(thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let wait = unsafe { WaitForSingleObject(ev_raw as HANDLE, INFINITE) };
+                if stop_flag.load(Ordering::Acquire) || wait != 0 {
+                    break;
+                }
+                if tx.send(AppEvent::Wake).is_ok() && host_hwnd != 0 {
+                    unsafe {
+                        PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let mut cfg = OverlayConfig::load(&config_path);
+    let mut autostart_enabled = config::is_autostart_enabled(None);
+
+    let tray = TrayIcon::new(APP_VERSION);
+    let popup = QuotaPopup::new(Rc::clone(&renderer));
+
+    let ctx_dirs = Arc::new(Mutex::new((
+        cfg.antigravity_data_dir.clone(),
+        cfg.antigravity_cli_data_dir.clone(),
+    )));
+    let ctx_wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let ctx_stop = Arc::new(AtomicBool::new(false));
+    let ctx_thread = {
+        let dirs = Arc::clone(&ctx_dirs);
+        let wake = Arc::clone(&ctx_wake);
+        let stop = Arc::clone(&ctx_stop);
+        let tx = ev_tx.clone();
+        thread::Builder::new()
+            .name("cockpit-ctx-monitor".into())
+            .spawn(move || {
+                let mut last: Option<ActiveSessionContext> = None;
+                let mut first = true;
+                while !stop.load(Ordering::Acquire) {
+                    let (ide, cli) = dirs
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or((None, None));
+                    let next = context_monitor::scan_latest_active_session(
+                        ide.as_deref(),
+                        cli.as_deref(),
+                    );
+                    if first || next != last {
+                        first = false;
+                        last = next.clone();
+                        if tx.send(AppEvent::ContextUpdated(next)).is_ok() && host_hwnd != 0 {
+                            unsafe {
+                                PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+                            }
+                        }
+                    }
+
+                    let (lock, cvar) = &*wake;
+                    let guard = lock.lock().unwrap();
+                    let (mut g, _) = cvar
+                        .wait_timeout_while(guard, Duration::from_secs(5), |flag| {
+                            !*flag && !stop.load(Ordering::Acquire)
+                        })
+                        .unwrap();
+                    *g = false;
+                }
+            })
+            .expect("spawn context monitor thread")
+    };
+
+    let mut bridge = {
+        let tx = ev_tx.clone();
+        UiHostBridge::start(
+            pipe_name,
+            config_path.clone(),
+            ui_exe,
+            Box::new(move |msg| {
+                if tx.send(AppEvent::UiMessage(msg)).is_ok() && host_hwnd != 0 {
+                    unsafe {
+                        PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+                    }
+                }
+            }),
+        )
+    };
+
+    let mut monitor = {
+        let tx = ev_tx.clone();
+        QuotaMonitorHandle::start(
+            cfg.cockpit_data_dir.clone(),
+            cfg.poll_interval_seconds as u64,
+            cfg.switch_platform.clone(),
+            Box::new(move |upd| {
+                if tx.send(AppEvent::MonitorUpdated(upd)).is_ok() && host_hwnd != 0 {
+                    unsafe {
+                        PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+                    }
+                }
+            }),
+        )
+    };
+
+    let mut state = HostState {
+        config_path: &config_path,
+        cfg: &mut cfg,
+        autostart_enabled: &mut autostart_enabled,
+        renderer,
+        widgets: HashMap::new(),
+        popup: &popup,
+        tray: &tray,
+        bridge: &mut bridge,
+        monitor: &mut monitor,
+        ctx_dirs: &ctx_dirs,
+        ctx_wake: &ctx_wake,
+        host_hwnd,
+        hover_device: None,
+        popup_visible: false,
+        popup_hover: false,
+        last_monitor: MonitorUpdate {
+            snapshot: OverlaySnapshot {
+                state: ConnectionState::Connecting,
+                server_version: None,
+                status_message: Some("Connecting to Cockpit Tools…".to_string()),
+                last_synced_at: None,
+                active_account: None,
+                other_accounts: Vec::new(),
+            },
+            is_refreshing: false,
+            switching_account_id: None,
+            last_error_message: None,
+        },
+        last_context: None,
+    };
+
+    state.sync_widgets();
+    state.refresh_views();
+
+    if host_hwnd != 0 {
+        unsafe {
+            SetTimer(host_hwnd as _, TIMER_UI_TICK, 30_000, None);
+            SetTimer(host_hwnd as _, TIMER_DISPLAY_SYNC, 4_000, None);
+        }
+    }
+
+    let _ = post_event;
+
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if ret <= 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if state.process_pending(&ev_rx) {
+            break;
+        }
+    }
+
+    if host_hwnd != 0 {
+        unsafe {
+            KillTimer(host_hwnd as _, TIMER_OPEN_HOVER);
+            KillTimer(host_hwnd as _, TIMER_CLOSE_HOVER);
+            KillTimer(host_hwnd as _, TIMER_UI_TICK);
+            KillTimer(host_hwnd as _, TIMER_DISPLAY_SYNC);
+        }
+    }
+
+    state.widgets.clear();
+    bridge.shutdown();
+    monitor.shutdown();
+
+    ctx_stop.store(true, Ordering::Release);
+    {
+        let (lock, cvar) = &*ctx_wake;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cvar.notify_all();
+        }
+    }
+    let _ = ctx_thread.join();
+
+    wake_stop.store(true, Ordering::Release);
+    if !wake_event.is_null() {
+        unsafe {
+            SetEvent(wake_event);
+        }
+    }
+    if let Some(wt) = wake_thread {
+        let _ = wt.join();
+    }
+    if !wake_event.is_null() {
+        unsafe {
+            CloseHandle(wake_event);
+        }
+    }
+
+    if host_hwnd != 0 {
+        HOST_HWND_CELL.with(|c| *c.borrow_mut() = 0);
+        unsafe {
+            DestroyWindow(host_hwnd as _);
+        }
+    }
+    HOST_EVENT_TX.with(|c| *c.borrow_mut() = None);
+}
+
+struct HostState<'a> {
+    config_path: &'a Path,
+    cfg: &'a mut OverlayConfig,
+    autostart_enabled: &'a mut bool,
+    renderer: Rc<RefCell<D2dRenderer>>,
+    widgets: HashMap<String, TaskbarWidget>,
+    popup: &'a QuotaPopup,
+    tray: &'a TrayIcon,
+    bridge: &'a mut UiHostBridge,
+    monitor: &'a mut QuotaMonitorHandle,
+    ctx_dirs: &'a Arc<Mutex<(Option<String>, Option<String>)>>,
+    ctx_wake: &'a Arc<(Mutex<bool>, Condvar)>,
+    host_hwnd: isize,
+    hover_device: Option<String>,
+    popup_visible: bool,
+    popup_hover: bool,
+    last_monitor: MonitorUpdate,
+    last_context: Option<ActiveSessionContext>,
+}
+
+impl HostState<'_> {
+    fn process_pending(&mut self, ev_rx: &mpsc::Receiver<AppEvent>) -> bool {
+        let mut quit = false;
+
+        for wev in taskbar_widget::drain_widget_events() {
+            self.handle_widget_event(wev);
+        }
+        for pev in quota_popup::drain_popup_events() {
+            self.handle_popup_event(pev);
+        }
+        let timers = TIMER_CALLBACK_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for tid in timers {
+            self.on_timer(tid);
+        }
+        for tev in tray_icon::drain_tray_events() {
+            if self.handle_tray_event(tev) {
+                quit = true;
+            }
+        }
+        while let Ok(aev) = ev_rx.try_recv() {
+            self.handle_app_event(aev);
+        }
+
+        if quit {
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+        quit
+    }
+
+    fn handle_app_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::MonitorUpdated(upd) => {
+                self.last_monitor = upd;
+                self.refresh_views();
+            }
+            AppEvent::ContextUpdated(ctx) => {
+                self.last_context = ctx;
+                self.refresh_views();
+            }
+            AppEvent::Wake => {
+                self.toggle_popup(None);
+            }
+            AppEvent::ThemeChanged => {
+                self.refresh_views();
+            }
+            AppEvent::DisplayChanged => {
+                self.sync_widgets();
+                self.refresh_views();
+            }
+            AppEvent::UiMessage(msg) => match msg {
+                UiToHostMessage::Hello { .. } => {
+                    self.push_state_to_bridge();
+                }
+                UiToHostMessage::Refresh => {
+                    self.monitor.send(MonitorCommand::Refresh { force: true });
+                }
+                UiToHostMessage::SwitchAccount { account_id } => {
+                    self.monitor.send(MonitorCommand::SwitchAccount { account_id });
+                }
+                UiToHostMessage::OpenDashboard => {
+                    self.popup_visible = false;
+                    self.popup_hover = false;
+                }
+                UiToHostMessage::PopupHover { inside } => {
+                    self.popup_hover = inside;
+                    if inside {
+                        self.kill_timer(TIMER_CLOSE_HOVER);
+                    } else {
+                        self.schedule_close_popup();
+                    }
+                }
+                UiToHostMessage::PopupVisibility { visible } => {
+                    self.popup_visible = visible;
+                    if !visible {
+                        self.popup_hover = false;
+                    }
+                }
+                UiToHostMessage::ConfigChanged => {
+                    self.reload_config_and_apply();
+                }
+            },
+        }
+    }
+
+    fn handle_widget_event(&mut self, ev: WidgetEvent) {
+        match ev {
+            WidgetEvent::Clicked => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+                self.bridge.show_ui(UiMode::Dashboard, None);
+            }
+            WidgetEvent::RightMouseDown => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+            }
+            WidgetEvent::RightClicked => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+                let cfg = self.cfg.clone();
+                let tray = self.tray;
+                tray.show_menu(|| {
+                    let taskbars = taskbar_discovery::get_taskbars();
+                    tray.update_displays(&taskbars, |t| {
+                        cfg.widget_enabled && cfg.is_display_enabled(&t.device_name, t.is_primary)
+                    });
+                });
+            }
+            WidgetEvent::HoverEntered { device_name } => {
+                if self.tray.is_menu_open() {
+                    return;
+                }
+                self.hover_device = Some(device_name.clone());
+                self.kill_timer(TIMER_CLOSE_HOVER);
+                if self.popup_visible {
+                    self.show_popup(Some(&device_name));
+                } else {
+                    self.set_timer(TIMER_OPEN_HOVER, 180);
+                }
+            }
+            WidgetEvent::HoverLeft { device_name } => {
+                if self.hover_device.as_deref() == Some(device_name.as_str()) {
+                    self.hover_device = None;
+                }
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.schedule_close_popup();
+            }
+            WidgetEvent::Moved {
+                device_name,
+                is_primary,
+                offset,
+            } => {
+                self.cfg.set_display_offset(&device_name, is_primary, offset);
+                let _ = self.cfg.save(self.config_path);
+            }
+        }
+    }
+
+    fn handle_popup_event(&mut self, ev: PopupEvent) {
+        match ev {
+            PopupEvent::Refresh => {
+                self.monitor.send(MonitorCommand::Refresh { force: true });
+            }
+            PopupEvent::OpenTokens => {
+                self.hide_popup();
+                self.bridge.show_ui(UiMode::Dashboard, None);
+            }
+            PopupEvent::SwitchAccount(account_id) => {
+                self.monitor.send(MonitorCommand::SwitchAccount { account_id });
+            }
+            PopupEvent::HoverChanged(inside) => {
+                self.popup_hover = inside;
+                if inside {
+                    self.kill_timer(TIMER_CLOSE_HOVER);
+                } else {
+                    self.schedule_close_popup();
+                }
+            }
+        }
+    }
+
+    fn handle_tray_event(&mut self, ev: TrayEvent) -> bool {
+        match ev {
+            TrayEvent::TogglePopup => {
+                self.toggle_popup(None);
+                false
+            }
+            TrayEvent::OpenTokenUsage => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+                self.bridge.show_ui(UiMode::Dashboard, None);
+                false
+            }
+            TrayEvent::ForceRefresh => {
+                self.monitor.send(MonitorCommand::Refresh { force: true });
+                false
+            }
+            TrayEvent::ToggleWidget => {
+                self.cfg.widget_enabled = !self.cfg.widget_enabled;
+                if self.cfg.widget_enabled
+                    && self
+                        .cfg
+                        .widget_displays
+                        .as_ref()
+                        .map(|d| d.is_empty())
+                        .unwrap_or(false)
+                {
+                    self.cfg.widget_displays = None;
+                }
+                let _ = self.cfg.save(self.config_path);
+                self.sync_widgets();
+                self.refresh_views();
+                false
+            }
+            TrayEvent::OpenWidgetAppearance => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+                let anchor = self.resolve_anchor(self.hover_device.as_deref());
+                self.bridge.show_ui(UiMode::Appearance, Some(anchor));
+                false
+            }
+            TrayEvent::DisplayToggled {
+                device_name,
+                enabled,
+            } => {
+                let taskbars = taskbar_discovery::get_taskbars();
+                self.cfg.set_display_enabled(
+                    &device_name,
+                    enabled,
+                    taskbars
+                        .iter()
+                        .map(|t| (t.device_name.as_str(), t.is_primary)),
+                );
+                if enabled && !self.cfg.widget_enabled {
+                    self.cfg.widget_enabled = true;
+                }
+                let _ = self.cfg.save(self.config_path);
+                self.sync_widgets();
+                self.refresh_views();
+                false
+            }
+            TrayEvent::ToggleAutostart => {
+                let next = !*self.autostart_enabled;
+                if config::set_autostart(next, None) {
+                    *self.autostart_enabled = next;
+                }
+                self.refresh_views();
+                false
+            }
+            TrayEvent::MenuOpened => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+                let taskbars = taskbar_discovery::get_taskbars();
+                self.tray.update_displays(&taskbars, |t| {
+                    self.cfg.widget_enabled
+                        && self.cfg.is_display_enabled(&t.device_name, t.is_primary)
+                });
+                false
+            }
+            TrayEvent::Exit => true,
+        }
+    }
+
+    fn reload_config_and_apply(&mut self) {
+        let next_cfg = OverlayConfig::load(self.config_path);
+        let ws_changed = next_cfg.cockpit_data_dir != self.cfg.cockpit_data_dir
+            || next_cfg.poll_interval_seconds != self.cfg.poll_interval_seconds
+            || next_cfg.switch_platform != self.cfg.switch_platform;
+        let ctx_changed = next_cfg.antigravity_data_dir != self.cfg.antigravity_data_dir
+            || next_cfg.antigravity_cli_data_dir != self.cfg.antigravity_cli_data_dir;
+
+        *self.cfg = next_cfg;
+        if ws_changed {
+            self.monitor.send(MonitorCommand::UpdateConfig {
+                override_dir: self.cfg.cockpit_data_dir.clone(),
+                poll_interval_secs: self.cfg.poll_interval_seconds as u64,
+                switch_platform: self.cfg.switch_platform.clone(),
+            });
+        }
+        if ctx_changed {
+            if let Ok(mut g) = self.ctx_dirs.lock() {
+                *g = (
+                    self.cfg.antigravity_data_dir.clone(),
+                    self.cfg.antigravity_cli_data_dir.clone(),
+                );
+            }
+            let (lock, cvar) = &**self.ctx_wake;
+            if let Ok(mut g) = lock.lock() {
+                *g = true;
+                cvar.notify_all();
+            }
+        }
+
+        let app = WidgetAppearance::from(&*self.cfg);
+        for w in self.widgets.values() {
+            w.set_appearance(app.clone());
+        }
+        self.sync_widgets();
+        self.refresh_views();
+    }
+
+    fn sync_widgets(&mut self) {
+        if !self.cfg.widget_enabled {
+            if !self.widgets.is_empty() {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_popup();
+                self.widgets.clear();
+                self.hover_device = None;
+            }
+            return;
+        }
+
+        let taskbars = taskbar_discovery::get_taskbars();
+        let mut active_devices: HashSet<String> = HashSet::new();
+        let appearance = WidgetAppearance::from(&*self.cfg);
+
+        for target in &taskbars {
+            if !self
+                .cfg
+                .is_display_enabled(&target.device_name, target.is_primary)
+            {
+                continue;
+            }
+
+            let key = target.device_name.to_ascii_lowercase();
+            active_devices.insert(key.clone());
+
+            if let Some(existing) = self.widgets.get(&key) {
+                existing.update_target(target);
+                existing.ensure_attached();
+            } else {
+                let offset = self
+                    .cfg
+                    .get_display_offset(&target.device_name, target.is_primary);
+                let w = TaskbarWidget::new(
+                    Rc::clone(&self.renderer),
+                    target,
+                    offset,
+                    appearance.clone(),
+                );
+                w.update(
+                    Some(self.last_monitor.snapshot.clone()),
+                    self.last_context.clone(),
+                );
+                self.widgets.insert(key, w);
+            }
+        }
+
+        let hover_lower = self.hover_device.as_ref().map(|s| s.to_ascii_lowercase());
+        self.widgets.retain(|k, _| {
+            let keep = active_devices.contains(k);
+            if !keep && hover_lower.as_deref() == Some(k.as_str()) {
+                self.hover_device = None;
+            }
+            keep
+        });
+    }
+
+    fn refresh_views(&mut self) {
+        let snap = self.last_monitor.snapshot.clone();
+        let ctx = self.last_context.clone();
+
+        for w in self.widgets.values() {
+            w.update(Some(snap.clone()), ctx.clone());
+        }
+
+        self.popup.update_if_visible(
+            snap.clone(),
+            self.last_monitor.is_refreshing,
+            self.last_monitor.switching_account_id.clone(),
+            self.last_monitor.last_error_message.clone(),
+            self.cfg.color_levels,
+            ctx,
+            self.cfg.context_bar,
+        );
+
+        self.tray.update_state(
+            &snap,
+            self.last_monitor.is_refreshing,
+            self.cfg.widget_enabled && !self.widgets.is_empty(),
+            *self.autostart_enabled,
+        );
+
+        self.push_state_to_bridge();
+    }
+
+    fn push_state_to_bridge(&self) {
+        self.bridge.set_latest_state(HostToUiMessage::State {
+            snapshot: self.last_monitor.snapshot.clone(),
+            is_refreshing: Some(self.last_monitor.is_refreshing),
+            switching_account_id: self.last_monitor.switching_account_id.clone(),
+            last_error_message: self.last_monitor.last_error_message.clone(),
+            color_levels: Some(self.cfg.color_levels),
+            show_context_bar: Some(self.cfg.context_bar),
+            session_context: self.last_context.clone(),
+        });
+    }
+
+    fn toggle_popup(&mut self, device: Option<&str>) {
+        if self.popup_visible {
+            self.hide_popup();
+        } else {
+            self.show_popup(device);
+        }
+    }
+
+    fn show_popup(&mut self, device: Option<&str>) {
+        if self.tray.is_menu_open() {
+            return;
+        }
+        let anchor = self.resolve_anchor(device.or(self.hover_device.as_deref()));
+        self.popup.show(
+            anchor,
+            self.last_monitor.snapshot.clone(),
+            self.last_monitor.is_refreshing,
+            self.last_monitor.switching_account_id.clone(),
+            self.last_monitor.last_error_message.clone(),
+            self.cfg.color_levels,
+            self.last_context.clone(),
+            self.cfg.context_bar,
+        );
+        self.popup_visible = true;
+    }
+
+    fn hide_popup(&mut self) {
+        self.kill_timer(TIMER_CLOSE_HOVER);
+        if self.popup_visible || self.popup.is_visible() {
+            self.popup_visible = false;
+            self.popup_hover = false;
+            self.popup.hide();
+        }
+    }
+
+    fn schedule_close_popup(&self) {
+        if self.popup_visible || self.popup.is_visible() {
+            self.set_timer(TIMER_CLOSE_HOVER, 260);
+        }
+    }
+
+    fn resolve_anchor(&self, preferred_device: Option<&str>) -> AnchorRect {
+        if let Some(dev) = preferred_device {
+            if let Some(w) = self.widgets.get(&dev.to_ascii_lowercase()) {
+                let r = w.screen_rect();
+                if r.width() > 0 && r.height() > 0 {
+                    return AnchorRect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                        scale: w.current_scale(),
+                    };
+                }
+            }
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            if let Some(w) = self
+                .widgets
+                .values()
+                .find(|w| w.screen_rect().contains(pt.x, pt.y))
+            {
+                let r = w.screen_rect();
+                return AnchorRect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                    scale: w.current_scale(),
+                };
+            }
+
+            if let Some(dev) = monitor_device_at_cursor(pt) {
+                if let Some(w) = self.widgets.get(&dev.to_ascii_lowercase()) {
+                    let r = w.screen_rect();
+                    if r.width() > 0 && r.height() > 0 {
+                        return AnchorRect {
+                            left: r.left,
+                            top: r.top,
+                            right: r.right,
+                            bottom: r.bottom,
+                            scale: w.current_scale(),
+                        };
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = self
+            .widgets
+            .values()
+            .find(|w| w.is_primary() && w.screen_rect().width() > 0)
+            .or_else(|| self.widgets.values().find(|w| w.screen_rect().width() > 0))
+        {
+            let r = w.screen_rect();
+            return AnchorRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+                scale: w.current_scale(),
+            };
+        }
+
+        AnchorRect {
+            left: pt.x - 10,
+            top: pt.y - 10,
+            right: pt.x + 10,
+            bottom: pt.y + 10,
+            scale: 1.0,
+        }
+    }
+
+    fn is_cursor_over_widget_or_popup(&self) -> bool {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return false;
+        }
+        if self
+            .widgets
+            .values()
+            .any(|w| w.screen_rect().contains(pt.x, pt.y))
+        {
+            return true;
+        }
+        self.popup.is_screen_point_inside(pt.x, pt.y)
+    }
+
+    fn set_timer(&self, id: usize, ms: u32) {
+        if self.host_hwnd != 0 {
+            unsafe {
+                SetTimer(self.host_hwnd as _, id, ms, None);
+            }
+        }
+    }
+
+    fn kill_timer(&self, id: usize) {
+        if self.host_hwnd != 0 {
+            unsafe {
+                KillTimer(self.host_hwnd as _, id);
+            }
+        }
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_OPEN_HOVER => {
+                self.kill_timer(TIMER_OPEN_HOVER);
+                if self.tray.is_menu_open() {
+                    return;
+                }
+                if self.hover_device.is_some() {
+                    self.show_popup(None);
+                }
+            }
+            TIMER_CLOSE_HOVER => {
+                self.kill_timer(TIMER_CLOSE_HOVER);
+                if !self.popup_hover && !self.is_cursor_over_widget_or_popup() {
+                    self.hide_popup();
+                }
+            }
+            TIMER_UI_TICK => {
+                self.refresh_views();
+            }
+            TIMER_DISPLAY_SYNC => {
+                self.sync_widgets();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn monitor_device_at_cursor(pt: POINT) -> Option<String> {
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return None;
+    }
+    let mut mi: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) } == 0 {
+        return None;
+    }
+    let len = mi
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(mi.szDevice.len());
+    let dev = String::from_utf16_lossy(&mi.szDevice[..len]);
+    let trimmed = dev.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+thread_local! {
+    static TIMER_CALLBACK_QUEUE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn create_host_window() -> isize {
+    let cls = to_wide(HOST_CLASS_NAME);
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(host_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    unsafe {
+        RegisterClassExW(&wc);
+        let empty = to_wide("");
+        CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            empty.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        ) as isize
+    }
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    h: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            TIMER_CALLBACK_QUEUE.with(|q| q.borrow_mut().push(w));
+            return 0;
+        }
+        WM_SETTINGCHANGE => {
+            taskbar_widget::invalidate_theme_cache();
+            HOST_EVENT_TX.with(|tx| {
+                if let Some(ref sender) = *tx.borrow() {
+                    let _ = sender.send(AppEvent::ThemeChanged);
+                }
+            });
+        }
+        WM_DISPLAYCHANGE => {
+            HOST_EVENT_TX.with(|tx| {
+                if let Some(ref sender) = *tx.borrow() {
+                    let _ = sender.send(AppEvent::DisplayChanged);
+                }
+            });
+        }
+        _ => {}
+    }
+    DefWindowProcW(h, msg, w, l)
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}

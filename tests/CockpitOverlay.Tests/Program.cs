@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Threading;
 using CockpitOverlay.Core;
@@ -51,6 +53,7 @@ internal static class Program
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
+        Run("UiHostIpc: разбор CLI-аргументов --ui-host, сериализация JSON и обмен по Named Pipe", TestUiHostIpc);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -1642,6 +1645,138 @@ internal static class Program
 
         if (threadError is not null)
             throw new InvalidOperationException($"STA test failed: {threadError}", threadError);
+    }
+
+    private static void TestUiHostIpc()
+    {
+        Assert(!UiHostOptions.TryParse(Array.Empty<string>(), out _), "Пустые args не должны включать --ui-host");
+
+        Assert(
+            UiHostOptions.TryParse(
+                new[] { "--ui-host", "--mode", "APPEARANCE", "--pipe", "TestPipe", "--anchor", "10,20,170,60,1.25", "--idle-exit-seconds", "15" },
+                out var opts),
+            "Должен распарситься --ui-host");
+        AssertEqual(opts.Mode, "appearance", "UiHostOptions.Mode");
+        AssertEqual(opts.PipeName, "TestPipe", "UiHostOptions.PipeName");
+        AssertEqual(opts.IdleExitSeconds, 15, "UiHostOptions.IdleExitSeconds");
+        Assert(opts.InitialAnchor is not null, "InitialAnchor не должен быть null");
+        AssertEqual(opts.InitialAnchor!.Left, 10, "Anchor.Left");
+        AssertEqual(opts.InitialAnchor.Bottom, 60, "Anchor.Bottom");
+        AssertEqual(opts.InitialAnchor.Scale, 1.25, "Anchor.Scale");
+
+        var now = DateTimeOffset.Parse("2026-12-08T12:00:00Z");
+        var snap = new OverlaySnapshot(
+            ConnectionState.Connected,
+            "0.5.3",
+            null,
+            now,
+            new AccountQuotaState(
+                "acc-1",
+                "user@example.com",
+                "Main",
+                true,
+                false,
+                "PRO",
+                "ok",
+                now,
+                false,
+                false,
+                new QuotaWindow("gemini-5h", "5h", 85, now.AddHours(3), false),
+                null,
+                Array.Empty<QuotaWindow>()),
+            Array.Empty<AccountQuotaState>());
+        var ctx = new ActiveSessionContext("conv-1", "Session", "Gemini", "Google", SessionSurfaceKind.VsCode, 12000, 1000000, 1.2, now);
+
+        var stateMsg = new HostToUiMessage
+        {
+            Type = "state",
+            Snapshot = snap,
+            IsRefreshing = false,
+            ColorLevels = true,
+            ShowContextBar = true,
+            SessionContext = ctx,
+        };
+        var stateJson = UiHostIpcProtocol.Serialize(stateMsg);
+        Assert(stateJson.Contains("\"state\":\"Connected\"", StringComparison.Ordinal), "Enum ConnectionState должен быть строкой PascalCase");
+        Assert(stateJson.Contains("\"surface\":\"VsCode\"", StringComparison.Ordinal), "Enum SessionSurfaceKind должен быть строкой PascalCase");
+        var roundState = UiHostIpcProtocol.DeserializeHostMessage(stateJson);
+        Assert(roundState is not null && roundState.Type == "state", "Round-trip HostToUiMessage.state");
+        AssertEqual(roundState!.Snapshot?.ActiveAccount?.Email, "user@example.com", "Round-trip Email");
+        AssertEqual(roundState.SessionContext?.Surface, SessionSurfaceKind.VsCode, "Round-trip Surface");
+
+        var popupJson = UiHostIpcProtocol.Serialize(new HostToUiMessage
+        {
+            Type = "show_popup",
+            Anchor = new AnchorRectDto(1, 2, 3, 4, 1.5),
+        });
+        var roundPopup = UiHostIpcProtocol.DeserializeHostMessage(popupJson);
+        AssertEqual(roundPopup?.Type, "show_popup", "Round-trip show_popup");
+        AssertEqual(roundPopup?.Anchor?.Scale ?? 0, 1.5, "Round-trip popup anchor scale");
+
+        var shutdownJson = UiHostIpcProtocol.Serialize(new HostToUiMessage { Type = "shutdown" });
+        AssertEqual(UiHostIpcProtocol.DeserializeHostMessage(shutdownJson)?.Type, "shutdown", "Round-trip shutdown");
+
+        foreach (var uiMsg in new[]
+        {
+            new UiToHostMessage { Type = "refresh" },
+            new UiToHostMessage { Type = "switch_account", AccountId = "acc-42" },
+            new UiToHostMessage { Type = "popup_hover", Inside = true },
+        })
+        {
+            var raw = UiHostIpcProtocol.Serialize(uiMsg);
+            var back = UiHostIpcProtocol.DeserializeUiMessage(raw);
+            AssertEqual(back?.Type, uiMsg.Type, "Round-trip UiToHostMessage.Type");
+            AssertEqual(back?.AccountId, uiMsg.AccountId, "Round-trip UiToHostMessage.AccountId");
+            AssertEqual(back?.Inside, uiMsg.Inside, "Round-trip UiToHostMessage.Inside");
+        }
+
+        // Loopback Named Pipe test
+        var pipeName = "CockpitOverlay.Test." + Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous);
+        using var client = new UiHostPipeClient(pipeName);
+
+        var received = new List<HostToUiMessage>();
+        using var bothReceived = new ManualResetEventSlim(false);
+        client.MessageReceived += m =>
+        {
+            lock (received)
+            {
+                received.Add(m);
+                if (received.Count >= 2)
+                    bothReceived.Set();
+            }
+        };
+
+        var serverTask = Task.Run(async () =>
+        {
+            await server.WaitForConnectionAsync().ConfigureAwait(false);
+            using var reader = new StreamReader(server, new UTF8Encoding(false), false, 1024, leaveOpen: true);
+            using var writer = new StreamWriter(server, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
+
+            var helloLine = await reader.ReadLineAsync().ConfigureAwait(false);
+            var hello = UiHostIpcProtocol.DeserializeUiMessage(helloLine ?? string.Empty);
+            AssertEqual(hello?.Type, "hello", "Server получил hello");
+            AssertEqual(hello?.Mode, "popup", "Server получил mode");
+
+            await writer.WriteLineAsync(stateJson).ConfigureAwait(false);
+            await writer.WriteLineAsync(popupJson).ConfigureAwait(false);
+        });
+
+        Assert(client.ConnectAsync(3000, CancellationToken.None).GetAwaiter().GetResult(), "Pipe client connect");
+        client.SendAsync(new UiToHostMessage { Type = "hello", Mode = "popup" }).GetAwaiter().GetResult();
+
+        Assert(bothReceived.Wait(3000), "Клиент должен получить state и show_popup по Named Pipe");
+        serverTask.GetAwaiter().GetResult();
+        lock (received)
+        {
+            AssertEqual(received[0].Type, "state", "Первое сообщение от сервера");
+            AssertEqual(received[1].Type, "show_popup", "Второе сообщение от сервера");
+        }
     }
 
     private static void RunLocalSmoke()

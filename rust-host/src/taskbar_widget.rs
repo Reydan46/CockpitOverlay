@@ -1,0 +1,1739 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetCursorPos,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW, RegisterClassExW,
+    SetCursor, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+    HWND_TOPMOST, IDC_SIZEWE, MA_NOACTIVATE, SM_CXDRAG, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNA,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::config::{
+    self, OverlayConfig, BAR_TIME_ALIGN_CENTER, BAR_TIME_ALIGN_RIGHT,
+    DEFAULT_WIDGET_BAR_HEIGHT, DEFAULT_WIDGET_FONT_SCALE, MAX_WIDGET_BAR_HEIGHT,
+    MAX_WIDGET_BAR_WIDTH, MAX_WIDGET_FONT_SCALE, MAX_WIDGET_GAP, MAX_WIDGET_ICON_SIZE,
+    MAX_WIDGET_PADDING_X, MIN_WIDGET_BAR_HEIGHT, MIN_WIDGET_BAR_WIDTH, MIN_WIDGET_FONT_SCALE,
+    MIN_WIDGET_GAP, MIN_WIDGET_ICON_SIZE, MIN_WIDGET_PADDING_X, WIDGET_STYLE_BARS,
+};
+use crate::d2d_renderer::{D2dRenderer, DrawCtx, Rgba};
+use crate::ipc::{ActiveSessionContext, ConnectionState, OverlaySnapshot};
+use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
+use crate::taskbar_discovery::{TaskbarTarget, WinRect};
+
+const CLASS_NAME: &str = "CockpitOverlayTaskbarWidget";
+const PERSONALIZE_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static THEME_CACHE: Mutex<Option<bool>> = Mutex::new(None);
+
+#[derive(Debug, Clone)]
+pub enum WidgetEvent {
+    Clicked,
+    RightMouseDown,
+    RightClicked,
+    HoverEntered { device_name: String },
+    HoverLeft { device_name: String },
+    Moved {
+        device_name: String,
+        is_primary: bool,
+        offset: i32,
+    },
+}
+
+thread_local! {
+    static WIDGET_INSTANCES: RefCell<HashMap<isize, Rc<RefCell<WidgetInner>>>> = RefCell::new(HashMap::new());
+    static PENDING_EVENTS: RefCell<Vec<WidgetEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn drain_widget_events() -> Vec<WidgetEvent> {
+    PENDING_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+pub fn invalidate_theme_cache() {
+    if let Ok(mut guard) = THEME_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+fn light_taskbar() -> bool {
+    if let Ok(guard) = THEME_CACHE.lock() {
+        if let Some(val) = *guard {
+            return val;
+        }
+    }
+
+    let mut is_light = false;
+    let subkey = to_wide(PERSONALIZE_REG_PATH);
+    let val_name = to_wide("SystemUsesLightTheme");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0
+            && !hkey.is_null()
+        {
+            let mut reg_type = 0u32;
+            let mut data = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                &mut data as *mut u32 as *mut u8,
+                &mut size,
+            ) == 0
+                && reg_type == REG_DWORD
+            {
+                is_light = data == 1;
+            }
+            RegCloseKey(hkey);
+        }
+    }
+
+    if let Ok(mut guard) = THEME_CACHE.lock() {
+        *guard = Some(is_light);
+    }
+    is_light
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderStateKey {
+    scale_milli: i32,
+    light: bool,
+    hover: bool,
+    color_levels: bool,
+    widget_style: String,
+    show_icon: bool,
+    show_bar_labels: bool,
+    show_bar_percent: bool,
+    bar_time_align: String,
+    widget_font: String,
+    font_scale_centi: i32,
+    padding_x: i32,
+    element_gap: i32,
+    bar_width: i32,
+    bar_height_deci: i32,
+    icon_size: i32,
+    show_quota: bool,
+    five_hour_pct: Option<i32>,
+    five_hour_text: String,
+    weekly_pct: Option<i32>,
+    weekly_text: String,
+    is_stale: bool,
+    show_context_bar: bool,
+    context_fill_permille: i32,
+    offline_title: String,
+    offline_subtitle: String,
+    offline_sub_argb: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderAction {
+    Skip,
+    MoveOnly,
+    FullRender,
+}
+
+#[derive(Debug, Clone)]
+pub struct WidgetAppearance {
+    pub pinned: bool,
+    pub color_levels: bool,
+    pub show_context_bar: bool,
+    pub widget_style: String,
+    pub show_icon: bool,
+    pub show_bar_labels: bool,
+    pub show_bar_percent: bool,
+    pub bar_time_align: String,
+    pub widget_font: Option<String>,
+    pub font_scale: f64,
+    pub padding_x: i32,
+    pub element_gap: i32,
+    pub bar_width: i32,
+    pub bar_height: f64,
+    pub icon_size: i32,
+}
+
+impl From<&OverlayConfig> for WidgetAppearance {
+    fn from(c: &OverlayConfig) -> Self {
+        Self {
+            pinned: c.widget_pinned,
+            color_levels: c.color_levels,
+            show_context_bar: c.context_bar,
+            widget_style: c.widget_style.clone(),
+            show_icon: c.widget_show_icon,
+            show_bar_labels: c.widget_show_bar_labels,
+            show_bar_percent: c.widget_show_bar_percent,
+            bar_time_align: c.widget_bar_time_align.clone(),
+            widget_font: c.widget_font.clone(),
+            font_scale: c.widget_font_scale,
+            padding_x: c.widget_padding_x,
+            element_gap: c.widget_gap,
+            bar_width: c.widget_bar_width,
+            bar_height: c.widget_bar_height,
+            icon_size: c.widget_icon_size,
+        }
+    }
+}
+
+struct WidgetInner {
+    renderer: Rc<RefCell<D2dRenderer>>,
+    device_name: String,
+    is_primary: bool,
+    taskbar: isize,
+    hwnd: isize,
+    child: bool,
+    offset: i32,
+    appearance: WidgetAppearance,
+    snapshot: Option<OverlaySnapshot>,
+    session_context: Option<ActiveSessionContext>,
+    hover: bool,
+    pressed: bool,
+    dragging: bool,
+    press_x: i32,
+    press_offset: i32,
+    last_w: i32,
+    tray_left: i32,
+    bar_left: i32,
+    screen_rect: WinRect,
+    last_render_state: Option<RenderStateKey>,
+    last_content_w: i32,
+    last_rendered_x: i32,
+    last_rendered_y: i32,
+    last_rendered_w: i32,
+    last_rendered_h: i32,
+}
+
+pub struct TaskbarWidget {
+    inner: Rc<RefCell<WidgetInner>>,
+}
+
+impl TaskbarWidget {
+    pub fn new(
+        renderer: Rc<RefCell<D2dRenderer>>,
+        target: &TaskbarTarget,
+        offset: i32,
+        appearance: WidgetAppearance,
+    ) -> Self {
+        ensure_class_registered();
+
+        let inner = Rc::new(RefCell::new(WidgetInner {
+            renderer,
+            device_name: target.device_name.clone(),
+            is_primary: target.is_primary,
+            taskbar: target.taskbar_hwnd,
+            hwnd: 0,
+            child: false,
+            offset: offset.max(0),
+            appearance,
+            snapshot: None,
+            session_context: None,
+            hover: false,
+            pressed: false,
+            dragging: false,
+            press_x: 0,
+            press_offset: 0,
+            last_w: 0,
+            tray_left: 0,
+            bar_left: 0,
+            screen_rect: WinRect::default(),
+            last_render_state: None,
+            last_content_w: 0,
+            last_rendered_x: i32::MIN,
+            last_rendered_y: i32::MIN,
+            last_rendered_w: 0,
+            last_rendered_h: 0,
+        }));
+
+        attach_widget(&inner);
+        Self { inner }
+    }
+
+    pub fn device_name(&self) -> String {
+        self.inner.borrow().device_name.clone()
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.inner.borrow().is_primary
+    }
+
+    pub fn screen_rect(&self) -> WinRect {
+        self.inner.borrow().screen_rect
+    }
+
+    pub fn current_scale(&self) -> f64 {
+        self.inner.borrow().scale()
+    }
+
+    pub fn set_offset(&self, offset: i32) {
+        self.inner.borrow_mut().offset = offset.max(0);
+    }
+
+    pub fn set_appearance(&self, appearance: WidgetAppearance) {
+        self.inner.borrow_mut().appearance = appearance;
+    }
+
+    pub fn update_target(&self, target: &TaskbarTarget) {
+        let mut need_attach = false;
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.is_primary = target.is_primary;
+            if inner.taskbar != target.taskbar_hwnd {
+                inner.taskbar = target.taskbar_hwnd;
+                need_attach = true;
+            }
+        }
+        if need_attach {
+            attach_widget(&self.inner);
+        }
+    }
+
+    pub fn ensure_attached(&self) {
+        let mut need_attach = false;
+        {
+            let inner = self.inner.borrow();
+            if inner.hwnd == 0
+                || unsafe { IsWindow(inner.hwnd as _) } == 0
+                || inner.taskbar == 0
+                || unsafe { IsWindow(inner.taskbar as _) } == 0
+            {
+                need_attach = true;
+            }
+        }
+        if need_attach {
+            attach_widget(&self.inner);
+        }
+    }
+
+    pub fn update(
+        &self,
+        snapshot: Option<OverlaySnapshot>,
+        session_context: Option<ActiveSessionContext>,
+    ) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.snapshot = snapshot;
+            inner.session_context = session_context;
+            if inner.dragging {
+                return;
+            }
+        }
+        self.render();
+    }
+
+    pub fn render(&self) {
+        self.inner.borrow_mut().render();
+    }
+}
+
+impl Drop for TaskbarWidget {
+    fn drop(&mut self) {
+        let hwnd = {
+            let mut inner = self.inner.borrow_mut();
+            let h = inner.hwnd;
+            inner.hwnd = 0;
+            h
+        };
+        if hwnd != 0 {
+            WIDGET_INSTANCES.with(|map| {
+                map.borrow_mut().remove(&hwnd);
+            });
+            unsafe {
+                DestroyWindow(hwnd as _);
+            }
+        }
+    }
+}
+
+fn attach_widget(inner_rc: &Rc<RefCell<WidgetInner>>) {
+    let old_hwnd = {
+        let mut inner = inner_rc.borrow_mut();
+        let old = inner.hwnd;
+        inner.hwnd = 0;
+        if inner.taskbar == 0 || unsafe { IsWindow(inner.taskbar as _) } == 0 {
+            if inner.is_primary {
+                let cls = to_wide("Shell_TrayWnd");
+                inner.taskbar = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) } as isize;
+            } else {
+                return;
+            }
+        }
+        old
+    };
+
+    if old_hwnd != 0 {
+        WIDGET_INSTANCES.with(|map| {
+            map.borrow_mut().remove(&old_hwnd);
+        });
+        unsafe {
+            DestroyWindow(old_hwnd as _);
+        }
+    }
+
+    let cls = to_wide(CLASS_NAME);
+    let title = to_wide("CockpitOverlay");
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+
+    let hwnd_val = hwnd as isize;
+    WIDGET_INSTANCES.with(|map| {
+        map.borrow_mut().insert(hwnd_val, Rc::clone(inner_rc));
+    });
+
+    {
+        let mut inner = inner_rc.borrow_mut();
+        inner.hwnd = hwnd_val;
+        inner.child = false;
+        let tb = inner.taskbar;
+        if tb != 0 {
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+            let child_style =
+                (style & !(WS_POPUP as isize)) | (WS_CHILD as isize) | (WS_CLIPSIBLINGS as isize);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
+            }
+            let parented = unsafe { SetParent(hwnd, tb as _) };
+            inner.child = !parented.is_null();
+            if !inner.child {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOPMOST as isize));
+                }
+            }
+        }
+
+        inner.last_render_state = None;
+        inner.last_content_w = 0;
+        inner.last_rendered_x = i32::MIN;
+        inner.last_rendered_y = i32::MIN;
+        inner.last_rendered_w = 0;
+        inner.last_rendered_h = 0;
+        inner.render();
+    }
+
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWNA);
+    }
+}
+
+impl WidgetInner {
+    fn scale(&self) -> f64 {
+        if self.hwnd != 0 {
+            let dpi = unsafe { GetDpiForWindow(self.hwnd as _) };
+            if dpi > 0 {
+                return dpi as f64 / 96.0;
+            }
+        }
+        1.0
+    }
+
+    fn bounds(&mut self, content_w: i32) -> (i32, i32, i32, i32) {
+        let s = self.scale();
+        if self.taskbar == 0 {
+            return (0, 0, content_w, (40.0 * s) as i32);
+        }
+        let mut tb: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(self.taskbar as _, &mut tb) } == 0 {
+            return (0, 0, content_w, (40.0 * s) as i32);
+        }
+
+        let tb_h = (tb.bottom - tb.top).max(0);
+        let h = tb_h.min((48.0 * s) as i32);
+
+        let right = if self.is_primary {
+            let tray_cls = to_wide("TrayNotifyWnd");
+            let tray = unsafe {
+                FindWindowExW(
+                    self.taskbar as _,
+                    std::ptr::null_mut(),
+                    tray_cls.as_ptr(),
+                    std::ptr::null(),
+                )
+            };
+            let mut tr: RECT = unsafe { std::mem::zeroed() };
+            if !tray.is_null() && unsafe { GetWindowRect(tray, &mut tr) } != 0 {
+                tr.left
+            } else {
+                tb.right - (300.0 * s) as i32
+            }
+        } else {
+            let clk_cls = to_wide("ClockButton");
+            let clock = unsafe {
+                FindWindowExW(
+                    self.taskbar as _,
+                    std::ptr::null_mut(),
+                    clk_cls.as_ptr(),
+                    std::ptr::null(),
+                )
+            };
+            let mut cr: RECT = unsafe { std::mem::zeroed() };
+            if !clock.is_null()
+                && unsafe { GetWindowRect(clock, &mut cr) } != 0
+                && cr.left > tb.left
+                && cr.left < tb.right
+            {
+                cr.left
+            } else {
+                tb.right - (84.0 * s) as i32
+            }
+        };
+
+        self.tray_left = right;
+        self.bar_left = tb.left;
+
+        let x = tb
+            .left
+            .max((right - content_w).min(right - content_w - (self.offset as f64 * s) as i32));
+        let y = tb.top + (tb_h - h) / 2;
+        (x, y, content_w, h)
+    }
+
+    fn render(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+
+        let s = self.scale();
+        let light = light_taskbar();
+        let fg = if light {
+            Rgba::rgb(0x11, 0x18, 0x27)
+        } else {
+            Rgba::rgb(0xF8, 0xFA, 0xFC)
+        };
+        let secondary = if light {
+            Rgba::rgb(0x4B, 0x55, 0x63)
+        } else {
+            Rgba::rgb(0xD6, 0xDC, 0xE8)
+        };
+        let muted = if light {
+            Rgba::rgb(0x6B, 0x72, 0x80)
+        } else {
+            Rgba::rgb(0x94, 0xA3, 0xB8)
+        };
+
+        let fs = if !self.appearance.font_scale.is_finite() || self.appearance.font_scale <= 0.0 {
+            DEFAULT_WIDGET_FONT_SCALE
+        } else {
+            ((self
+                .appearance
+                .font_scale
+                .clamp(MIN_WIDGET_FONT_SCALE, MAX_WIDGET_FONT_SCALE)
+                * 100.0)
+                .round())
+                / 100.0
+        };
+        let pad_x = self
+            .appearance
+            .padding_x
+            .clamp(MIN_WIDGET_PADDING_X, MAX_WIDGET_PADDING_X);
+        let gap = self
+            .appearance
+            .element_gap
+            .clamp(MIN_WIDGET_GAP, MAX_WIDGET_GAP);
+        let bar_w_cfg = self
+            .appearance
+            .bar_width
+            .clamp(MIN_WIDGET_BAR_WIDTH, MAX_WIDGET_BAR_WIDTH);
+        let bar_h_cfg =
+            if !self.appearance.bar_height.is_finite() || self.appearance.bar_height <= 0.0 {
+                DEFAULT_WIDGET_BAR_HEIGHT
+            } else {
+                ((self
+                    .appearance
+                    .bar_height
+                    .clamp(MIN_WIDGET_BAR_HEIGHT, MAX_WIDGET_BAR_HEIGHT)
+                    * 10.0)
+                    .round())
+                    / 10.0
+            };
+        let icon_sz_cfg = self
+            .appearance
+            .icon_size
+            .clamp(MIN_WIDGET_ICON_SIZE, MAX_WIDGET_ICON_SIZE);
+        let style_norm = OverlayConfig::normalize_widget_style(Some(&self.appearance.widget_style));
+        let align_norm =
+            OverlayConfig::normalize_bar_time_align(Some(&self.appearance.bar_time_align));
+        let font_norm = self
+            .appearance
+            .widget_font
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string());
+
+        let show_quota = self
+            .snapshot
+            .as_ref()
+            .map(|sn| sn.state == ConnectionState::Connected && sn.active_account.is_some())
+            .unwrap_or(false);
+
+        let now_ms = now_utc_ms();
+        let mut t5 = String::new();
+        let mut tw = String::new();
+        let mut offline_title = String::new();
+        let mut offline_sub = String::new();
+        let mut offline_sub_color = muted;
+
+        let state_key = if show_quota {
+            let active = self.snapshot.as_ref().unwrap().active_account.as_ref().unwrap();
+            t5 = active
+                .five_hour
+                .as_ref()
+                .map(|w| format_compact(parse_reset_time(w.reset_at.as_deref()), now_ms))
+                .unwrap_or_else(|| "—".to_string());
+            tw = active
+                .weekly
+                .as_ref()
+                .map(|w| format_compact(parse_reset_time(w.reset_at.as_deref()), now_ms))
+                .unwrap_or_else(|| "—".to_string());
+
+            let draw_ctx = self.appearance.show_context_bar
+                && self
+                    .session_context
+                    .as_ref()
+                    .map(|c| c.context_tokens > 0)
+                    .unwrap_or(false);
+            let ctx_permille = if draw_ctx {
+                (self
+                    .session_context
+                    .as_ref()
+                    .unwrap()
+                    .fill_percent
+                    .clamp(0.0, 100.0)
+                    * 10.0)
+                    .round() as i32
+            } else {
+                0
+            };
+
+            RenderStateKey {
+                scale_milli: (s * 1000.0).round() as i32,
+                light,
+                hover: self.hover,
+                color_levels: self.appearance.color_levels,
+                widget_style: style_norm.clone(),
+                show_icon: self.appearance.show_icon,
+                show_bar_labels: self.appearance.show_bar_labels,
+                show_bar_percent: self.appearance.show_bar_percent,
+                bar_time_align: align_norm.clone(),
+                widget_font: font_norm.clone().unwrap_or_default().to_ascii_lowercase(),
+                font_scale_centi: (fs * 100.0).round() as i32,
+                padding_x: pad_x,
+                element_gap: gap,
+                bar_width: bar_w_cfg,
+                bar_height_deci: (bar_h_cfg * 10.0).round() as i32,
+                icon_size: icon_sz_cfg,
+                show_quota: true,
+                five_hour_pct: active.five_hour.as_ref().map(|w| w.percentage),
+                five_hour_text: t5.clone(),
+                weekly_pct: active.weekly.as_ref().map(|w| w.percentage),
+                weekly_text: tw.clone(),
+                is_stale: active.is_stale,
+                show_context_bar: draw_ctx,
+                context_fill_permille: ctx_permille,
+                offline_title: String::new(),
+                offline_subtitle: String::new(),
+                offline_sub_argb: 0,
+            }
+        } else {
+            let (ot, os, oc) = offline_lines(self.snapshot.as_ref(), light, secondary, muted);
+            offline_title = ot;
+            offline_sub = os;
+            offline_sub_color = oc;
+            let argb = ((oc.a as u32) << 24)
+                | ((oc.r as u32) << 16)
+                | ((oc.g as u32) << 8)
+                | (oc.b as u32);
+            RenderStateKey {
+                scale_milli: (s * 1000.0).round() as i32,
+                light,
+                hover: self.hover,
+                color_levels: self.appearance.color_levels,
+                widget_style: style_norm.clone(),
+                show_icon: self.appearance.show_icon,
+                show_bar_labels: self.appearance.show_bar_labels,
+                show_bar_percent: self.appearance.show_bar_percent,
+                bar_time_align: align_norm.clone(),
+                widget_font: font_norm.clone().unwrap_or_default().to_ascii_lowercase(),
+                font_scale_centi: (fs * 100.0).round() as i32,
+                padding_x: pad_x,
+                element_gap: gap,
+                bar_width: bar_w_cfg,
+                bar_height_deci: (bar_h_cfg * 10.0).round() as i32,
+                icon_size: icon_sz_cfg,
+                show_quota: false,
+                five_hour_pct: None,
+                five_hour_text: String::new(),
+                weekly_pct: None,
+                weekly_text: String::new(),
+                is_stale: false,
+                show_context_bar: false,
+                context_fill_permille: 0,
+                offline_title: offline_title.clone(),
+                offline_subtitle: offline_sub.clone(),
+                offline_sub_argb: argb,
+            }
+        };
+
+        if self.last_render_state.as_ref() == Some(&state_key) && self.last_content_w > 0 {
+            let (x, y, w, h) = self.bounds(self.last_content_w);
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            let action = if self.last_rendered_w != w || self.last_rendered_h != h {
+                RenderAction::FullRender
+            } else if self.last_rendered_x != x || self.last_rendered_y != y {
+                RenderAction::MoveOnly
+            } else {
+                RenderAction::Skip
+            };
+
+            match action {
+                RenderAction::Skip => return,
+                RenderAction::MoveOnly => {
+                    self.last_w = w;
+                    self.screen_rect = WinRect {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    };
+                    self.last_rendered_x = x;
+                    self.last_rendered_y = y;
+
+                    let mut pos = POINT { x, y };
+                    if self.child && self.taskbar != 0 {
+                        unsafe {
+                            ScreenToClient(self.taskbar as _, &mut pos);
+                        }
+                    }
+                    unsafe {
+                        SetWindowPos(
+                            self.hwnd as _,
+                            if self.child {
+                                std::ptr::null_mut()
+                            } else {
+                                HWND_TOPMOST
+                            },
+                            pos.x,
+                            pos.y,
+                            w,
+                            h,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    return;
+                }
+                RenderAction::FullRender => {}
+            }
+        }
+
+        let font_opt = font_norm.as_deref();
+        let pad_x_px = (pad_x as f64 * s) as f32;
+        let icon_size = (icon_sz_cfg as f64 * s).round() as f32;
+        let icon_gap = (gap as f64 * 0.7 * s) as f32;
+        let icon_block_w = if self.appearance.show_icon {
+            icon_size + icon_gap
+        } else {
+            0.0
+        };
+
+        if show_quota {
+            let snap_ref = self.snapshot.clone().unwrap();
+            let active = snap_ref.active_account.as_ref().unwrap();
+            let fh_pct = active.five_hour.as_ref().map(|w| w.percentage);
+            let wk_pct = active.weekly.as_ref().map(|w| w.percentage);
+            let is_stale = active.is_stale;
+
+            if style_norm == WIDGET_STYLE_BARS {
+                let label_sz = (11.0 * s * fs) as f32;
+                let pct_sz = (11.5 * s * fs) as f32;
+                let time_sz = (11.5 * s * fs) as f32;
+                let show_labels = self.appearance.show_bar_labels;
+                let show_pct = self.appearance.show_bar_percent;
+
+                let (label_w, label_to_bar_gap, bar_w, bar_h, bar_to_time_gap, pct_w, pct_to_time_gap, time_w) = {
+                    let mut r = self.renderer.borrow_mut();
+                    let lw = if show_labels {
+                        r.measure_text(font_opt, false, label_sz, "5h", None)
+                            .0
+                            .max(r.measure_text(font_opt, false, label_sz, "7d", None).0)
+                    } else {
+                        0.0
+                    };
+                    let l2b = if show_labels {
+                        (gap as f64 * 0.6 * s) as f32
+                    } else {
+                        0.0
+                    };
+                    let bw = (bar_w_cfg as f64 * s).round() as f32;
+                    let bh = (bar_h_cfg * s).round().max(3.0) as f32;
+                    let b2t = (gap as f64 * 0.7 * s) as f32;
+                    let pw = if show_pct {
+                        r.measure_text(font_opt, true, pct_sz, "100%", None).0
+                    } else {
+                        0.0
+                    };
+                    let p2t = if show_pct {
+                        (gap as f64 * 0.6 * s) as f32
+                    } else {
+                        0.0
+                    };
+                    let tw_max = r
+                        .measure_text(font_opt, false, time_sz, "6d23h", None)
+                        .0
+                        .max(r.measure_text(font_opt, false, time_sz, &t5, None).0)
+                        .max(r.measure_text(font_opt, false, time_sz, &tw, None).0);
+                    (lw, l2b, bw, bh, b2t, pw, p2t, tw_max)
+                };
+
+                let content_w = (pad_x_px * 2.0
+                    + icon_block_w
+                    + label_w
+                    + label_to_bar_gap
+                    + bar_w
+                    + bar_to_time_gap
+                    + pct_w
+                    + pct_to_time_gap
+                    + time_w)
+                    .ceil() as i32;
+                let (x, y, w, h) = self.bounds(content_w);
+                if w <= 0 || h <= 0 {
+                    return;
+                }
+                self.last_w = w;
+                self.screen_rect = WinRect {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                };
+
+                let draw_ctx_bar = self.appearance.show_context_bar
+                    && self
+                        .session_context
+                        .as_ref()
+                        .map(|c| c.context_tokens > 0)
+                        .unwrap_or(false);
+                let ctx_fill = self
+                    .session_context
+                    .as_ref()
+                    .map(|c| c.fill_percent)
+                    .unwrap_or(0.0);
+                let hover = self.hover;
+                let color_levels = self.appearance.color_levels;
+                let show_icon = self.appearance.show_icon;
+
+                let res = self.renderer.borrow_mut().render_and_commit(
+                    self.hwnd,
+                    self.taskbar,
+                    self.child,
+                    x,
+                    y,
+                    w,
+                    h,
+                    |ctx| {
+                        draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
+                        if show_icon {
+                            let ctx_reserve = if draw_ctx_bar {
+                                (5.0 * s).max(4.5) as f32
+                            } else {
+                                0.0
+                            };
+                            let icon_y = (((h as f32 - ctx_reserve) - icon_size) / 2.0).round();
+                            ctx.draw_antigravity_icon(pad_x_px, icon_y, icon_size, fg);
+                        }
+
+                        let mid1 = h as f32 * if draw_ctx_bar { 0.27 } else { 0.30 };
+                        let mid2 = h as f32 * if draw_ctx_bar { 0.65 } else { 0.72 };
+                        let label_x = (pad_x_px + icon_block_w).round();
+                        let bar_x = (label_x + label_w + label_to_bar_gap).round();
+                        let pct_x = (bar_x + bar_w + bar_to_time_gap).round();
+                        let time_x = (pct_x + pct_w + pct_to_time_gap).round();
+
+                        draw_quota_bar_row(
+                            ctx,
+                            font_opt,
+                            label_x,
+                            bar_x,
+                            bar_w,
+                            bar_h,
+                            pct_x,
+                            pct_w,
+                            time_x,
+                            time_w,
+                            mid1,
+                            label_sz,
+                            pct_sz,
+                            time_sz,
+                            light,
+                            color_levels,
+                            show_labels,
+                            show_pct,
+                            &align_norm,
+                            fg,
+                            secondary,
+                            muted,
+                            "5h",
+                            fh_pct,
+                            &t5,
+                            is_stale,
+                        );
+                        draw_quota_bar_row(
+                            ctx,
+                            font_opt,
+                            label_x,
+                            bar_x,
+                            bar_w,
+                            bar_h,
+                            pct_x,
+                            pct_w,
+                            time_x,
+                            time_w,
+                            mid2,
+                            label_sz,
+                            pct_sz,
+                            time_sz,
+                            light,
+                            color_levels,
+                            show_labels,
+                            show_pct,
+                            &align_norm,
+                            fg,
+                            secondary,
+                            muted,
+                            "7d",
+                            wk_pct,
+                            &tw,
+                            is_stale,
+                        );
+
+                        if draw_ctx_bar {
+                            draw_context_progress_bar(
+                                ctx,
+                                s as f32,
+                                light,
+                                color_levels,
+                                w as f32,
+                                h as f32,
+                                pad_x_px,
+                                ctx_fill,
+                            );
+                        }
+                        Ok(())
+                    },
+                );
+                if res.is_ok() {
+                    self.record_rendered(state_key, content_w, x, y, w, h);
+                }
+            } else {
+                // Classic two-column quota
+                let col_gap = (gap as f64 * s) as f32;
+                let sep_w = (s.round()).max(1.0) as f32;
+                let pct_sz = (15.0 * s * fs) as f32;
+                let time_sz = (12.0 * s * fs) as f32;
+
+                let (col1_w, col2_w) = {
+                    let mut r = self.renderer.borrow_mut();
+                    let pct_res = r.measure_text(font_opt, true, pct_sz, "100%", None).0;
+                    let c1 = pct_res
+                        .max(r.measure_text(font_opt, false, time_sz, "23h59m", None).0)
+                        .max(r.measure_text(font_opt, false, time_sz, &t5, None).0);
+                    let c2 = pct_res
+                        .max(r.measure_text(font_opt, false, time_sz, "6d23h", None).0)
+                        .max(r.measure_text(font_opt, false, time_sz, &tw, None).0);
+                    (c1, c2)
+                };
+
+                let content_w = (pad_x_px * 2.0
+                    + icon_block_w
+                    + col1_w
+                    + col_gap
+                    + sep_w
+                    + col_gap
+                    + col2_w)
+                    .ceil() as i32;
+                let (x, y, w, h) = self.bounds(content_w);
+                if w <= 0 || h <= 0 {
+                    return;
+                }
+                self.last_w = w;
+                self.screen_rect = WinRect {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                };
+
+                let draw_ctx_bar = self.appearance.show_context_bar
+                    && self
+                        .session_context
+                        .as_ref()
+                        .map(|c| c.context_tokens > 0)
+                        .unwrap_or(false);
+                let ctx_fill = self
+                    .session_context
+                    .as_ref()
+                    .map(|c| c.fill_percent)
+                    .unwrap_or(0.0);
+                let hover = self.hover;
+                let color_levels = self.appearance.color_levels;
+                let show_icon = self.appearance.show_icon;
+
+                let res = self.renderer.borrow_mut().render_and_commit(
+                    self.hwnd,
+                    self.taskbar,
+                    self.child,
+                    x,
+                    y,
+                    w,
+                    h,
+                    |ctx| {
+                        draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
+                        if show_icon {
+                            let ctx_reserve = if draw_ctx_bar {
+                                (5.0 * s).max(4.5) as f32
+                            } else {
+                                0.0
+                            };
+                            let icon_y = (((h as f32 - ctx_reserve) - icon_size) / 2.0).round();
+                            ctx.draw_antigravity_icon(pad_x_px, icon_y, icon_size, fg);
+                        }
+
+                        let mid1 = h as f32 * if draw_ctx_bar { 0.27 } else { 0.30 };
+                        let mid2 = h as f32 * if draw_ctx_bar { 0.67 } else { 0.74 };
+                        let col1_x = pad_x_px + icon_block_w;
+                        draw_column_block(
+                            ctx,
+                            font_opt,
+                            col1_x,
+                            col1_w,
+                            mid1,
+                            mid2,
+                            pct_sz,
+                            time_sz,
+                            color_levels,
+                            light,
+                            fg,
+                            secondary,
+                            muted,
+                            fh_pct,
+                            &t5,
+                            is_stale,
+                        );
+
+                        let sep_x = (col1_x + col1_w + col_gap).round();
+                        let sep_color = Rgba::rgba(
+                            if light { 45 } else { 55 },
+                            secondary.r,
+                            secondary.g,
+                            secondary.b,
+                        );
+                        let sep_top =
+                            (h as f32 * if draw_ctx_bar { 0.19 } else { 0.23 }).round();
+                        let sep_h =
+                            (h as f32 * if draw_ctx_bar { 0.50 } else { 0.54 }).round();
+                        ctx.fill_rect(sep_x, sep_top, sep_w, sep_h, sep_color);
+
+                        let col2_x = sep_x + sep_w + col_gap;
+                        draw_column_block(
+                            ctx,
+                            font_opt,
+                            col2_x,
+                            col2_w,
+                            mid1,
+                            mid2,
+                            pct_sz,
+                            time_sz,
+                            color_levels,
+                            light,
+                            fg,
+                            secondary,
+                            muted,
+                            wk_pct,
+                            &tw,
+                            is_stale,
+                        );
+
+                        if draw_ctx_bar {
+                            draw_context_progress_bar(
+                                ctx,
+                                s as f32,
+                                light,
+                                color_levels,
+                                w as f32,
+                                h as f32,
+                                pad_x_px,
+                                ctx_fill,
+                            );
+                        }
+                        Ok(())
+                    },
+                );
+                if res.is_ok() {
+                    self.record_rendered(state_key, content_w, x, y, w, h);
+                }
+            }
+        } else {
+            let title_sz = (13.0 * s * fs) as f32;
+            let sub_sz = (11.5 * s * fs) as f32;
+            let (w1, w2) = {
+                let mut r = self.renderer.borrow_mut();
+                (
+                    r.measure_text(font_opt, true, title_sz, &offline_title, None).0,
+                    r.measure_text(font_opt, false, sub_sz, &offline_sub, None).0,
+                )
+            };
+            let content_w = ((pad_x_px * 2.0 + icon_block_w + w1.max(w2)).ceil() as i32)
+                .max(((92.0 * s) + icon_block_w as f64).ceil() as i32);
+            let (x, y, w, h) = self.bounds(content_w);
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            self.last_w = w;
+            self.screen_rect = WinRect {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+
+            let hover = self.hover;
+            let show_icon = self.appearance.show_icon;
+            let res = self.renderer.borrow_mut().render_and_commit(
+                self.hwnd,
+                self.taskbar,
+                self.child,
+                x,
+                y,
+                w,
+                h,
+                |ctx| {
+                    draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
+                    if show_icon {
+                        let icon_y = ((h as f32 - icon_size) / 2.0).round();
+                        ctx.draw_antigravity_icon(pad_x_px, icon_y, icon_size, fg);
+                    }
+                    let mid1 = h as f32 * 0.30;
+                    let mid2 = h as f32 * 0.72;
+                    let area_left = pad_x_px + icon_block_w;
+                    let area_w = (w as f32 - area_left - pad_x_px).max(1.0);
+                    let (t1_w, t1_h) =
+                        ctx.measure(font_opt, true, title_sz, &offline_title, Some(area_w));
+                    let (t2_w, t2_h) =
+                        ctx.measure(font_opt, false, sub_sz, &offline_sub, Some(area_w));
+                    ctx.draw_text(
+                        font_opt,
+                        true,
+                        title_sz,
+                        &offline_title,
+                        (area_left + (area_w - t1_w) / 2.0).round(),
+                        (mid1 - t1_h / 2.0).round(),
+                        fg,
+                        Some(area_w),
+                    );
+                    ctx.draw_text(
+                        font_opt,
+                        false,
+                        sub_sz,
+                        &offline_sub,
+                        (area_left + (area_w - t2_w) / 2.0).round(),
+                        (mid2 - t2_h / 2.0).round(),
+                        offline_sub_color,
+                        Some(area_w),
+                    );
+                    Ok(())
+                },
+            );
+            if res.is_ok() {
+                self.record_rendered(state_key, content_w, x, y, w, h);
+            }
+        }
+    }
+
+    fn record_rendered(
+        &mut self,
+        state_key: RenderStateKey,
+        content_w: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
+        self.last_render_state = Some(state_key);
+        self.last_content_w = content_w;
+        self.last_rendered_x = x;
+        self.last_rendered_y = y;
+        self.last_rendered_w = w;
+        self.last_rendered_h = h;
+    }
+
+    fn press(&mut self) {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        self.press_x = pt.x;
+        self.press_offset = self.offset;
+        self.pressed = true;
+    }
+
+    fn drag(&mut self) {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        let dx = pt.x - self.press_x;
+        if !self.dragging {
+            let threshold = unsafe { GetSystemMetrics(SM_CXDRAG) };
+            if self.appearance.pinned || dx.abs() < threshold {
+                return;
+            }
+            self.dragging = true;
+            unsafe {
+                SetCapture(self.hwnd as _);
+            }
+            if self.hover {
+                self.hover = false;
+                let dev = self.device_name.clone();
+                PENDING_EVENTS.with(|q| {
+                    q.borrow_mut()
+                        .push(WidgetEvent::HoverLeft { device_name: dev })
+                });
+            }
+        }
+
+        unsafe {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+        }
+        let s = self.scale();
+        let max_off = (((self.tray_left - self.last_w - self.bar_left) as f64) / s) as i32;
+        self.offset = ((self.press_offset as f64 - dx as f64 / s).round() as i32)
+            .clamp(0, max_off.max(0));
+        self.render();
+    }
+
+    fn release(&mut self, click: bool) {
+        let moved = self.dragging;
+        self.pressed = false;
+        self.dragging = false;
+        if unsafe { GetCapture() } == self.hwnd as _ {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        let still_inside =
+            unsafe { GetCursorPos(&mut pt) } != 0 && self.screen_rect.contains(pt.x, pt.y);
+        self.hover = still_inside;
+        if still_inside && self.hwnd != 0 {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd as _,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                TrackMouseEvent(&mut tme);
+            }
+        }
+
+        self.render();
+        if moved {
+            let ev = WidgetEvent::Moved {
+                device_name: self.device_name.clone(),
+                is_primary: self.is_primary,
+                offset: self.offset,
+            };
+            PENDING_EVENTS.with(|q| q.borrow_mut().push(ev));
+        } else if click {
+            PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::Clicked));
+        }
+    }
+}
+
+fn draw_frame_background(ctx: &DrawCtx<'_>, s: f32, light: bool, hover: bool, w: f32, h: f32) {
+    ctx.fill_rect(0.0, 0.0, w, h, Rgba::rgba(1, 0, 0, 0));
+    if hover {
+        let bg = if light {
+            Rgba::rgba(28, 0, 0, 0)
+        } else {
+            Rgba::rgba(30, 255, 255, 255)
+        };
+        ctx.fill_rounded_rect(1.0, 3.0 * s, w - 2.0, h - 6.0 * s, 5.0 * s, bg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_column_block(
+    ctx: &mut DrawCtx<'_>,
+    font_opt: Option<&str>,
+    col_x: f32,
+    col_w: f32,
+    mid1: f32,
+    mid2: f32,
+    pct_size: f32,
+    time_size: f32,
+    color_levels: bool,
+    light: bool,
+    fg: Rgba,
+    secondary: Rgba,
+    muted: Rgba,
+    percentage: Option<i32>,
+    reset_text: &str,
+    is_stale: bool,
+) {
+    let mut pct_color = percent_color(percentage, color_levels, light, fg, muted);
+    let mut time_color = secondary;
+    if is_stale {
+        pct_color.a = 190;
+        time_color.a = 190;
+    }
+
+    let pct_str = percentage
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let (pw, ph) = ctx.measure(font_opt, true, pct_size, &pct_str, None);
+    let top_x = (col_x + (col_w - pw) / 2.0).round();
+    ctx.draw_text(
+        font_opt,
+        true,
+        pct_size,
+        &pct_str,
+        top_x,
+        (mid1 - ph / 2.0).round(),
+        pct_color,
+        None,
+    );
+
+    let (tw, th) = ctx.measure(font_opt, false, time_size, reset_text, None);
+    let bot_x = (col_x + (col_w - tw) / 2.0).round();
+    ctx.draw_text(
+        font_opt,
+        false,
+        time_size,
+        reset_text,
+        bot_x,
+        (mid2 - th / 2.0).round(),
+        time_color,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quota_bar_row(
+    ctx: &mut DrawCtx<'_>,
+    font_opt: Option<&str>,
+    label_x: f32,
+    bar_x: f32,
+    bar_w: f32,
+    bar_h: f32,
+    pct_x: f32,
+    pct_w: f32,
+    time_x: f32,
+    time_w: f32,
+    mid_y: f32,
+    label_size: f32,
+    pct_size: f32,
+    time_size: f32,
+    light: bool,
+    color_levels: bool,
+    show_labels: bool,
+    show_percent: bool,
+    time_align: &str,
+    fg: Rgba,
+    secondary: Rgba,
+    muted: Rgba,
+    label: &str,
+    percentage: Option<i32>,
+    reset_text: &str,
+    is_stale: bool,
+) {
+    let mut label_color = muted;
+    let mut time_color = secondary;
+    if is_stale {
+        label_color.a = 190;
+        time_color.a = 190;
+    }
+
+    if show_labels {
+        let (_, lh) = ctx.measure(font_opt, false, label_size, label, None);
+        ctx.draw_text(
+            font_opt,
+            false,
+            label_size,
+            label,
+            label_x,
+            (mid_y - lh / 2.0).round(),
+            label_color,
+            None,
+        );
+    }
+
+    let bar_y = (mid_y - bar_h / 2.0).round();
+    let radius = bar_h / 2.0;
+    let track = if light {
+        Rgba::rgba(46, 0, 0, 0)
+    } else {
+        Rgba::rgba(55, 255, 255, 255)
+    };
+    ctx.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, radius, track);
+
+    if let Some(p) = percentage {
+        if p > 0 {
+            let fill_w = (bar_w * (p as f32 / 100.0)).clamp(bar_h, bar_w);
+            let mut fill_color = quota_bar_color(percentage, color_levels, light);
+            if is_stale {
+                fill_color.a = 190;
+            }
+            ctx.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, radius, fill_color);
+        }
+    }
+
+    if show_percent {
+        let mut pct_color = percent_color(percentage, color_levels, light, fg, muted);
+        if is_stale {
+            pct_color.a = 190;
+        }
+        let pct_str = percentage
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let (pw, ph) = ctx.measure(font_opt, true, pct_size, &pct_str, None);
+        let draw_x = (pct_x + pct_w - pw).round();
+        ctx.draw_text(
+            font_opt,
+            true,
+            pct_size,
+            &pct_str,
+            draw_x,
+            (mid_y - ph / 2.0).round(),
+            pct_color,
+            None,
+        );
+    }
+
+    let (tw, th) = ctx.measure(font_opt, false, time_size, reset_text, None);
+    let time_draw_x = match time_align {
+        BAR_TIME_ALIGN_CENTER => (time_x + (time_w - tw) / 2.0).round(),
+        BAR_TIME_ALIGN_RIGHT => (time_x + time_w - tw).round(),
+        _ => time_x,
+    };
+    ctx.draw_text(
+        font_opt,
+        false,
+        time_size,
+        reset_text,
+        time_draw_x,
+        (mid_y - th / 2.0).round(),
+        time_color,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_context_progress_bar(
+    ctx: &DrawCtx<'_>,
+    s: f32,
+    light: bool,
+    color_levels: bool,
+    w: f32,
+    h: f32,
+    pad_x: f32,
+    fill_percent: f64,
+) {
+    let bar_h = (2.5 * s).round().max(2.5);
+    let bar_x = pad_x.round();
+    let bar_w = (w - bar_x * 2.0).max(12.0);
+    let bar_y = (h - bar_h - (2.5 * s).max(2.0)).round();
+    let radius = bar_h / 2.0;
+
+    let track = if light {
+        Rgba::rgba(42, 0, 0, 0)
+    } else {
+        Rgba::rgba(46, 255, 255, 255)
+    };
+    ctx.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, radius, track);
+
+    let pct = fill_percent.clamp(0.0, 100.0) as f32;
+    let fill_w = (bar_w * (pct / 100.0)).clamp(bar_h, bar_w);
+    let fill_color = context_bar_color(pct as f64, color_levels, light);
+    ctx.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, radius, fill_color);
+}
+
+fn percent_color(
+    percentage: Option<i32>,
+    color_levels: bool,
+    light: bool,
+    fg: Rgba,
+    muted: Rgba,
+) -> Rgba {
+    let Some(p) = percentage else {
+        return muted;
+    };
+    if !color_levels {
+        return fg;
+    }
+    if p >= 50 {
+        fg
+    } else if p >= 20 {
+        if light {
+            Rgba::rgb(0xB4, 0x53, 0x09)
+        } else {
+            Rgba::rgb(0xFD, 0xE0, 0x47)
+        }
+    } else if light {
+        Rgba::rgb(0xDC, 0x26, 0x26)
+    } else {
+        Rgba::rgb(0xFB, 0x71, 0x85)
+    }
+}
+
+fn quota_bar_color(percentage: Option<i32>, color_levels: bool, light: bool) -> Rgba {
+    if !color_levels {
+        return if light {
+            Rgba::rgb(0x3B, 0x82, 0xF6)
+        } else {
+            Rgba::rgb(0x6E, 0x8B, 0xFF)
+        };
+    }
+    match percentage {
+        None => {
+            if light {
+                Rgba::rgb(0xDC, 0x26, 0x26)
+            } else {
+                Rgba::rgb(0xF8, 0x51, 0x49)
+            }
+        }
+        Some(p) if p < 20 => {
+            if light {
+                Rgba::rgb(0xDC, 0x26, 0x26)
+            } else {
+                Rgba::rgb(0xF8, 0x51, 0x49)
+            }
+        }
+        Some(p) if p >= 50 => {
+            if light {
+                Rgba::rgb(0x16, 0xA3, 0x4A)
+            } else {
+                Rgba::rgb(0x22, 0xC5, 0x5E)
+            }
+        }
+        _ => {
+            if light {
+                Rgba::rgb(0xD9, 0x77, 0x06)
+            } else {
+                Rgba::rgb(0xFA, 0xCC, 0x15)
+            }
+        }
+    }
+}
+
+fn context_bar_color(fill_percent: f64, color_levels: bool, light: bool) -> Rgba {
+    if !color_levels {
+        return if light {
+            Rgba::rgb(0x3B, 0x82, 0xF6)
+        } else {
+            Rgba::rgb(0x6E, 0x8B, 0xFF)
+        };
+    }
+    if fill_percent >= 80.0 {
+        if light {
+            Rgba::rgb(0xDC, 0x26, 0x26)
+        } else {
+            Rgba::rgb(0xFB, 0x71, 0x85)
+        }
+    } else if fill_percent >= 50.0 {
+        if light {
+            Rgba::rgb(0xB4, 0x53, 0x09)
+        } else {
+            Rgba::rgb(0xFD, 0xE0, 0x47)
+        }
+    } else if light {
+        Rgba::rgb(0x02, 0x84, 0xC7)
+    } else {
+        Rgba::rgb(0x38, 0xBD, 0xF8)
+    }
+}
+
+fn offline_lines(
+    snap: Option<&OverlaySnapshot>,
+    light: bool,
+    secondary: Rgba,
+    muted: Rgba,
+) -> (String, String, Rgba) {
+    let warn = if light {
+        Rgba::rgb(0xB4, 0x53, 0x09)
+    } else {
+        Rgba::rgb(0xFD, 0xE0, 0x47)
+    };
+    let err = if light {
+        Rgba::rgb(0xDC, 0x26, 0x26)
+    } else {
+        Rgba::rgb(0xFB, 0x71, 0x85)
+    };
+
+    let Some(snap) = snap else {
+        return ("Antigravity".into(), "starting…".into(), warn);
+    };
+
+    match snap.state {
+        ConnectionState::Connecting => ("Antigravity".into(), "connecting…".into(), warn),
+        ConnectionState::IncompatibleVersion => ("Antigravity".into(), "update req.".into(), err),
+        ConnectionState::Unauthorized => ("Antigravity".into(), "auth error".into(), err),
+        ConnectionState::Error => ("Antigravity".into(), "API error".into(), err),
+        ConnectionState::Connected if snap.active_account.is_none() => {
+            ("Antigravity".into(), "no accounts".into(), secondary)
+        }
+        _ => ("Antigravity".into(), "offline".into(), muted),
+    }
+}
+
+fn ensure_class_registered() {
+    if CLASS_REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let cls = to_wide(CLASS_NAME);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    unsafe {
+        RegisterClassExW(&wc);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    h: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let hwnd_val = h as isize;
+    let instance = WIDGET_INSTANCES.with(|map| map.borrow().get(&hwnd_val).cloned());
+
+    if let Some(rc) = instance {
+        match msg {
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_LBUTTONDOWN => {
+                rc.borrow_mut().press();
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                let mut inner = rc.borrow_mut();
+                if inner.pressed {
+                    inner.drag();
+                    return 0;
+                }
+                if !inner.hover {
+                    inner.hover = true;
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    inner.render();
+                    let dev = inner.device_name.clone();
+                    PENDING_EVENTS.with(|q| {
+                        q.borrow_mut()
+                            .push(WidgetEvent::HoverEntered { device_name: dev })
+                    });
+                }
+            }
+            WM_LBUTTONUP => {
+                let mut inner = rc.borrow_mut();
+                if inner.pressed {
+                    inner.release(true);
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                let mut inner = rc.borrow_mut();
+                if inner.dragging && l != hwnd_val {
+                    inner.release(false);
+                }
+            }
+            WM_MOUSELEAVE => {
+                let mut inner = rc.borrow_mut();
+                if !inner.pressed {
+                    inner.hover = false;
+                    inner.render();
+                    let dev = inner.device_name.clone();
+                    PENDING_EVENTS.with(|q| {
+                        q.borrow_mut()
+                            .push(WidgetEvent::HoverLeft { device_name: dev })
+                    });
+                }
+            }
+            WM_RBUTTONDOWN => {
+                let mut inner = rc.borrow_mut();
+                if inner.hover {
+                    inner.hover = false;
+                    inner.render();
+                }
+                PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::RightMouseDown));
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::RightClicked));
+                return 0;
+            }
+            _ => {}
+        }
+    }
+
+    DefWindowProcW(h, msg, w, l)
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+const _: fn(&OverlayConfig) = |c| {
+    let _ = config::OverlayConfig::normalize_widget_style(Some(&c.widget_style));
+};

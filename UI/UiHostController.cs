@@ -1,0 +1,424 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Threading;
+using CockpitOverlay.Core;
+using CockpitOverlay.Native;
+
+namespace CockpitOverlay.UI;
+
+/// <summary>
+/// Coordinates on-demand WPF UI windows (<c>--ui-host</c>) driven by the resident Rust host
+/// over a local Named Pipe, exiting when windows close or the popup idles out.
+/// </summary>
+public sealed class UiHostController : IDisposable
+{
+    private readonly Application app;
+    private readonly UiHostOptions options;
+    private readonly TokenUsageScanner tokenScanner = new();
+    private readonly DispatcherTimer idleExitTimer;
+    private readonly DispatcherTimer configSaveTimer;
+    private readonly CancellationTokenSource cts = new();
+
+    private OverlayConfig config = new();
+    private UiHostPipeClient? pipeClient;
+
+    private QuotaPopupWindow? popup;
+    private WidgetAppearanceWindow? appearanceWindow;
+    private TokenUsageWindow? tokenWindow;
+
+    private OverlaySnapshot cachedSnapshot = new(
+        ConnectionState.Disconnected,
+        null,
+        null,
+        null,
+        null,
+        Array.Empty<AccountQuotaState>());
+    private bool cachedRefreshing;
+    private string? cachedSwitchingAccountId;
+    private string? cachedErrorMessage;
+    private bool cachedColorLevels = true;
+    private bool cachedShowContextBar = true;
+    private ActiveSessionContext? cachedSessionContext;
+
+    private bool configDirty;
+    private int shutdownStarted;
+    private int disposed;
+
+    public UiHostController(Application app, UiHostOptions options)
+    {
+        this.app = app;
+        this.options = options;
+
+        configSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        configSaveTimer.Tick += (_, _) => FlushConfigSave();
+
+        idleExitTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(Math.Max(1, options.IdleExitSeconds)),
+        };
+        idleExitTimer.Tick += (_, _) =>
+        {
+            idleExitTimer.Stop();
+            if (!HasVisibleWindow())
+                Shutdown();
+        };
+    }
+
+    public void Start()
+    {
+        config = OverlayConfig.Load(options.ConfigPath);
+        cachedColorLevels = config.ColorLevels;
+        cachedShowContextBar = config.ContextBar;
+
+        app.DispatcherUnhandledException += (_, ex) =>
+        {
+            ex.Handled = true;
+            Shutdown();
+        };
+
+        pipeClient = new UiHostPipeClient(options.PipeName);
+        pipeClient.MessageReceived += msg => app.Dispatcher.BeginInvoke(() => HandleHostMessage(msg));
+        pipeClient.Disconnected += () => app.Dispatcher.BeginInvoke(Shutdown);
+
+        _ = ConnectPipeAsync();
+
+        switch (options.Mode)
+        {
+            case "dashboard":
+                OpenDashboard();
+                break;
+            case "appearance":
+                OpenAppearance(options.InitialAnchor);
+                break;
+            default:
+                ShowPopup(options.InitialAnchor);
+                break;
+        }
+    }
+
+    private async Task ConnectPipeAsync()
+    {
+        var client = pipeClient;
+        if (client is null)
+            return;
+
+        if (await client.ConnectAsync(3000, cts.Token).ConfigureAwait(false))
+        {
+            await client.SendAsync(new UiToHostMessage
+            {
+                Type = "hello",
+                Mode = options.Mode,
+            }, cts.Token).ConfigureAwait(false);
+        }
+        else if (Volatile.Read(ref disposed) == 0)
+        {
+            _ = app.Dispatcher.BeginInvoke(Shutdown);
+        }
+    }
+
+    private void SendToHost(UiToHostMessage message)
+    {
+        var client = pipeClient;
+        if (client is null || Volatile.Read(ref disposed) != 0)
+            return;
+
+        _ = client.SendAsync(message, cts.Token);
+    }
+
+    private void HandleHostMessage(HostToUiMessage msg)
+    {
+        if (Volatile.Read(ref shutdownStarted) != 0)
+            return;
+
+        switch (msg.Type)
+        {
+            case "state":
+                ApplyStateFromMessage(msg);
+                RefreshVisiblePopup();
+                break;
+            case "show_popup":
+                ApplyStateFromMessage(msg);
+                ShowPopup(msg.Anchor);
+                break;
+            case "hide_popup":
+                HidePopup();
+                break;
+            case "show_dashboard":
+                OpenDashboard();
+                break;
+            case "show_appearance":
+                OpenAppearance(msg.Anchor);
+                break;
+            case "shutdown":
+                Shutdown();
+                break;
+        }
+    }
+
+    private void ApplyStateFromMessage(HostToUiMessage msg)
+    {
+        if (msg.Snapshot is not null)
+            cachedSnapshot = msg.Snapshot;
+        if (msg.IsRefreshing.HasValue)
+            cachedRefreshing = msg.IsRefreshing.Value;
+        if (msg.SwitchingAccountId is not null || msg.Snapshot is not null)
+            cachedSwitchingAccountId = msg.SwitchingAccountId;
+        if (msg.LastErrorMessage is not null || msg.Snapshot is not null)
+            cachedErrorMessage = msg.LastErrorMessage;
+        if (msg.ColorLevels.HasValue)
+            cachedColorLevels = msg.ColorLevels.Value;
+        if (msg.ShowContextBar.HasValue)
+            cachedShowContextBar = msg.ShowContextBar.Value;
+        if (msg.SessionContext is not null || msg.Snapshot is not null)
+            cachedSessionContext = msg.SessionContext;
+    }
+
+    private void RefreshVisiblePopup()
+    {
+        if (popup is { IsVisible: true })
+        {
+            popup.UpdateView(
+                cachedSnapshot,
+                cachedRefreshing,
+                cachedSwitchingAccountId,
+                cachedErrorMessage,
+                cachedColorLevels,
+                cachedSessionContext,
+                cachedShowContextBar);
+        }
+    }
+
+    private void ShowPopup(AnchorRectDto? anchor)
+    {
+        idleExitTimer.Stop();
+
+        var p = EnsurePopup();
+        p.UpdateView(
+            cachedSnapshot,
+            cachedRefreshing,
+            cachedSwitchingAccountId,
+            cachedErrorMessage,
+            cachedColorLevels,
+            cachedSessionContext,
+            cachedShowContextBar);
+
+        var (anchorRect, anchorScale) = ResolveAnchor(anchor ?? options.InitialAnchor);
+        p.PositionAbove(anchorRect, anchorScale);
+
+        if (!p.IsVisible)
+        {
+            p.Show();
+            p.PositionAbove(anchorRect, anchorScale);
+        }
+
+        SendToHost(new UiToHostMessage { Type = "popup_visibility", Visible = true });
+    }
+
+    private QuotaPopupWindow EnsurePopup()
+    {
+        if (popup is not null)
+            return popup;
+
+        var created = new QuotaPopupWindow();
+        created.RefreshRequested += () => SendToHost(new UiToHostMessage { Type = "refresh" });
+        created.SwitchAccountRequested += id => SendToHost(new UiToHostMessage { Type = "switch_account", AccountId = id });
+        created.OpenTokenUsageRequested += () =>
+        {
+            SendToHost(new UiToHostMessage { Type = "open_dashboard" });
+            HidePopup();
+            OpenDashboard();
+        };
+        created.MouseEnter += (_, _) => SendToHost(new UiToHostMessage { Type = "popup_hover", Inside = true });
+        created.MouseLeave += (_, _) => SendToHost(new UiToHostMessage { Type = "popup_hover", Inside = false });
+        popup = created;
+        return created;
+    }
+
+    private void HidePopup()
+    {
+        if (popup is { IsVisible: true })
+        {
+            popup.Hide();
+            SendToHost(new UiToHostMessage { Type = "popup_visibility", Visible = false });
+        }
+        CheckExitOrIdle();
+    }
+
+    private void OpenDashboard()
+    {
+        idleExitTimer.Stop();
+
+        if (tokenWindow is not null)
+        {
+            if (tokenWindow.WindowState == WindowState.Minimized)
+                tokenWindow.WindowState = WindowState.Normal;
+            BringWindowToFront(tokenWindow);
+            _ = tokenWindow.RunScanAsync(forceRescan: false);
+            return;
+        }
+
+        config = OverlayConfig.Load(options.ConfigPath);
+        tokenWindow = new TokenUsageWindow(
+            tokenScanner,
+            () => config.AntigravityDataDir,
+            () => config.AntigravityCliDataDir,
+            config.DashboardZoom);
+        tokenWindow.ZoomChanged += z =>
+        {
+            config.DashboardZoom = z;
+            config.Save(options.ConfigPath);
+        };
+        tokenWindow.Closed += (_, _) =>
+        {
+            tokenWindow = null;
+            tokenScanner.ReleaseMemoryCache();
+            CheckExitOrIdle();
+        };
+        tokenWindow.Show();
+        BringWindowToFront(tokenWindow);
+    }
+
+    private void OpenAppearance(AnchorRectDto? anchor)
+    {
+        idleExitTimer.Stop();
+        config = OverlayConfig.Load(options.ConfigPath);
+
+        if (appearanceWindow is not null)
+        {
+            appearanceWindow.LoadFromConfig(config);
+            if (appearanceWindow.WindowState == WindowState.Minimized)
+                appearanceWindow.WindowState = WindowState.Normal;
+            appearanceWindow.Topmost = true;
+            appearanceWindow.Activate();
+            appearanceWindow.Focus();
+            return;
+        }
+
+        var win = new WidgetAppearanceWindow();
+        win.LoadFromConfig(config);
+        win.SettingsChanged += () =>
+        {
+            win.ApplyToConfig(config);
+            config.Normalize();
+            ScheduleConfigSave();
+        };
+        win.ResetRequested += () =>
+        {
+            config.ResetWidgetAppearance();
+            win.LoadFromConfig(config);
+            configDirty = true;
+            FlushConfigSave();
+        };
+        win.Closed += (_, _) =>
+        {
+            FlushConfigSave();
+            appearanceWindow = null;
+            CheckExitOrIdle();
+        };
+
+        var (anchorRect, anchorScale) = ResolveAnchor(anchor ?? options.InitialAnchor);
+        appearanceWindow = win;
+        win.PositionAbove(anchorRect, anchorScale);
+        win.Show();
+        win.PositionAbove(anchorRect, anchorScale);
+        win.Topmost = true;
+        win.Activate();
+        win.Focus();
+    }
+
+    private void ScheduleConfigSave()
+    {
+        configDirty = true;
+        configSaveTimer.Stop();
+        configSaveTimer.Start();
+    }
+
+    private void FlushConfigSave()
+    {
+        configSaveTimer.Stop();
+        if (!configDirty)
+            return;
+
+        configDirty = false;
+        config.Save(options.ConfigPath);
+        SendToHost(new UiToHostMessage { Type = "config_changed" });
+    }
+
+    private bool HasVisibleWindow() =>
+        tokenWindow is not null
+        || appearanceWindow is not null
+        || popup is { IsVisible: true };
+
+    private void CheckExitOrIdle()
+    {
+        if (HasVisibleWindow())
+        {
+            idleExitTimer.Stop();
+            return;
+        }
+
+        if (popup is null || options.IdleExitSeconds <= 0)
+        {
+            Shutdown();
+            return;
+        }
+
+        idleExitTimer.Stop();
+        idleExitTimer.Start();
+    }
+
+    private static (Win32.RECT Rect, double Scale) ResolveAnchor(AnchorRectDto? anchor)
+    {
+        if (anchor is not null)
+            return (anchor.ToWin32Rect(), anchor.Scale > 0 ? anchor.Scale : 1.0);
+
+        Win32.GetCursorPos(out var pt);
+        return (
+            new Win32.RECT { Left = pt.X - 10, Top = pt.Y - 10, Right = pt.X + 10, Bottom = pt.Y + 10 },
+            1.0);
+    }
+
+    private static void BringWindowToFront(Window win)
+    {
+        win.Topmost = true;
+        win.Activate();
+        win.Topmost = false;
+        win.Focus();
+    }
+
+    private void Shutdown()
+    {
+        if (Interlocked.Exchange(ref shutdownStarted, 1) != 0)
+            return;
+
+        idleExitTimer.Stop();
+        FlushConfigSave();
+        Dispose();
+        app.Shutdown();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+            return;
+
+        configSaveTimer.Stop();
+        idleExitTimer.Stop();
+
+        try { tokenWindow?.Close(); } catch { }
+        tokenWindow = null;
+        try { appearanceWindow?.Close(); } catch { }
+        appearanceWindow = null;
+        try { popup?.Close(); } catch { }
+        popup = null;
+
+        tokenScanner.ReleaseMemoryCache();
+
+        try { cts.Cancel(); } catch { }
+        pipeClient?.Dispose();
+        pipeClient = null;
+        try { cts.Dispose(); } catch { }
+    }
+}

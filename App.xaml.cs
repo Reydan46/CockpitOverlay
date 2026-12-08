@@ -33,6 +33,7 @@ public partial class App : Application
     private TokenUsageWindow? tokenWindow;
     private readonly TokenUsageScanner tokenScanner = new();
     private TrayIcon? tray;
+    private UiHostController? uiHostController;
 
     private DispatcherTimer? openHoverTimer;
     private DispatcherTimer? closeHoverTimer;
@@ -46,6 +47,13 @@ public partial class App : Application
     {
         base.OnStartup(e);
         RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
+        if (UiHostOptions.TryParse(e.Args, out var uiHostOptions))
+        {
+            uiHostController = new UiHostController(this, uiHostOptions);
+            uiHostController.Start();
+            return;
+        }
 
         mutex = new Mutex(true, InstanceName, out bool isFirst);
         if (!isFirst)
@@ -647,6 +655,7 @@ public partial class App : Application
         monitor?.Dispose();
         wakeEvent?.Dispose();
         mutex?.Dispose();
+        uiHostController?.Dispose();
         base.OnExit(e);
     }
 }

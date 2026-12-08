@@ -146,28 +146,37 @@ function Resolve-DeployTargetDir() {
     throw "Не удалось автоматически определить папку установки CockpitOverlay (процесс не запущен из внешней папки, автозапуск не задан, .deploy-target отсутствует). Укажите путь один раз: -Deploy -DeployDir `"C:\путь\к\папке`""
 }
 
+function Resolve-CargoExe() {
+    $cmd = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $fallback = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+    if (Test-Path $fallback) { return $fallback }
+    throw "cargo.exe not found in PATH or $fallback"
+}
+
 function Stop-RunningCockpitOverlay() {
-    $procs = @(Get-Process CockpitOverlay -ErrorAction SilentlyContinue)
+    $procNames = @("CockpitOverlay", "CockpitOverlay.UI")
+    $procs = @(Get-Process -Name $procNames -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) {
         return $false
     }
 
-    Write-Host "-> Stopping running CockpitOverlay (PID: $($procs.Id -join ', '))..."
+    Write-Host "-> Stopping running CockpitOverlay processes (PID: $($procs.Id -join ', '))..."
     foreach ($p in $procs) {
         try { [void]$p.CloseMainWindow() } catch { }
     }
 
     $deadline = (Get-Date).AddMilliseconds(1800)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Get-Process CockpitOverlay -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Process -Name $procNames -ErrorAction SilentlyContinue)) {
             return $true
         }
         Start-Sleep -Milliseconds 120
     }
 
-    Get-Process CockpitOverlay -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name $procNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 25; $i++) {
-        if (-not (Get-Process CockpitOverlay -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Process -Name $procNames -ErrorAction SilentlyContinue)) {
             break
         }
         Start-Sleep -Milliseconds 120
@@ -220,8 +229,9 @@ if ($Deploy) {
 }
 
 # 2. Run unit tests unless skipped
+$cargoExe = Resolve-CargoExe
 if (-not $SkipTests) {
-    Write-Host "-> Running unit tests..."
+    Write-Host "-> Running .NET unit tests..."
     $testArgs = @("run", "--project", "$root\tests\CockpitOverlay.Tests\CockpitOverlay.Tests.csproj", "-c", "Release", "-nologo")
     if (-not [string]::IsNullOrWhiteSpace($ConfigFile)) {
         $testArgs += @("--configfile", $ConfigFile)
@@ -231,11 +241,22 @@ if (-not $SkipTests) {
     }
     & dotnet @testArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "Unit tests failed (exit code $LASTEXITCODE). Release aborted."
+        throw ".NET unit tests failed (exit code $LASTEXITCODE). Release aborted."
+    }
+
+    Write-Host "-> Running Rust unit tests..."
+    Push-Location (Join-Path $root "rust-host")
+    try {
+        & $cargoExe test
+        if ($LASTEXITCODE -ne 0) {
+            throw "Rust unit tests failed (exit code $LASTEXITCODE). Release aborted."
+        }
+    } finally {
+        Pop-Location
     }
 }
 
-# 3. Publish single-file Release executable
+# 3. Publish hybrid Release executables (Rust host + on-demand C# WPF UI helper)
 $publishRoot = Join-Path $root "publish"
 $stage = Join-Path $publishRoot "_stage_v$targetVersion"
 $artifactBase = "CockpitOverlay-v$targetVersion-win-x64"
@@ -243,7 +264,7 @@ $zipPath = Join-Path $publishRoot "$artifactBase.zip"
 $shaPath = "$zipPath.sha256"
 
 if (-not $Deploy) {
-    $pubProc = Get-Process CockpitOverlay -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$publishRoot*" }
+    $pubProc = Get-Process -Name @("CockpitOverlay", "CockpitOverlay.UI") -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$publishRoot*" }
     if ($pubProc) {
         throw "CockpitOverlay is currently running from $publishRoot. Close it first or run publish.ps1 -Deploy."
     }
@@ -253,7 +274,7 @@ if (Test-Path $stage) {
     Remove-Item -Recurse -Force $stage
 }
 
-Write-Host "-> Publishing single-file Release (win-x64)..."
+Write-Host "-> Publishing single-file WPF UI helper (win-x64)..."
 $publishArgs = @("$root\CockpitOverlay.csproj", "-c", "Release", "-o", $stage, "-nologo", "-v", "q")
 if (-not [string]::IsNullOrWhiteSpace($ConfigFile)) {
     $publishArgs += @("--configfile", $ConfigFile)
@@ -267,8 +288,31 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish exited with code $LASTEXITCODE"
 }
 
-# Keep only CockpitOverlay.exe (debug symbols are embedded) + normalized README.md
+# Keep only UI helper temporarily to embed inside the single Rust host binary
 Get-ChildItem $stage -Exclude CockpitOverlay.exe | Remove-Item -Recurse -Force
+$embeddedUiStage = Join-Path $stage "CockpitOverlay.UI.exe"
+Rename-Item -LiteralPath "$stage\CockpitOverlay.exe" -NewName "CockpitOverlay.UI.exe" -Force
+
+Write-Host "-> Building single-file Rust host with embedded icon & UI helper (release)..."
+Push-Location (Join-Path $root "rust-host")
+$prevEmbed = $env:COCKPIT_EMBED_UI_EXE
+try {
+    $env:COCKPIT_EMBED_UI_EXE = $embeddedUiStage
+    & $cargoExe build --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build --release exited with code $LASTEXITCODE"
+    }
+} finally {
+    $env:COCKPIT_EMBED_UI_EXE = $prevEmbed
+    Pop-Location
+}
+
+Remove-Item -LiteralPath $embeddedUiStage -Force
+$rustReleaseExe = Join-Path $root "rust-host\target\release\cockpit-overlay-host.exe"
+if (-not (Test-Path $rustReleaseExe)) {
+    throw "Rust release binary not found at $rustReleaseExe"
+}
+Copy-Item -LiteralPath $rustReleaseExe -Destination "$stage\CockpitOverlay.exe" -Force
 
 $readmeText = (Get-Content "$root\README.md" -Raw -Encoding UTF8) -replace "`r?`n", "`r`n"
 [IO.File]::WriteAllText("$stage\README.md", $readmeText, (New-Object Text.UTF8Encoding $false))
@@ -281,15 +325,19 @@ Compress-Archive -Path "$stage\*" -DestinationPath $zipPath
 $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText($shaPath, "$hash *$artifactBase.zip`r`n", (New-Object Text.UTF8Encoding $false))
 
-# If deploying, stop running instance BEFORE updating publish\CockpitOverlay.exe and target install folder
+# If deploying, stop running instance BEFORE updating publish\ and target install folder
 if ($Deploy) {
     [void](Stop-RunningCockpitOverlay)
 }
 
 $publishExe = Join-Path $publishRoot "CockpitOverlay.exe"
+$legacyPublishUiExe = Join-Path $publishRoot "CockpitOverlay.UI.exe"
 Copy-WithRetry "$stage\CockpitOverlay.exe" $publishExe
+if (Test-Path $legacyPublishUiExe) {
+    Remove-Item -LiteralPath $legacyPublishUiExe -Force -ErrorAction SilentlyContinue
+}
 
-$sizeKb = (Get-Item "$stage\CockpitOverlay.exe").Length / 1KB
+$hostSizeKb = (Get-Item "$stage\CockpitOverlay.exe").Length / 1KB
 Remove-Item -Recurse -Force $stage
 
 # 4. Deploy to user's installation directory if requested
@@ -303,7 +351,11 @@ if ($Deploy) {
     if (-not $targetDirFull.Equals($publishDirFull, [StringComparison]::OrdinalIgnoreCase)) {
         [IO.File]::WriteAllText($deployCachePath, "$targetDirFull`r`n", (New-Object Text.UTF8Encoding $false))
         $deployedExe = Join-Path $targetDirFull "CockpitOverlay.exe"
+        $legacyTargetUiExe = Join-Path $targetDirFull "CockpitOverlay.UI.exe"
         Copy-WithRetry $publishExe $deployedExe
+        if (Test-Path $legacyTargetUiExe) {
+            Remove-Item -LiteralPath $legacyTargetUiExe -Force -ErrorAction SilentlyContinue
+        }
     } else {
         $deployedExe = $publishExe
     }
@@ -321,4 +373,4 @@ if ($Tag) {
     Write-Host "-> Created git tag: v$targetVersion"
 }
 
-"Done: $zipPath (CockpitOverlay.exe {0:0} KB, sha256={1})" -f $sizeKb, $hash.Substring(0, 12)
+"Done: $zipPath (CockpitOverlay.exe {0:0} KB single-file, sha256={1})" -f $hostSizeKb, $hash.Substring(0, 12)
