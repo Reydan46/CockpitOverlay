@@ -342,6 +342,7 @@ public partial class App : Application
             return popup;
 
         var created = new QuotaPopupWindow();
+        created.SetBackdrop(config.PopupBlurMode, config.PopupOpacity);
         created.RefreshRequested += () =>
         {
             if (monitor is not null)
@@ -481,6 +482,7 @@ public partial class App : Application
             w.IconSize = config.WidgetIconSize;
         }
 
+        popup?.SetBackdrop(config.PopupBlurMode, config.PopupOpacity);
         RefreshViews();
     }
 

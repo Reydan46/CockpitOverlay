@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 using CockpitOverlay.Core;
 using CockpitOverlay.Native;
 
@@ -16,10 +19,30 @@ public partial class WidgetAppearanceWindow : Window
         public override string ToString() => Label;
     }
 
+    public const string TabWidget = "widget";
+    public const string TabLayout = "layout";
+    public const string TabGlass = "glass";
+
+    private static readonly Brush AcrylicBgBrush = Freeze(Color.FromArgb(0x01, 0x14, 0x17, 0x1E));
+    private static readonly Brush FallbackBgBrush = Freeze(Color.FromArgb(0xEB, 0x14, 0x17, 0x1E));
+
     private bool isUpdatingControls = true;
     private Win32.RECT lastAnchorRect;
     private double lastAnchorScale = 1.0;
     private bool hasAnchor;
+    private bool userDragged;
+
+    private string activeTab = TabWidget;
+    private bool? lastBarsVisible;
+    private bool? lastIconVisible;
+    private int tabAnimVersion;
+    private int barsWidgetAnimVersion;
+    private int barsLayoutAnimVersion;
+    private int iconSizeAnimVersion;
+
+    private string blurMode = OverlayConfig.PopupBlurAcrylic;
+    private int opacityPct = OverlayConfig.DefaultPopupOpacity;
+    private bool backdropApplied;
 
     public event Action? SettingsChanged;
     public event Action? ResetRequested;
@@ -37,9 +60,74 @@ public partial class WidgetAppearanceWindow : Window
         }
         SizeChanged += (_, _) =>
         {
-            if (IsVisible && hasAnchor)
+            if (IsVisible && hasAnchor && !userDragged)
                 ApplyPosition();
         };
+    }
+
+    internal string ActiveTab => activeTab;
+
+    internal bool AreBarsOptionsVisible => BarsStyleRadio.IsChecked == true;
+
+    internal bool IsIconSizeVisible => ShowIconCheck.IsChecked == true;
+
+    internal void SelectTab(string tabKey, bool animate = false)
+    {
+        string normalized = NormalizeTab(tabKey);
+        if (string.Equals(activeTab, normalized, StringComparison.Ordinal))
+            return;
+
+        bool prevUpdating = isUpdatingControls;
+        isUpdatingControls = true;
+        try
+        {
+            WidgetTabRadio.IsChecked = normalized == TabWidget;
+            LayoutTabRadio.IsChecked = normalized == TabLayout;
+            GlassTabRadio.IsChecked = normalized == TabGlass;
+        }
+        finally
+        {
+            isUpdatingControls = prevUpdating;
+        }
+
+        SwitchTab(normalized, animate);
+    }
+
+    public void SetBackdrop(string mode, int opacity)
+    {
+        blurMode = OverlayConfig.NormalizePopupBlurMode(mode);
+        opacityPct = Math.Clamp(opacity, OverlayConfig.MinPopupOpacity, OverlayConfig.MaxPopupOpacity);
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+            ApplyBackdrop(hwnd);
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (HwndSource.FromHwnd(hwnd)?.CompositionTarget is { } target)
+            target.BackgroundColor = Colors.Transparent;
+
+        ApplyBackdrop(hwnd);
+    }
+
+    private void ApplyBackdrop(IntPtr hwnd)
+    {
+        backdropApplied = Win32.TryEnablePopupAcrylic(hwnd, blurMode, opacityPct);
+        if (backdropApplied && blurMode == OverlayConfig.PopupBlurAcrylic)
+        {
+            RootBorder.Background = AcrylicBgBrush;
+        }
+        else if (backdropApplied)
+        {
+            byte alpha = (byte)Math.Round(Math.Clamp(opacityPct, 20, 100) / 100.0 * 255.0);
+            RootBorder.Background = Freeze(Color.FromArgb(alpha, 0x14, 0x17, 0x1E));
+        }
+        else
+        {
+            RootBorder.Background = FallbackBgBrush;
+        }
     }
 
     public void LoadFromConfig(OverlayConfig config)
@@ -77,13 +165,14 @@ public partial class WidgetAppearanceWindow : Window
             BarTimeAlignCenterRadio.IsChecked = timeAlign == OverlayConfig.BarTimeAlignCenter;
             BarTimeAlignRightRadio.IsChecked = timeAlign == OverlayConfig.BarTimeAlignRight;
 
-            var blurMode = OverlayConfig.NormalizePopupBlurMode(config.PopupBlurMode);
-            PopupBlurAcrylicRadio.IsChecked = blurMode == OverlayConfig.PopupBlurAcrylic;
-            PopupBlurSimpleRadio.IsChecked = blurMode == OverlayConfig.PopupBlurSimple;
-            PopupBlurOffRadio.IsChecked = blurMode == OverlayConfig.PopupBlurOff;
+            var mode = OverlayConfig.NormalizePopupBlurMode(config.PopupBlurMode);
+            PopupBlurAcrylicRadio.IsChecked = mode == OverlayConfig.PopupBlurAcrylic;
+            PopupBlurSimpleRadio.IsChecked = mode == OverlayConfig.PopupBlurSimple;
+            PopupBlurOffRadio.IsChecked = mode == OverlayConfig.PopupBlurOff;
             PopupOpacitySlider.Value = Math.Clamp(config.PopupOpacity, OverlayConfig.MinPopupOpacity, OverlayConfig.MaxPopupOpacity);
 
-            UpdateDependentStates();
+            SetBackdrop(mode, (int)Math.Round(PopupOpacitySlider.Value));
+            UpdateDependentStates(animate: false);
             UpdateValueLabels();
         }
         finally
@@ -117,11 +206,7 @@ public partial class WidgetAppearanceWindow : Window
             : BarTimeAlignRightRadio.IsChecked == true
                 ? OverlayConfig.BarTimeAlignRight
                 : OverlayConfig.BarTimeAlignLeft;
-        config.PopupBlurMode = PopupBlurSimpleRadio.IsChecked == true
-            ? OverlayConfig.PopupBlurSimple
-            : PopupBlurOffRadio.IsChecked == true
-                ? OverlayConfig.PopupBlurOff
-                : OverlayConfig.PopupBlurAcrylic;
+        config.PopupBlurMode = GetSelectedBlurMode();
         config.PopupOpacity = (int)Math.Round(PopupOpacitySlider.Value);
     }
 
@@ -130,13 +215,14 @@ public partial class WidgetAppearanceWindow : Window
         lastAnchorRect = widgetScreenRect;
         lastAnchorScale = scale > 0 ? scale : 1.0;
         hasAnchor = true;
+        userDragged = false;
         ApplyPosition();
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
     {
         base.OnDpiChanged(oldDpi, newDpi);
-        if (IsVisible && hasAnchor)
+        if (IsVisible && hasAnchor && !userDragged)
             ApplyPosition();
     }
 
@@ -144,8 +230,8 @@ public partial class WidgetAppearanceWindow : Window
     {
         double targetScale = lastAnchorScale > 0 ? lastAnchorScale : 1.0;
 
-        double winWPhys = (ActualWidth > 0 ? ActualWidth : Width) * targetScale;
-        double winHPhys = (ActualHeight > 0 ? ActualHeight : 420) * targetScale;
+        double winWPhys = (ActualWidth > 0 ? ActualWidth : 296) * targetScale;
+        double winHPhys = (ActualHeight > 0 ? ActualHeight : 290) * targetScale;
 
         var anchorCenter = new Win32.POINT(
             (lastAnchorRect.Left + lastAnchorRect.Right) / 2,
@@ -194,6 +280,243 @@ public partial class WidgetAppearanceWindow : Window
         Top = Math.Round(topPhys / scaleY);
     }
 
+    private string GetSelectedBlurMode() =>
+        PopupBlurSimpleRadio.IsChecked == true
+            ? OverlayConfig.PopupBlurSimple
+            : PopupBlurOffRadio.IsChecked == true
+                ? OverlayConfig.PopupBlurOff
+                : OverlayConfig.PopupBlurAcrylic;
+
+    private double GetContentWidth()
+    {
+        double w = RootBorder.ActualWidth > 40 ? RootBorder.ActualWidth - 24 : 272;
+        return Math.Max(180, w);
+    }
+
+    private static string NormalizeTab(string? tabKey)
+    {
+        if (string.Equals(tabKey, TabLayout, StringComparison.OrdinalIgnoreCase))
+            return TabLayout;
+        if (string.Equals(tabKey, TabGlass, StringComparison.OrdinalIgnoreCase))
+            return TabGlass;
+        return TabWidget;
+    }
+
+    private (StackPanel Panel, TranslateTransform Translate) GetTabVisual(string tabKey) => tabKey switch
+    {
+        TabLayout => (LayoutTabPanel, LayoutTabTranslate),
+        TabGlass => (GlassTabPanel, GlassTabTranslate),
+        _ => (WidgetTabPanel, WidgetTabTranslate),
+    };
+
+    private void SwitchTab(string nextTab, bool animate)
+    {
+        if (string.Equals(activeTab, nextTab, StringComparison.Ordinal))
+            return;
+
+        string prevTab = activeTab;
+        activeTab = nextTab;
+
+        int version = ++tabAnimVersion;
+        TabContentHost.BeginAnimation(HeightProperty, null);
+
+        var (prevPanel, _) = GetTabVisual(prevTab);
+        var (nextPanel, nextTranslate) = GetTabVisual(nextTab);
+
+        double contentWidth = GetContentWidth();
+        double fromHeight = TabContentHost.ActualHeight;
+        if (fromHeight <= 0)
+        {
+            prevPanel.Measure(new Size(contentWidth, double.PositiveInfinity));
+            fromHeight = Math.Max(1, prevPanel.DesiredSize.Height);
+        }
+
+        WidgetTabPanel.Visibility = nextTab == TabWidget ? Visibility.Visible : Visibility.Collapsed;
+        LayoutTabPanel.Visibility = nextTab == TabLayout ? Visibility.Visible : Visibility.Collapsed;
+        GlassTabPanel.Visibility = nextTab == TabGlass ? Visibility.Visible : Visibility.Collapsed;
+
+        // Ensure collapsible sections inside the newly revealed tab reflect current state immediately.
+        UpdateDependentStates(animate: false);
+
+        if (!animate || !IsVisible)
+        {
+            TabContentHost.Height = double.NaN;
+            nextPanel.BeginAnimation(OpacityProperty, null);
+            nextPanel.Opacity = 1;
+            nextTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            nextTranslate.Y = 0;
+            return;
+        }
+
+        nextPanel.Measure(new Size(contentWidth, double.PositiveInfinity));
+        double toHeight = Math.Max(1, nextPanel.DesiredSize.Height);
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        if (Math.Abs(fromHeight - toHeight) > 0.5)
+        {
+            var heightAnim = new DoubleAnimation(fromHeight, toHeight, TimeSpan.FromMilliseconds(210))
+            {
+                EasingFunction = ease,
+            };
+            heightAnim.Completed += (_, _) =>
+            {
+                if (tabAnimVersion == version)
+                {
+                    TabContentHost.BeginAnimation(HeightProperty, null);
+                    TabContentHost.Height = double.NaN;
+                }
+            };
+            TabContentHost.BeginAnimation(HeightProperty, heightAnim);
+        }
+        else
+        {
+            TabContentHost.Height = double.NaN;
+        }
+
+        nextPanel.BeginAnimation(OpacityProperty, null);
+        nextPanel.Opacity = 0;
+        var opacityAnim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160))
+        {
+            EasingFunction = ease,
+        };
+        nextPanel.BeginAnimation(OpacityProperty, opacityAnim);
+
+        nextTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        nextTranslate.Y = 6;
+        var slideAnim = new DoubleAnimation(6, 0, TimeSpan.FromMilliseconds(185))
+        {
+            EasingFunction = ease,
+        };
+        nextTranslate.BeginAnimation(TranslateTransform.YProperty, slideAnim);
+    }
+
+    private void UpdateDependentStates(bool animate)
+    {
+        bool isBars = BarsStyleRadio.IsChecked == true;
+        bool showIcon = ShowIconCheck.IsChecked == true;
+
+        ShowBarLabelsCheck.IsEnabled = isBars;
+        ShowBarPercentCheck.IsEnabled = isBars;
+        BarWidthSlider.IsEnabled = isBars;
+        BarHeightSlider.IsEnabled = isBars;
+        BarTimeAlignLeftRadio.IsEnabled = isBars;
+        BarTimeAlignCenterRadio.IsEnabled = isBars;
+        BarTimeAlignRightRadio.IsEnabled = isBars;
+        IconSizeSlider.IsEnabled = showIcon;
+
+        if (!animate || lastBarsVisible != isBars)
+        {
+            lastBarsVisible = isBars;
+            SetCollapsibleSection(
+                BarsWidgetOptionsContainer,
+                BarsWidgetOptionsContent,
+                isBars,
+                animate && IsVisible && WidgetTabPanel.IsVisible,
+                ref barsWidgetAnimVersion);
+            SetCollapsibleSection(
+                BarsLayoutContainer,
+                BarsLayoutContent,
+                isBars,
+                animate && IsVisible && LayoutTabPanel.IsVisible,
+                ref barsLayoutAnimVersion);
+        }
+
+        if (!animate || lastIconVisible != showIcon)
+        {
+            lastIconVisible = showIcon;
+            SetCollapsibleSection(
+                IconSizeContainer,
+                IconSizeContent,
+                showIcon,
+                animate && IsVisible && LayoutTabPanel.IsVisible,
+                ref iconSizeAnimVersion);
+        }
+    }
+
+    private void SetCollapsibleSection(
+        Border container,
+        FrameworkElement content,
+        bool show,
+        bool animate,
+        ref int version)
+    {
+        int myVersion = ++version;
+        container.BeginAnimation(HeightProperty, null);
+        container.BeginAnimation(OpacityProperty, null);
+
+        if (!animate)
+        {
+            container.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            container.Height = show ? double.NaN : 0;
+            container.Opacity = show ? 1 : 0;
+            return;
+        }
+
+        // Release any in-flight tab height lock so the window grows/shrinks smoothly with the section.
+        ++tabAnimVersion;
+        TabContentHost.BeginAnimation(HeightProperty, null);
+        TabContentHost.Height = double.NaN;
+
+        double fromHeight = container.Visibility == Visibility.Visible ? container.ActualHeight : 0;
+        if (double.IsNaN(fromHeight) || fromHeight < 0)
+            fromHeight = 0;
+
+        double targetHeight = 0;
+        if (show)
+        {
+            container.Visibility = Visibility.Visible;
+            content.Measure(new Size(GetContentWidth(), double.PositiveInfinity));
+            targetHeight = Math.Max(1, content.DesiredSize.Height);
+        }
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var heightAnim = new DoubleAnimation(fromHeight, targetHeight, TimeSpan.FromMilliseconds(220))
+        {
+            EasingFunction = ease,
+        };
+
+        int capturedVersion = myVersion;
+        if (ReferenceEquals(container, BarsWidgetOptionsContainer))
+        {
+            heightAnim.Completed += (_, _) => FinishCollapsible(container, show, capturedVersion, barsWidgetAnimVersion);
+        }
+        else if (ReferenceEquals(container, BarsLayoutContainer))
+        {
+            heightAnim.Completed += (_, _) => FinishCollapsible(container, show, capturedVersion, barsLayoutAnimVersion);
+        }
+        else
+        {
+            heightAnim.Completed += (_, _) => FinishCollapsible(container, show, capturedVersion, iconSizeAnimVersion);
+        }
+
+        container.BeginAnimation(HeightProperty, heightAnim);
+
+        var opacityAnim = new DoubleAnimation(show ? 1 : 0, TimeSpan.FromMilliseconds(170))
+        {
+            EasingFunction = ease,
+        };
+        container.BeginAnimation(OpacityProperty, opacityAnim);
+    }
+
+    private static void FinishCollapsible(Border container, bool show, int startedVersion, int currentVersion)
+    {
+        if (startedVersion != currentVersion)
+            return;
+
+        container.BeginAnimation(HeightProperty, null);
+        if (show)
+        {
+            container.Height = double.NaN;
+            container.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            container.Height = 0;
+            container.Visibility = Visibility.Collapsed;
+        }
+    }
+
     private void PopulateFonts(string? currentFont)
     {
         var items = new List<FontOption>(OverlayConfig.WidgetFontPresets.Length + 2)
@@ -224,20 +547,6 @@ public partial class WidgetAppearanceWindow : Window
         FontComboBox.SelectedItem = selected;
     }
 
-    private void UpdateDependentStates()
-    {
-        bool isBars = BarsStyleRadio.IsChecked == true;
-        bool showIcon = ShowIconCheck.IsChecked == true;
-
-        ShowBarLabelsCheck.IsEnabled = isBars;
-        ShowBarPercentCheck.IsEnabled = isBars;
-        BarsControlsPanel.IsEnabled = isBars;
-        BarsControlsPanel.Opacity = isBars ? 1.0 : 0.45;
-
-        IconSizePanel.IsEnabled = showIcon;
-        IconSizePanel.Opacity = showIcon ? 1.0 : 0.45;
-    }
-
     private void UpdateValueLabels()
     {
         FontScaleValueText.Text = $"{Math.Round(FontScaleSlider.Value * 100)}%";
@@ -249,12 +558,21 @@ public partial class WidgetAppearanceWindow : Window
         PopupOpacityValueText.Text = $"{(int)Math.Round(PopupOpacitySlider.Value)}%";
     }
 
+    private void TabRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (isUpdatingControls || sender is not RadioButton { Tag: string tabKey })
+            return;
+
+        SwitchTab(NormalizeTab(tabKey), animate: true);
+    }
+
     private void ControlChanged(object sender, RoutedEventArgs e)
     {
         if (isUpdatingControls)
             return;
 
-        UpdateDependentStates();
+        UpdateDependentStates(animate: true);
+        SetBackdrop(GetSelectedBlurMode(), (int)Math.Round(PopupOpacitySlider.Value));
         SettingsChanged?.Invoke();
     }
 
@@ -264,13 +582,18 @@ public partial class WidgetAppearanceWindow : Window
             return;
 
         UpdateValueLabels();
+        if (ReferenceEquals(sender, PopupOpacitySlider))
+            SetBackdrop(GetSelectedBlurMode(), (int)Math.Round(PopupOpacitySlider.Value));
         SettingsChanged?.Invoke();
     }
 
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ButtonState == MouseButtonState.Pressed)
+        {
+            userDragged = true;
             DragMove();
+        }
     }
 
     private void ResetButton_Click(object sender, RoutedEventArgs e)
@@ -295,5 +618,12 @@ public partial class WidgetAppearanceWindow : Window
             e.Handled = true;
             Close();
         }
+    }
+
+    private static SolidColorBrush Freeze(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
     }
 }

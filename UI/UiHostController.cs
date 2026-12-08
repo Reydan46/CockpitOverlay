@@ -195,6 +195,7 @@ public sealed class UiHostController : IDisposable
         idleExitTimer.Stop();
 
         var p = EnsurePopup();
+        p.SetBackdrop(config.PopupBlurMode, config.PopupOpacity);
         p.UpdateView(
             cachedSnapshot,
             cachedRefreshing,
@@ -222,6 +223,7 @@ public sealed class UiHostController : IDisposable
             return popup;
 
         var created = new QuotaPopupWindow();
+        created.SetBackdrop(config.PopupBlurMode, config.PopupOpacity);
         created.RefreshRequested += () => SendToHost(new UiToHostMessage { Type = "refresh" });
         created.SwitchAccountRequested += id => SendToHost(new UiToHostMessage { Type = "switch_account", AccountId = id });
         created.MouseEnter += (_, _) => SendToHost(new UiToHostMessage { Type = "popup_hover", Inside = true });
@@ -349,6 +351,7 @@ public sealed class UiHostController : IDisposable
             config = latest;
         }
         config.Save(options.ConfigPath);
+        popup?.SetBackdrop(config.PopupBlurMode, config.PopupOpacity);
         SendToHost(new UiToHostMessage { Type = "config_changed" });
     }
 

@@ -1799,6 +1799,17 @@ internal static class Program
 
                 win.LoadFromConfig(input);
                 AssertEqual(changeEvents, 0, "LoadFromConfig must not fire SettingsChanged");
+                AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabWidget, "Default active tab is widget");
+                Assert(win.AreBarsOptionsVisible, "Bars options should be visible in bars style");
+                Assert(win.IsIconSizeVisible, "Icon size should be visible when icon is enabled");
+
+                win.SelectTab(WidgetAppearanceWindow.TabLayout);
+                AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabLayout, "ActiveTab switched to layout");
+                win.SelectTab(WidgetAppearanceWindow.TabGlass);
+                AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabGlass, "ActiveTab switched to glass");
+                win.SetBackdrop(OverlayConfig.PopupBlurAcrylic, 70);
+                win.SelectTab(WidgetAppearanceWindow.TabWidget);
+                AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabWidget, "ActiveTab switched back to widget");
 
                 var output = new OverlayConfig();
                 win.ApplyToConfig(output);
@@ -1820,6 +1831,16 @@ internal static class Program
                 AssertEqual(output.WidgetIconSize, 21, "Round-trip WidgetIconSize");
                 AssertEqual(output.PopupBlurMode, OverlayConfig.PopupBlurSimple, "Round-trip PopupBlurMode");
                 AssertEqual(output.PopupOpacity, 40, "Round-trip PopupOpacity");
+
+                var classicConfig = new OverlayConfig
+                {
+                    WidgetStyle = OverlayConfig.WidgetStyleClassic,
+                    WidgetShowIcon = false,
+                };
+                win.LoadFromConfig(classicConfig);
+                AssertEqual(changeEvents, 0, "Second LoadFromConfig must not fire SettingsChanged");
+                Assert(!win.AreBarsOptionsVisible, "Bars options should hide in classic style");
+                Assert(!win.IsIconSizeVisible, "Icon size should hide when icon is disabled");
 
                 win.Close();
             }
