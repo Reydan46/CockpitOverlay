@@ -53,6 +53,7 @@ pub struct OverlayConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub widget_display_offsets: Option<HashMap<String, i32>>,
     pub widget_pinned: bool,
+    pub widget_fixed_position: bool,
     pub widget_style: String,
     pub widget_show_icon: bool,
     pub widget_show_bar_labels: bool,
@@ -87,6 +88,7 @@ impl Default for OverlayConfig {
             widget_displays: None,
             widget_display_offsets: None,
             widget_pinned: false,
+            widget_fixed_position: false,
             widget_style: WIDGET_STYLE_CLASSIC.to_string(),
             widget_show_icon: false,
             widget_show_bar_labels: true,
@@ -666,6 +668,8 @@ mod tests {
         let jsonc = r#"{
             // comment
             "widgetOffset": -12,
+            "widgetPinned": true,
+            "widgetFixedPosition": true,
             "widgetStyle": "BARS",
             "widgetBarTimeAlign": "Center",
             "widgetFontScale": 9.9,
@@ -681,8 +685,10 @@ mod tests {
         }"#;
         fs::write(&path, jsonc).unwrap();
 
-        let cfg = OverlayConfig::load(&path);
+        let mut cfg = OverlayConfig::load(&path);
         assert_eq!(cfg.widget_offset, 0);
+        assert!(cfg.widget_pinned);
+        assert!(cfg.widget_fixed_position);
         assert_eq!(cfg.widget_style, WIDGET_STYLE_BARS);
         assert_eq!(cfg.widget_bar_time_align, BAR_TIME_ALIGN_CENTER);
         assert_eq!(cfg.widget_font_scale, MAX_WIDGET_FONT_SCALE);
@@ -695,6 +701,10 @@ mod tests {
         assert_eq!(cfg.dashboard_zoom, MIN_DASHBOARD_ZOOM);
         assert_eq!(cfg.switch_platform, ANTIGRAVITY_IDE_PLATFORM);
         assert!(!cfg.color_levels);
+
+        cfg.reset_widget_appearance();
+        assert!(cfg.widget_pinned);
+        assert!(cfg.widget_fixed_position);
 
         let _ = fs::remove_dir_all(&dir);
     }

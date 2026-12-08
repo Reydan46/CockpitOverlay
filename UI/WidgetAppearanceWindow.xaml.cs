@@ -23,6 +23,7 @@ public partial class WidgetAppearanceWindow : Window
 
     public event Action? SettingsChanged;
     public event Action? ResetRequested;
+    public event Action? CenterRequested;
 
     public WidgetAppearanceWindow()
     {
@@ -62,6 +63,7 @@ public partial class WidgetAppearanceWindow : Window
             ShowBarLabelsCheck.IsChecked = config.WidgetShowBarLabels;
             ShowBarPercentCheck.IsChecked = config.WidgetShowBarPercent;
             PinPositionCheck.IsChecked = config.WidgetPinned;
+            FixedPositionCheck.IsChecked = config.WidgetFixedPosition;
 
             FontScaleSlider.Value = config.WidgetFontScale;
             PaddingXSlider.Value = config.WidgetPaddingX;
@@ -96,6 +98,7 @@ public partial class WidgetAppearanceWindow : Window
         config.WidgetShowBarLabels = ShowBarLabelsCheck.IsChecked == true;
         config.WidgetShowBarPercent = ShowBarPercentCheck.IsChecked == true;
         config.WidgetPinned = PinPositionCheck.IsChecked == true;
+        config.WidgetFixedPosition = FixedPositionCheck.IsChecked == true;
 
         config.WidgetFontScale = Math.Round(FontScaleSlider.Value, 2);
         config.WidgetPaddingX = (int)Math.Round(PaddingXSlider.Value);
@@ -260,6 +263,11 @@ public partial class WidgetAppearanceWindow : Window
     private void ResetButton_Click(object sender, RoutedEventArgs e)
     {
         ResetRequested?.Invoke();
+    }
+
+    private void CenterButton_Click(object sender, RoutedEventArgs e)
+    {
+        CenterRequested?.Invoke();
     }
 
     private void CloseButton_Click(object sender, RoutedEventArgs e)

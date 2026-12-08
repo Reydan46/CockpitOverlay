@@ -28,6 +28,8 @@ public partial class App : Application
     private ActiveSessionContextMonitor? contextMonitor;
     private readonly Dictionary<string, TaskbarWidget> widgets = new(StringComparer.OrdinalIgnoreCase);
     private TaskbarWidget? hoverWidget;
+    private TaskbarWidget? menuTargetWidget;
+    private TaskbarWidget? appearanceTargetWidget;
     private QuotaPopupWindow? popup;
     private WidgetAppearanceWindow? appearanceWindow;
     private TokenUsageWindow? tokenWindow;
@@ -144,6 +146,23 @@ public partial class App : Application
             SyncWidgets();
             RefreshViews();
         };
+        tray.TogglePin += () =>
+        {
+            config.WidgetPinned = !config.WidgetPinned;
+            config.Save(configPath);
+            appearanceWindow?.LoadFromConfig(config);
+            ApplyAppearanceToWidgets();
+        };
+        tray.ToggleFixedPosition += () =>
+        {
+            bool next = !config.WidgetFixedPosition;
+            ConvertWidgetOffsetsForMode(next);
+            config.WidgetFixedPosition = next;
+            config.Save(configPath);
+            appearanceWindow?.LoadFromConfig(config);
+            ApplyAppearanceToWidgets();
+        };
+        tray.CenterWidget += () => CenterWidget(menuTargetWidget);
         tray.OpenWidgetAppearance += () => Dispatcher.BeginInvoke(OpenWidgetAppearanceWindow);
         tray.DisplayToggled += (deviceName, enabled) =>
         {
@@ -256,6 +275,7 @@ public partial class App : Application
         {
             Offset = config.GetDisplayOffset(target.DeviceName, target.IsPrimary),
             Pinned = config.WidgetPinned,
+            FixedPosition = config.WidgetFixedPosition,
             ColorLevels = config.ColorLevels,
             ShowContextBar = config.ContextBar,
             WidgetStyle = config.WidgetStyle,
@@ -286,7 +306,15 @@ public partial class App : Application
         {
             openHoverTimer?.Stop();
             HidePopup();
-            tray?.ShowMenu();
+            menuTargetWidget = w;
+            try
+            {
+                tray?.ShowMenu();
+            }
+            finally
+            {
+                menuTargetWidget = null;
+            }
         };
         w.HoverEntered += () =>
         {
@@ -359,8 +387,11 @@ public partial class App : Application
         win.LoadFromConfig(config);
         win.SettingsChanged += () =>
         {
+            bool prevFixed = config.WidgetFixedPosition;
             win.ApplyToConfig(config);
             config.Normalize();
+            if (config.WidgetFixedPosition != prevFixed && widgets.Count > 0)
+                ConvertWidgetOffsetsForMode(config.WidgetFixedPosition);
             ApplyAppearanceToWidgets();
             ScheduleConfigSave();
         };
@@ -371,13 +402,16 @@ public partial class App : Application
             ApplyAppearanceToWidgets();
             FlushConfigSave();
         };
+        win.CenterRequested += () => CenterWidget(appearanceTargetWidget);
         win.Closed += (_, _) =>
         {
             FlushConfigSave();
             appearanceWindow = null;
+            appearanceTargetWidget = null;
         };
 
-        var targetWidget = hoverWidget ?? FindWidgetForCursorOrPrimary();
+        var targetWidget = menuTargetWidget ?? hoverWidget ?? FindWidgetForCursorOrPrimary();
+        appearanceTargetWidget = targetWidget;
         Win32.RECT anchorRect;
         double anchorScale;
         if (targetWidget is not null && targetWidget.Visible)
@@ -401,11 +435,37 @@ public partial class App : Application
         win.Focus();
     }
 
+    private void CenterWidget(TaskbarWidget? preferredWidget)
+    {
+        var target = (preferredWidget is not null && widgets.ContainsKey(preferredWidget.DeviceName))
+            ? preferredWidget
+            : FindWidgetForCursorOrPrimary();
+        if (target is null)
+            return;
+
+        int newOffset = target.ComputeCenteredOffset();
+        target.Offset = newOffset;
+        config.SetDisplayOffset(target.DeviceName, target.IsPrimary, newOffset);
+        config.Save(configPath);
+        target.Render();
+    }
+
+    private void ConvertWidgetOffsetsForMode(bool toFixed)
+    {
+        foreach (var w in widgets.Values)
+        {
+            int newOffset = w.ConvertOffsetForMode(toFixed);
+            w.Offset = newOffset;
+            config.SetDisplayOffset(w.DeviceName, w.IsPrimary, newOffset);
+        }
+    }
+
     private void ApplyAppearanceToWidgets()
     {
         foreach (var w in widgets.Values)
         {
             w.Pinned = config.WidgetPinned;
+            w.FixedPosition = config.WidgetFixedPosition;
             w.ColorLevels = config.ColorLevels;
             w.ShowContextBar = config.ContextBar;
             w.WidgetStyle = config.WidgetStyle;
@@ -613,6 +673,8 @@ public partial class App : Application
             snap,
             monitor.IsRefreshing,
             config.WidgetEnabled && widgets.Count > 0,
+            config.WidgetPinned,
+            config.WidgetFixedPosition,
             autostartEnabled);
     }
 

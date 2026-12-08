@@ -311,6 +311,11 @@ public sealed class UiHostController : IDisposable
             configDirty = true;
             FlushConfigSave();
         };
+        win.CenterRequested += () =>
+        {
+            FlushConfigSave();
+            SendToHost(new UiToHostMessage { Type = "center_widget" });
+        };
         win.Closed += (_, _) =>
         {
             FlushConfigSave();
@@ -342,6 +347,13 @@ public sealed class UiHostController : IDisposable
             return;
 
         configDirty = false;
+        if (appearanceWindow is not null)
+        {
+            var latest = OverlayConfig.Load(options.ConfigPath);
+            appearanceWindow.ApplyToConfig(latest);
+            latest.Normalize();
+            config = latest;
+        }
         config.Save(options.ConfigPath);
         SendToHost(new UiToHostMessage { Type = "config_changed" });
     }

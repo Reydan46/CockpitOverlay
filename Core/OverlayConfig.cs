@@ -59,6 +59,7 @@ public sealed class OverlayConfig
     public List<string>? WidgetDisplays { get; set; } = null;
     public Dictionary<string, int>? WidgetDisplayOffsets { get; set; } = null;
     public bool WidgetPinned { get; set; } = false;
+    public bool WidgetFixedPosition { get; set; } = false;
     public string WidgetStyle { get; set; } = WidgetStyleClassic;
     public bool WidgetShowIcon { get; set; } = false;
     public bool WidgetShowBarLabels { get; set; } = true;

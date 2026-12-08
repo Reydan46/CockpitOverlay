@@ -155,6 +155,7 @@ pub enum UiToHostMessage {
     SwitchAccount { account_id: String },
     OpenDashboard,
     ConfigChanged,
+    CenterWidget,
     #[serde(rename_all = "camelCase")]
     PopupHover { inside: bool },
     #[serde(rename_all = "camelCase")]

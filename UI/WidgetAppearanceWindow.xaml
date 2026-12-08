@@ -526,6 +526,18 @@
                               Style="{StaticResource SwitchCheckBoxStyle}"
                               Checked="ControlChanged"
                               Unchecked="ControlChanged" />
+                    <CheckBox x:Name="FixedPositionCheck"
+                              Content="Fixed taskbar position"
+                              ToolTip="Keep widget anchored to the taskbar edge so it does not shift when the system tray changes width"
+                              Style="{StaticResource SwitchCheckBoxStyle}"
+                              Checked="ControlChanged"
+                              Unchecked="ControlChanged" />
+                    <Button x:Name="CenterWidgetButton"
+                            Content="Center on screen"
+                            HorizontalAlignment="Stretch"
+                            Margin="0,6,0,0"
+                            Style="{StaticResource SecondaryBtnStyle}"
+                            Click="CenterButton_Click" />
                 </StackPanel>
             </Border>
 

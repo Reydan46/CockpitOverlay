@@ -51,6 +51,7 @@ internal static class Program
         Run("ActiveSessionContextMonitor: контекстное окно активной сессии, лимиты моделей и фильтр субагентов", TestActiveSessionContextMonitor);
         Run("T3 Code: обнаружение antigravity-acp хранилищ, сканирование, агрегатор и контекст", TestT3AcpStoreDiscoveryAndScanning);
         Run("TaskbarWidget: dirty-check (Skip / MoveOnly / FullRender), кэш замороженных кистей и TrimWorkingSet", TestTaskbarWidgetRenderOptimization);
+        Run("TaskbarWidget: фиксированное позиционирование и конвертация offset при изменении трея", TestTaskbarWidgetFixedPosition);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
@@ -428,6 +429,7 @@ internal static class Program
                   "widgetEnabled": false,
                   "widgetOffset": -10,
                   "widgetPinned": true,
+                  "widgetFixedPosition": true,
                   "widgetStyle": "invalid-style",
                   "widgetBarTimeAlign": "unknown",
                   "widgetFont": "   ",
@@ -448,6 +450,7 @@ internal static class Program
             AssertEqual(cfg.WidgetEnabled, false, "WidgetEnabled");
             AssertEqual(cfg.WidgetOffset, 0, "WidgetOffset clamped to >= 0");
             AssertEqual(cfg.WidgetPinned, true, "WidgetPinned");
+            AssertEqual(cfg.WidgetFixedPosition, true, "WidgetFixedPosition");
             AssertEqual(cfg.WidgetStyle, OverlayConfig.WidgetStyleClassic, "Invalid WidgetStyle normalized to classic");
             AssertEqual(cfg.WidgetShowIcon, false, "WidgetShowIcon default");
             AssertEqual(cfg.WidgetShowBarLabels, true, "WidgetShowBarLabels default");
@@ -507,6 +510,7 @@ internal static class Program
             reloaded.ResetWidgetAppearance();
             AssertEqual(reloaded.WidgetEnabled, false, "ResetWidgetAppearance preserves WidgetEnabled");
             AssertEqual(reloaded.WidgetPinned, true, "ResetWidgetAppearance preserves WidgetPinned");
+            AssertEqual(reloaded.WidgetFixedPosition, true, "ResetWidgetAppearance preserves WidgetFixedPosition");
             AssertEqual(reloaded.WidgetOffset, 120, "ResetWidgetAppearance preserves WidgetOffset");
             AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleClassic, "ResetWidgetAppearance resets WidgetStyle");
             AssertEqual(reloaded.WidgetShowIcon, false, "ResetWidgetAppearance resets WidgetShowIcon");
@@ -1479,6 +1483,65 @@ internal static class Program
         Assert(Win32.TrimWorkingSet(), "Win32.TrimWorkingSet must succeed on current process");
     }
 
+    private static void TestTaskbarWidgetFixedPosition()
+    {
+        // Screen 1920px wide, tray starts at 1620 (300px wide), widget width 120, relative offset = 40
+        int xRel = TaskbarWidget.ComputeWidgetX(0, 1920, 1620, 120, 40, 1.0, fixedPosition: false);
+        AssertEqual(xRel, 1460, "Relative anchor X");
+
+        int fixedOff = TaskbarWidget.ConvertOffsetForAnchorMode(40, 1920, 1620, 1.0, toFixed: true);
+        AssertEqual(fixedOff, 340, "Convert relative offset to fixed");
+        AssertEqual(
+            TaskbarWidget.ComputeWidgetX(0, 1920, 1620, 120, fixedOff, 1.0, fixedPosition: true),
+            1460,
+            "Fixed anchor X matches initial position");
+
+        // Tray shrinks to 200px wide (trayLeft = 1720) -> fixed stays at 1460, relative shifts to 1560
+        AssertEqual(
+            TaskbarWidget.ComputeWidgetX(0, 1920, 1720, 120, fixedOff, 1.0, fixedPosition: true),
+            1460,
+            "Fixed position must not shift when tray shrinks");
+        AssertEqual(
+            TaskbarWidget.ComputeWidgetX(0, 1920, 1720, 120, 40, 1.0, fixedPosition: false),
+            1560,
+            "Relative position shifts when tray shrinks");
+
+        // Tray expands far left (trayLeft = 1500) -> clamped to prevent overlap
+        AssertEqual(
+            TaskbarWidget.ComputeWidgetX(0, 1920, 1500, 120, fixedOff, 1.0, fixedPosition: true),
+            1380,
+            "Fixed position clamps against tray expansion");
+
+        // Convert back to relative at trayLeft = 1720 -> keeps X = 1460
+        int relBack = TaskbarWidget.ConvertOffsetForAnchorMode(fixedOff, 1920, 1720, 1.0, toFixed: false);
+        AssertEqual(relBack, 140, "Convert fixed offset back to relative");
+        AssertEqual(
+            TaskbarWidget.ComputeWidgetX(0, 1920, 1720, 120, relBack, 1.0, fixedPosition: false),
+            1460,
+            "Converted relative offset preserves X");
+
+        var (minRel, maxRel) = TaskbarWidget.DragOffsetBounds(0, 2560, 2200, 160, 1.25, fixedPosition: false);
+        AssertEqual(minRel, 0, "Relative drag minOffset");
+        AssertEqual(maxRel, (int)Math.Round((2200 - 160) / 1.25), "Relative drag maxOffset");
+
+        var (minFix, maxFix) = TaskbarWidget.DragOffsetBounds(0, 2560, 2200, 160, 1.25, fixedPosition: true);
+        AssertEqual(minFix, (int)Math.Round((2560 - 2200) / 1.25), "Fixed drag minOffset");
+        AssertEqual(maxFix, (int)Math.Round((2560 - 160) / 1.25), "Fixed drag maxOffset");
+
+        // Center horizontally on primary monitor (0..1920, tray=1620, width=120 -> centerX=900)
+        int centerRel = TaskbarWidget.ComputeCenteredOffset(0, 1920, 1620, 120, 1.0, fixedPosition: false);
+        AssertEqual(centerRel, 600, "Centered relative offset");
+        AssertEqual(TaskbarWidget.ComputeWidgetX(0, 1920, 1620, 120, centerRel, 1.0, fixedPosition: false), 900, "Centered relative X");
+
+        int centerFix = TaskbarWidget.ComputeCenteredOffset(0, 1920, 1620, 120, 1.0, fixedPosition: true);
+        AssertEqual(centerFix, 900, "Centered fixed offset");
+        AssertEqual(TaskbarWidget.ComputeWidgetX(0, 1920, 1620, 120, centerFix, 1.0, fixedPosition: true), 900, "Centered fixed X");
+
+        // Secondary monitor to the left (-2560..0) at 1.25 DPI, clock at -100, width=160 -> centerX=-1360
+        int secCenter = TaskbarWidget.ComputeCenteredOffset(-2560, 0, -100, 160, 1.25, fixedPosition: true);
+        AssertEqual(TaskbarWidget.ComputeWidgetX(-2560, 0, -100, 160, secCenter, 1.25, fixedPosition: true), -1360, "Centered secondary monitor X");
+    }
+
     private static void TestTokenUsageScannerReleaseMemoryCache()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayReleaseCache_" + Guid.NewGuid().ToString("N"));
@@ -1718,6 +1781,7 @@ internal static class Program
                     WidgetShowBarPercent = true,
                     WidgetBarTimeAlign = OverlayConfig.BarTimeAlignCenter,
                     WidgetPinned = true,
+                    WidgetFixedPosition = true,
                     WidgetFontScale = 1.20,
                     WidgetPaddingX = 16,
                     WidgetGap = 14,
@@ -1740,6 +1804,7 @@ internal static class Program
                 AssertEqual(output.WidgetShowBarPercent, true, "Round-trip WidgetShowBarPercent");
                 AssertEqual(output.WidgetBarTimeAlign, OverlayConfig.BarTimeAlignCenter, "Round-trip WidgetBarTimeAlign");
                 AssertEqual(output.WidgetPinned, true, "Round-trip WidgetPinned");
+                AssertEqual(output.WidgetFixedPosition, true, "Round-trip WidgetFixedPosition");
                 AssertEqual(output.WidgetFontScale, 1.20, "Round-trip WidgetFontScale");
                 AssertEqual(output.WidgetPaddingX, 16, "Round-trip WidgetPaddingX");
                 AssertEqual(output.WidgetGap, 14, "Round-trip WidgetGap");
@@ -1838,6 +1903,7 @@ internal static class Program
         foreach (var uiMsg in new[]
         {
             new UiToHostMessage { Type = "refresh" },
+            new UiToHostMessage { Type = "center_widget" },
             new UiToHostMessage { Type = "switch_account", AccountId = "acc-42" },
             new UiToHostMessage { Type = "popup_hover", Inside = true },
         })

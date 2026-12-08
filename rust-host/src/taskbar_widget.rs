@@ -18,10 +18,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetCursorPos,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW, RegisterClassExW,
     SetCursor, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
-    HWND_TOPMOST, IDC_SIZEWE, MA_NOACTIVATE, SM_CXDRAG, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNA,
-    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HTCLIENT, HWND_TOPMOST, IDC_HAND, IDC_SIZEWE, MA_NOACTIVATE, SM_CXDRAG, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_SHOWNA, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{
@@ -46,7 +46,7 @@ static THEME_CACHE: Mutex<Option<bool>> = Mutex::new(None);
 pub enum WidgetEvent {
     Clicked,
     RightMouseDown,
-    RightClicked,
+    RightClicked { device_name: String },
     HoverEntered { device_name: String },
     HoverLeft { device_name: String },
     Moved {
@@ -152,6 +152,7 @@ enum RenderAction {
 #[derive(Debug, Clone)]
 pub struct WidgetAppearance {
     pub pinned: bool,
+    pub fixed_position: bool,
     pub color_levels: bool,
     pub show_context_bar: bool,
     pub widget_style: String,
@@ -172,6 +173,7 @@ impl From<&OverlayConfig> for WidgetAppearance {
     fn from(c: &OverlayConfig) -> Self {
         Self {
             pinned: c.widget_pinned,
+            fixed_position: c.widget_fixed_position,
             color_levels: c.color_levels,
             show_context_bar: c.context_bar,
             widget_style: c.widget_style.clone(),
@@ -209,6 +211,7 @@ struct WidgetInner {
     last_w: i32,
     tray_left: i32,
     bar_left: i32,
+    bar_right: i32,
     screen_rect: WinRect,
     last_render_state: Option<RenderStateKey>,
     last_content_w: i32,
@@ -250,6 +253,7 @@ impl TaskbarWidget {
             last_w: 0,
             tray_left: 0,
             bar_left: 0,
+            bar_right: 0,
             screen_rect: WinRect::default(),
             last_render_state: None,
             last_content_w: 0,
@@ -285,6 +289,39 @@ impl TaskbarWidget {
 
     pub fn set_appearance(&self, appearance: WidgetAppearance) {
         self.inner.borrow_mut().appearance = appearance;
+    }
+
+    pub fn convert_offset_for_mode(&self, to_fixed: bool) -> i32 {
+        let mut inner = self.inner.borrow_mut();
+        if inner.bar_right == 0 && inner.tray_left == 0 && inner.last_content_w > 0 {
+            let w = inner.last_content_w;
+            let _ = inner.bounds(w);
+        }
+        let s = inner.scale();
+        convert_offset_for_anchor_mode(
+            inner.offset,
+            inner.bar_right,
+            inner.tray_left,
+            s,
+            to_fixed,
+        )
+    }
+
+    pub fn centered_offset(&self) -> i32 {
+        let mut inner = self.inner.borrow_mut();
+        let w = inner.last_w.max(inner.last_content_w);
+        if inner.bar_right == 0 && inner.bar_left == 0 && w > 0 {
+            let _ = inner.bounds(w);
+        }
+        let s = inner.scale();
+        compute_centered_offset(
+            inner.bar_left,
+            inner.bar_right,
+            inner.tray_left,
+            w,
+            s,
+            inner.appearance.fixed_position,
+        )
     }
 
     pub fn update_target(&self, target: &TaskbarTarget) {
@@ -513,10 +550,17 @@ impl WidgetInner {
 
         self.tray_left = right;
         self.bar_left = tb.left;
+        self.bar_right = tb.right;
 
-        let x = tb
-            .left
-            .max((right - content_w).min(right - content_w - (self.offset as f64 * s) as i32));
+        let x = compute_widget_x(
+            tb.left,
+            tb.right,
+            right,
+            content_w,
+            self.offset,
+            s,
+            self.appearance.fixed_position,
+        );
         let y = tb.top + (tb_h - h) / 2;
         (x, y, content_w, h)
     }
@@ -1240,9 +1284,17 @@ impl WidgetInner {
             SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
         }
         let s = self.scale();
-        let max_off = (((self.tray_left - self.last_w - self.bar_left) as f64) / s) as i32;
-        self.offset = ((self.press_offset as f64 - dx as f64 / s).round() as i32)
-            .clamp(0, max_off.max(0));
+        let safe_scale = if s > 0.0 && s.is_finite() { s } else { 1.0 };
+        let (min_off, max_off) = drag_offset_bounds(
+            self.bar_left,
+            self.bar_right,
+            self.tray_left,
+            self.last_w,
+            safe_scale,
+            self.appearance.fixed_position,
+        );
+        self.offset = ((self.press_offset as f64 - dx as f64 / safe_scale).round() as i32)
+            .clamp(min_off, max_off);
         self.render();
     }
 
@@ -1635,7 +1687,7 @@ fn ensure_class_registered() {
         cbWndExtra: 0,
         hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
         hIcon: std::ptr::null_mut(),
-        hCursor: std::ptr::null_mut(),
+        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_HAND) },
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: cls.as_ptr(),
@@ -1658,6 +1710,17 @@ unsafe extern "system" fn wnd_proc(
     if let Some(rc) = instance {
         match msg {
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_SETCURSOR => {
+                if (l & 0xFFFF) as u32 == HTCLIENT {
+                    let cursor_id = if rc.borrow().dragging {
+                        IDC_SIZEWE
+                    } else {
+                        IDC_HAND
+                    };
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
+                    return 1;
+                }
+            }
             WM_LBUTTONDOWN => {
                 rc.borrow_mut().press();
                 return 0;
@@ -1720,7 +1783,11 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_RBUTTONUP => {
-                PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::RightClicked));
+                let dev = rc.borrow().device_name.clone();
+                PENDING_EVENTS.with(|q| {
+                    q.borrow_mut()
+                        .push(WidgetEvent::RightClicked { device_name: dev })
+                });
                 return 0;
             }
             _ => {}
@@ -1737,3 +1804,171 @@ fn to_wide(s: &str) -> Vec<u16> {
 const _: fn(&OverlayConfig) = |c| {
     let _ = config::OverlayConfig::normalize_widget_style(Some(&c.widget_style));
 };
+
+pub(crate) fn compute_widget_x(
+    bar_left: i32,
+    bar_right: i32,
+    tray_left: i32,
+    content_w: i32,
+    offset_dip: i32,
+    scale: f64,
+    fixed_position: bool,
+) -> i32 {
+    let safe_scale = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    let offset_px = (offset_dip.max(0) as f64 * safe_scale).round() as i32;
+    let max_x = (tray_left - content_w).max(bar_left);
+    let anchor_right = if fixed_position { bar_right } else { tray_left };
+    let desired_x = anchor_right - content_w - offset_px;
+    desired_x.clamp(bar_left, max_x)
+}
+
+pub(crate) fn convert_offset_for_anchor_mode(
+    offset_dip: i32,
+    bar_right: i32,
+    tray_left: i32,
+    scale: f64,
+    to_fixed: bool,
+) -> i32 {
+    let safe_scale = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    let tray_w_dip = (((bar_right - tray_left).max(0) as f64) / safe_scale).round() as i32;
+    if to_fixed {
+        offset_dip.max(0).saturating_add(tray_w_dip)
+    } else {
+        (offset_dip.max(0) - tray_w_dip).max(0)
+    }
+}
+
+pub(crate) fn drag_offset_bounds(
+    bar_left: i32,
+    bar_right: i32,
+    tray_left: i32,
+    widget_w: i32,
+    scale: f64,
+    fixed_position: bool,
+) -> (i32, i32) {
+    let safe_scale = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    if fixed_position {
+        let min_off = (((bar_right - tray_left).max(0) as f64) / safe_scale).round() as i32;
+        let max_off = (((bar_right - widget_w - bar_left).max(0) as f64) / safe_scale)
+            .round()
+            .max(min_off as f64) as i32;
+        (min_off, max_off)
+    } else {
+        let max_off = (((tray_left - widget_w - bar_left).max(0) as f64) / safe_scale)
+            .round()
+            .max(0.0) as i32;
+        (0, max_off)
+    }
+}
+
+pub(crate) fn compute_centered_offset(
+    bar_left: i32,
+    bar_right: i32,
+    tray_left: i32,
+    content_w: i32,
+    scale: f64,
+    fixed_position: bool,
+) -> i32 {
+    let safe_scale = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    let center_x = ((bar_left as f64 + bar_right as f64 - content_w as f64) / 2.0).round() as i32;
+    let anchor_right = if fixed_position { bar_right } else { tray_left };
+    let raw_offset = (((anchor_right - content_w - center_x) as f64) / safe_scale).round() as i32;
+    let (min_off, max_off) = drag_offset_bounds(
+        bar_left,
+        bar_right,
+        tray_left,
+        content_w,
+        safe_scale,
+        fixed_position,
+    );
+    raw_offset.clamp(min_off, max_off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_position_keeps_widget_still_when_tray_shrinks() {
+        // Screen 1920px wide, taskbar 0..1920, initial tray starts at 1620 (300px wide),
+        // widget width 120, relative offset = 40 -> x = 1620 - 120 - 40 = 1460.
+        let x_rel = compute_widget_x(0, 1920, 1620, 120, 40, 1.0, false);
+        assert_eq!(x_rel, 1460);
+
+        // Convert to fixed mode: tray_w = 300 -> fixed_offset = 340.
+        let fixed_off = convert_offset_for_anchor_mode(40, 1920, 1620, 1.0, true);
+        assert_eq!(fixed_off, 340);
+        assert_eq!(
+            compute_widget_x(0, 1920, 1620, 120, fixed_off, 1.0, true),
+            1460
+        );
+
+        // Tray shrinks so tray_left moves right to 1720 (200px wide).
+        // Fixed mode stays at 1460; relative mode would shift right to 1560.
+        assert_eq!(
+            compute_widget_x(0, 1920, 1720, 120, fixed_off, 1.0, true),
+            1460
+        );
+        assert_eq!(compute_widget_x(0, 1920, 1720, 120, 40, 1.0, false), 1560);
+
+        // Tray expands far left to 1500: clamped to avoid overlap (1500 - 120 = 1380).
+        assert_eq!(
+            compute_widget_x(0, 1920, 1500, 120, fixed_off, 1.0, true),
+            1380
+        );
+
+        // Convert back to relative mode at tray_left = 1720 -> relative offset = 340 - 200 = 140 -> x = 1460.
+        let rel_back = convert_offset_for_anchor_mode(fixed_off, 1920, 1720, 1.0, false);
+        assert_eq!(rel_back, 140);
+        assert_eq!(
+            compute_widget_x(0, 1920, 1720, 120, rel_back, 1.0, false),
+            1460
+        );
+    }
+
+    #[test]
+    fn drag_bounds_respect_anchor_mode_and_scale() {
+        let (min_rel, max_rel) = drag_offset_bounds(0, 2560, 2200, 160, 1.25, false);
+        assert_eq!(min_rel, 0);
+        assert_eq!(max_rel, ((2200 - 160) as f64 / 1.25).round() as i32);
+
+        let (min_fix, max_fix) = drag_offset_bounds(0, 2560, 2200, 160, 1.25, true);
+        assert_eq!(min_fix, ((2560 - 2200) as f64 / 1.25).round() as i32);
+        assert_eq!(max_fix, ((2560 - 160) as f64 / 1.25).round() as i32);
+    }
+
+    #[test]
+    fn centers_widget_horizontally_on_screen() {
+        // Primary monitor 0..1920, tray starts at 1620, widget width 120 -> center_x = (1920 - 120)/2 = 900.
+        let off_rel = compute_centered_offset(0, 1920, 1620, 120, 1.0, false);
+        assert_eq!(off_rel, 600);
+        assert_eq!(compute_widget_x(0, 1920, 1620, 120, off_rel, 1.0, false), 900);
+
+        let off_fix = compute_centered_offset(0, 1920, 1620, 120, 1.0, true);
+        assert_eq!(off_fix, 900);
+        assert_eq!(compute_widget_x(0, 1920, 1620, 120, off_fix, 1.0, true), 900);
+
+        // Secondary monitor to the left (-2560..0) at 1.25 DPI, clock starts at -100, widget width 160 -> center_x = -1360.
+        let sec_off = compute_centered_offset(-2560, 0, -100, 160, 1.25, true);
+        assert_eq!(
+            compute_widget_x(-2560, 0, -100, 160, sec_off, 1.25, true),
+            -1360
+        );
+    }
+}

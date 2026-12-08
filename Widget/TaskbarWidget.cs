@@ -37,6 +37,7 @@ public sealed class TaskbarWidget : IDisposable
     private int lastW;
     private int trayLeft;
     private int barLeft;
+    private int barRight;
 
     private RenderStateKey? lastRenderState;
     private int lastContentW;
@@ -55,6 +56,7 @@ public sealed class TaskbarWidget : IDisposable
     public bool IsPrimary { get; private set; }
     public bool Dragging { get; private set; }
     public bool Pinned { get; set; }
+    public bool FixedPosition { get; set; }
     public bool ColorLevels { get; set; } = true;
     public bool ShowContextBar { get; set; } = true;
     public string WidgetStyle { get; set; } = OverlayConfig.WidgetStyleClassic;
@@ -242,10 +244,93 @@ public sealed class TaskbarWidget : IDisposable
 
         trayLeft = right;
         barLeft = tb.Left;
+        barRight = tb.Right;
 
-        int x = Math.Max(tb.Left, Math.Min(right - w, right - w - (int)(Offset * s)));
+        int x = ComputeWidgetX(tb.Left, tb.Right, right, w, Offset, s, FixedPosition);
         int y = tb.Top + (tb.Height - h) / 2;
         return (x, y, w, h);
+    }
+
+    public int ConvertOffsetForMode(bool toFixed)
+    {
+        if (barRight == 0 && trayLeft == 0 && lastContentW > 0)
+            _ = Bounds(lastContentW);
+        return ConvertOffsetForAnchorMode(Offset, barRight, trayLeft, Scale, toFixed);
+    }
+
+    public int ComputeCenteredOffset()
+    {
+        int w = Math.Max(lastW, lastContentW);
+        if (barRight == 0 && barLeft == 0 && w > 0)
+            _ = Bounds(w);
+        return ComputeCenteredOffset(barLeft, barRight, trayLeft, w, Scale, FixedPosition);
+    }
+
+    internal static int ComputeCenteredOffset(
+        int barLeft,
+        int barRight,
+        int trayLeft,
+        int contentW,
+        double scale,
+        bool fixedPosition)
+    {
+        double safeScale = scale > 0 && double.IsFinite(scale) ? scale : 1.0;
+        int centerX = (int)Math.Round((barLeft + (double)barRight - contentW) / 2.0);
+        int anchorRight = fixedPosition ? barRight : trayLeft;
+        int rawOffset = (int)Math.Round((anchorRight - contentW - centerX) / safeScale);
+        var (minOff, maxOff) = DragOffsetBounds(barLeft, barRight, trayLeft, contentW, safeScale, fixedPosition);
+        return Math.Clamp(rawOffset, minOff, maxOff);
+    }
+
+    internal static int ComputeWidgetX(
+        int barLeft,
+        int barRight,
+        int trayLeft,
+        int contentW,
+        int offsetDip,
+        double scale,
+        bool fixedPosition)
+    {
+        double safeScale = scale > 0 && double.IsFinite(scale) ? scale : 1.0;
+        int offsetPx = (int)Math.Round(Math.Max(0, offsetDip) * safeScale);
+        int maxX = Math.Max(barLeft, trayLeft - contentW);
+        int anchorRight = fixedPosition ? barRight : trayLeft;
+        int desiredX = anchorRight - contentW - offsetPx;
+        return Math.Clamp(desiredX, barLeft, maxX);
+    }
+
+    internal static int ConvertOffsetForAnchorMode(
+        int offsetDip,
+        int barRight,
+        int trayLeft,
+        double scale,
+        bool toFixed)
+    {
+        double safeScale = scale > 0 && double.IsFinite(scale) ? scale : 1.0;
+        int trayWidthDip = (int)Math.Round(Math.Max(0, barRight - trayLeft) / safeScale);
+        if (toFixed)
+            return Math.Max(0, offsetDip) + trayWidthDip;
+        return Math.Max(0, Math.Max(0, offsetDip) - trayWidthDip);
+    }
+
+    internal static (int MinOffset, int MaxOffset) DragOffsetBounds(
+        int barLeft,
+        int barRight,
+        int trayLeft,
+        int widgetW,
+        double scale,
+        bool fixedPosition)
+    {
+        double safeScale = scale > 0 && double.IsFinite(scale) ? scale : 1.0;
+        if (fixedPosition)
+        {
+            int minOff = (int)Math.Round(Math.Max(0, barRight - trayLeft) / safeScale);
+            int maxOff = Math.Max(minOff, (int)Math.Round(Math.Max(0, barRight - widgetW - barLeft) / safeScale));
+            return (minOff, maxOff);
+        }
+
+        int maxRel = Math.Max(0, (int)Math.Round(Math.Max(0, trayLeft - widgetW - barLeft) / safeScale));
+        return (0, maxRel);
     }
 
     private void Press()
@@ -275,8 +360,9 @@ public sealed class TaskbarWidget : IDisposable
 
         Win32.SetCursor(Win32.LoadCursor(IntPtr.Zero, Win32.IDC_SIZEWE));
         double s = Scale;
-        int max = Math.Max(0, (int)((trayLeft - lastW - barLeft) / s));
-        Offset = Math.Clamp((int)Math.Round(pressOffset - dx / s), 0, max);
+        var (minOff, maxOff) = DragOffsetBounds(barLeft, barRight, trayLeft, lastW, s, FixedPosition);
+        double safeScale = s > 0 && double.IsFinite(s) ? s : 1.0;
+        Offset = Math.Clamp((int)Math.Round(pressOffset - dx / safeScale), minOff, maxOff);
         Render();
     }
 

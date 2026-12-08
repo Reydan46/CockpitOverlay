@@ -31,6 +31,9 @@ const CMD_WIDGET: u32 = 1003;
 const CMD_WIDGET_APPEARANCE: u32 = 1004;
 const CMD_AUTOSTART: u32 = 1005;
 const CMD_EXIT: u32 = 1006;
+const CMD_PIN: u32 = 1007;
+const CMD_FIXED_POSITION: u32 = 1008;
+const CMD_CENTER_WIDGET: u32 = 1009;
 const CMD_DISPLAY_BASE: u32 = 2000;
 
 static APP_ICO_BYTES: &[u8] = include_bytes!("../../Assets/app.ico");
@@ -42,6 +45,9 @@ pub enum TrayEvent {
     OpenTokenUsage,
     ForceRefresh,
     ToggleWidget,
+    TogglePin,
+    ToggleFixedPosition,
+    CenterWidget,
     OpenWidgetAppearance,
     DisplayToggled { device_name: String, enabled: bool },
     ToggleAutostart,
@@ -68,6 +74,8 @@ struct TrayInner {
     tooltip_text: String,
     refresh_enabled: bool,
     widget_on: bool,
+    widget_pinned: bool,
+    widget_fixed_position: bool,
     autostart: bool,
     is_menu_open: bool,
     displays: Vec<(String, String, bool)>,
@@ -117,6 +125,8 @@ impl TrayIcon {
             tooltip_text: initial_tip,
             refresh_enabled: false,
             widget_on: true,
+            widget_pinned: false,
+            widget_fixed_position: false,
             autostart: false,
             is_menu_open: false,
             displays: Vec::new(),
@@ -156,10 +166,14 @@ impl TrayIcon {
         snapshot: &OverlaySnapshot,
         is_refreshing: bool,
         widget_on: bool,
+        widget_pinned: bool,
+        widget_fixed_position: bool,
         autostart: bool,
     ) {
         let mut inner = self.inner.borrow_mut();
         inner.widget_on = widget_on;
+        inner.widget_pinned = widget_pinned;
+        inner.widget_fixed_position = widget_fixed_position;
         inner.autostart = autostart;
         inner.refresh_enabled =
             snapshot.state == ConnectionState::Connected && !is_refreshing;
@@ -262,7 +276,7 @@ fn show_menu_internal<F>(inner_rc: &Rc<RefCell<TrayInner>>, on_menu_opening: Opt
 where
     F: FnOnce(),
 {
-    let (hwnd, app_ver, acc_text, q_text, refresh_on, widget_on, autostart) = {
+    let (hwnd, app_ver, acc_text, q_text, refresh_on, widget_on, widget_pinned, widget_fixed_position, autostart) = {
         let mut inner = inner_rc.borrow_mut();
         if inner.is_menu_open || inner.hwnd == 0 {
             return;
@@ -275,6 +289,8 @@ where
             inner.quota_text.clone(),
             inner.refresh_enabled,
             inner.widget_on,
+            inner.widget_pinned,
+            inner.widget_fixed_position,
             inner.autostart,
         )
     };
@@ -358,6 +374,24 @@ where
 
     append_str(
         hmenu,
+        MF_STRING | if widget_pinned { MF_CHECKED } else { 0 },
+        CMD_PIN as usize,
+        "Pin position",
+    );
+    append_str(
+        hmenu,
+        MF_STRING | if widget_fixed_position { MF_CHECKED } else { 0 },
+        CMD_FIXED_POSITION as usize,
+        "Fixed taskbar position",
+    );
+    append_str(
+        hmenu,
+        MF_STRING | if widget_on { 0 } else { MF_GRAYED },
+        CMD_CENTER_WIDGET as usize,
+        "Center on screen",
+    );
+    append_str(
+        hmenu,
         MF_STRING,
         CMD_WIDGET_APPEARANCE as usize,
         "Customize widget…",
@@ -406,6 +440,9 @@ where
         CMD_TOKEN_USAGE => Some(TrayEvent::OpenTokenUsage),
         CMD_REFRESH => Some(TrayEvent::ForceRefresh),
         CMD_WIDGET => Some(TrayEvent::ToggleWidget),
+        CMD_PIN => Some(TrayEvent::TogglePin),
+        CMD_FIXED_POSITION => Some(TrayEvent::ToggleFixedPosition),
+        CMD_CENTER_WIDGET => Some(TrayEvent::CenterWidget),
         CMD_WIDGET_APPEARANCE => Some(TrayEvent::OpenWidgetAppearance),
         CMD_AUTOSTART => Some(TrayEvent::ToggleAutostart),
         CMD_EXIT => Some(TrayEvent::Exit),

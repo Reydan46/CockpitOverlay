@@ -322,6 +322,8 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         ctx_wake: &ctx_wake,
         host_hwnd,
         hover_device: None,
+        menu_target_device: None,
+        appearance_target_device: None,
         popup_visible: false,
         popup_hover: false,
         last_monitor: MonitorUpdate {
@@ -429,6 +431,8 @@ struct HostState<'a> {
     ctx_wake: &'a Arc<(Mutex<bool>, Condvar)>,
     host_hwnd: isize,
     hover_device: Option<String>,
+    menu_target_device: Option<String>,
+    appearance_target_device: Option<String>,
     popup_visible: bool,
     popup_hover: bool,
     last_monitor: MonitorUpdate,
@@ -517,6 +521,10 @@ impl HostState<'_> {
                 UiToHostMessage::ConfigChanged => {
                     self.reload_config_and_apply();
                 }
+                UiToHostMessage::CenterWidget => {
+                    let target = self.appearance_target_device.clone();
+                    self.center_widget(target.as_deref());
+                }
             },
         }
     }
@@ -532,9 +540,10 @@ impl HostState<'_> {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 self.hide_popup();
             }
-            WidgetEvent::RightClicked => {
+            WidgetEvent::RightClicked { device_name } => {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 self.hide_popup();
+                self.menu_target_device = Some(device_name);
                 let cfg = self.cfg.clone();
                 let tray = self.tray;
                 tray.show_menu(|| {
@@ -630,10 +639,42 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
+            TrayEvent::TogglePin => {
+                self.cfg.widget_pinned = !self.cfg.widget_pinned;
+                let _ = self.cfg.save(self.config_path);
+                let app = WidgetAppearance::from(&*self.cfg);
+                for w in self.widgets.values() {
+                    w.set_appearance(app.clone());
+                }
+                self.refresh_views();
+                false
+            }
+            TrayEvent::ToggleFixedPosition => {
+                let next = !self.cfg.widget_fixed_position;
+                self.convert_widget_offsets_for_mode(next);
+                self.cfg.widget_fixed_position = next;
+                let _ = self.cfg.save(self.config_path);
+                let app = WidgetAppearance::from(&*self.cfg);
+                for w in self.widgets.values() {
+                    w.set_appearance(app.clone());
+                }
+                self.refresh_views();
+                false
+            }
+            TrayEvent::CenterWidget => {
+                let target = self.menu_target_device.take();
+                self.center_widget(target.as_deref());
+                false
+            }
             TrayEvent::OpenWidgetAppearance => {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 self.hide_popup();
-                let anchor = self.resolve_anchor(self.hover_device.as_deref());
+                let target = self
+                    .menu_target_device
+                    .take()
+                    .or_else(|| self.hover_device.clone());
+                self.appearance_target_device = target.clone();
+                let anchor = self.resolve_anchor(target.as_deref());
                 self.bridge.show_ui(UiMode::Appearance, Some(anchor));
                 false
             }
@@ -668,6 +709,7 @@ impl HostState<'_> {
             TrayEvent::MenuOpened => {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 self.hide_popup();
+                self.menu_target_device = None;
                 let taskbars = taskbar_discovery::get_taskbars();
                 self.tray.update_displays(&taskbars, |t| {
                     self.cfg.widget_enabled
@@ -679,7 +721,59 @@ impl HostState<'_> {
         }
     }
 
+    fn center_widget(&mut self, preferred_device: Option<&str>) {
+        if !self.cfg.widget_enabled || self.widgets.is_empty() {
+            return;
+        }
+        let target_key = preferred_device
+            .map(|d| d.to_ascii_lowercase())
+            .filter(|k| self.widgets.contains_key(k))
+            .or_else(|| {
+                let mut pt = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    if let Some(dev) = monitor_device_at_cursor(pt) {
+                        let k = dev.to_ascii_lowercase();
+                        if self.widgets.contains_key(&k) {
+                            return Some(k);
+                        }
+                    }
+                }
+                None
+            })
+            .or_else(|| {
+                self.widgets
+                    .iter()
+                    .find(|(_, w)| w.is_primary())
+                    .map(|(k, _)| k.clone())
+            })
+            .or_else(|| self.widgets.keys().next().cloned());
+
+        let Some(key) = target_key else {
+            return;
+        };
+        let Some(w) = self.widgets.get(&key) else {
+            return;
+        };
+
+        let new_offset = w.centered_offset();
+        w.set_offset(new_offset);
+        self.cfg
+            .set_display_offset(&w.device_name(), w.is_primary(), new_offset);
+        let _ = self.cfg.save(self.config_path);
+        w.render();
+    }
+
+    fn convert_widget_offsets_for_mode(&mut self, to_fixed: bool) {
+        for w in self.widgets.values() {
+            let new_offset = w.convert_offset_for_mode(to_fixed);
+            w.set_offset(new_offset);
+            self.cfg
+                .set_display_offset(&w.device_name(), w.is_primary(), new_offset);
+        }
+    }
+
     fn reload_config_and_apply(&mut self) {
+        let prev_fixed = self.cfg.widget_fixed_position;
         let next_cfg = OverlayConfig::load(self.config_path);
         let ws_changed = next_cfg.cockpit_data_dir != self.cfg.cockpit_data_dir
             || next_cfg.poll_interval_seconds != self.cfg.poll_interval_seconds
@@ -688,6 +782,10 @@ impl HostState<'_> {
             || next_cfg.antigravity_cli_data_dir != self.cfg.antigravity_cli_data_dir;
 
         *self.cfg = next_cfg;
+        if self.cfg.widget_fixed_position != prev_fixed && !self.widgets.is_empty() {
+            self.convert_widget_offsets_for_mode(self.cfg.widget_fixed_position);
+            let _ = self.cfg.save(self.config_path);
+        }
         if ws_changed {
             self.monitor.send(MonitorCommand::UpdateConfig {
                 override_dir: self.cfg.cockpit_data_dir.clone(),
@@ -796,6 +894,8 @@ impl HostState<'_> {
             &snap,
             self.last_monitor.is_refreshing,
             self.cfg.widget_enabled && !self.widgets.is_empty(),
+            self.cfg.widget_pinned,
+            self.cfg.widget_fixed_position,
             *self.autostart_enabled,
         );
 

@@ -24,6 +24,9 @@ public sealed class TrayIcon : IDisposable
     private const uint CmdWidgetAppearance = 1004;
     private const uint CmdAutostart = 1005;
     private const uint CmdExit = 1006;
+    private const uint CmdPin = 1007;
+    private const uint CmdFixedPosition = 1008;
+    private const uint CmdCenterWidget = 1009;
     private const uint CmdDisplayBase = 2000;
 
     private static Win32.WndProc? proc;
@@ -39,6 +42,8 @@ public sealed class TrayIcon : IDisposable
     private string tooltipText;
     private bool refreshEnabled;
     private bool widgetOn;
+    private bool widgetPinned;
+    private bool widgetFixedPosition;
     private bool autostart;
     private List<(string DeviceName, string Label, bool Enabled)> displays = new();
     private bool disposed;
@@ -49,6 +54,9 @@ public sealed class TrayIcon : IDisposable
     public event Action? OpenTokenUsage;
     public event Action? ForceRefresh;
     public event Action? ToggleWidget;
+    public event Action? TogglePin;
+    public event Action? ToggleFixedPosition;
+    public event Action? CenterWidget;
     public event Action? OpenWidgetAppearance;
     public event Action<string, bool>? DisplayToggled;
     public event Action? ToggleAutostart;
@@ -96,9 +104,13 @@ public sealed class TrayIcon : IDisposable
         OverlaySnapshot snapshot,
         bool isRefreshing,
         bool widgetOn,
+        bool widgetPinned,
+        bool widgetFixedPosition,
         bool autostart)
     {
         this.widgetOn = widgetOn;
+        this.widgetPinned = widgetPinned;
+        this.widgetFixedPosition = widgetFixedPosition;
         this.autostart = autostart;
         refreshEnabled = snapshot.State == ConnectionState.Connected && !isRefreshing;
 
@@ -198,6 +210,24 @@ public sealed class TrayIcon : IDisposable
 
             Win32.AppendMenu(
                 hMenu,
+                Win32.MF_STRING | (widgetPinned ? Win32.MF_CHECKED : 0u),
+                CmdPin,
+                "Pin position");
+
+            Win32.AppendMenu(
+                hMenu,
+                Win32.MF_STRING | (widgetFixedPosition ? Win32.MF_CHECKED : 0u),
+                CmdFixedPosition,
+                "Fixed taskbar position");
+
+            Win32.AppendMenu(
+                hMenu,
+                Win32.MF_STRING | (widgetOn ? 0u : Win32.MF_GRAYED),
+                CmdCenterWidget,
+                "Center on screen");
+
+            Win32.AppendMenu(
+                hMenu,
                 Win32.MF_STRING,
                 CmdWidgetAppearance,
                 "Customize widget…");
@@ -246,6 +276,15 @@ public sealed class TrayIcon : IDisposable
                 break;
             case CmdWidget:
                 ToggleWidget?.Invoke();
+                break;
+            case CmdPin:
+                TogglePin?.Invoke();
+                break;
+            case CmdFixedPosition:
+                ToggleFixedPosition?.Invoke();
+                break;
+            case CmdCenterWidget:
+                CenterWidget?.Invoke();
                 break;
             case CmdWidgetAppearance:
                 OpenWidgetAppearance?.Invoke();
