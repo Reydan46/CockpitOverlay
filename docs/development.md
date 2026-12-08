@@ -28,6 +28,7 @@
   - `ResetTimeFormatter.cs` — парсинг RFC3339 / naive UTC / Unix epoch (секунды и миллисекунды) и форматирование в `4h30m`, `3d23h`, `<1m`, `reset`.
   - `QuotaModels.cs` — неизменяемые модели состояния (`OverlaySnapshot`, `AccountQuotaState`, `QuotaWindow`).
   - `QuotaMonitorService.cs` — координация опроса (`PollIntervalSeconds`), дебаунс обновлений по `event.data_changed` (500 мс), реакция на `event.account_switched` и переключение аккаунтов (`SwitchAccountAsync`).
+- `rust-host/src/cli_providers.rs` — фоновые мониторы квот **Codex** (`codex app-server` JSON-RPC `initialize` → `account/read` + `account/rateLimits/read`) и **Claude** (`claude auth status` + stdio `control_request` `initialize`/`get_usage` с `skip_behaviors: true` без вызова модели и без прямого чтения OAuth-токенов), с кэшем последних валидных значений (`is_stale`), экспоненциальным бэкоффом при 429/ошибках и разовой проверкой через флаг `--probe-providers`.
 - `Widget/`:
   - `TaskbarDiscovery.cs` — перечисление панелей задач (`Shell_TrayWnd` и `Shell_SecondaryTrayWnd`) и сопоставление каждой с `DeviceName` и геометрией монитора.
   - `TaskbarWidget.cs` — дочернее неактивируемое layered-окно (`WS_CHILD` в `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` на `HWND_TOP`, `MA_NOACTIVATE`, `DrawingVisual` → `RenderTargetBitmap Pbgra32` → `UpdateLayeredWindow`) с поддержкой нескольких экземпляров на разных мониторах, двумя колонками и обработкой ховера, ЛКМ, ПКМ и перетаскивания без моргания при клике по панели задач.
@@ -72,6 +73,9 @@ dotnet build CockpitOverlay.sln
 
 # Запуск модульных тестов
 dotnet run --project tests/CockpitOverlay.Tests/CockpitOverlay.Tests.csproj
+
+# Проверка локальных CLI-провайдеров (Codex и Claude) без запуска GUI
+.\rust-host\target\debug\cockpit-overlay-host.exe --probe-providers
 
 # Сборка релиза (прогон тестов + single-file exe + zip + .sha256 в папке publish\)
 powershell -ExecutionPolicy Bypass -File publish.ps1

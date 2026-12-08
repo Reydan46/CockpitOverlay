@@ -118,6 +118,9 @@ mod tests {
         let offset = parse_reset_time(Some("2026-12-08T18:30:00+03:00")).unwrap();
         assert_eq!(offset, rfc);
 
+        let frac_offset = parse_reset_time(Some("2026-12-12T06:00:00.299715+00:00")).unwrap();
+        assert_eq!(format_rfc3339_utc(frac_offset), "2026-12-12T06:00:00.299Z");
+
         let naive = parse_reset_time(Some("2026-12-08 15:30:00")).unwrap();
         assert_eq!(naive, rfc);
 

@@ -16,6 +16,12 @@ public sealed class OverlayConfig
     public const int MinPollIntervalSeconds = 5;
     public const int MaxPollIntervalSeconds = 600;
     public const int DefaultPollIntervalSeconds = 30;
+    public const int MinCodexPollIntervalSeconds = 30;
+    public const int MaxCodexPollIntervalSeconds = 1800;
+    public const int DefaultCodexPollIntervalSeconds = 120;
+    public const int MinClaudePollIntervalSeconds = 60;
+    public const int MaxClaudePollIntervalSeconds = 3600;
+    public const int DefaultClaudePollIntervalSeconds = 600;
     public const double MinDashboardZoom = 0.75;
     public const double MaxDashboardZoom = 1.60;
     public const double MinWidgetFontScale = 0.80;
@@ -88,6 +94,12 @@ public sealed class OverlayConfig
     public double DashboardZoom { get; set; } = 1.0;
     public string PopupBlurMode { get; set; } = PopupBlurAcrylic;
     public int PopupOpacity { get; set; } = DefaultPopupOpacity;
+    public bool CodexEnabled { get; set; } = true;
+    public bool ClaudeEnabled { get; set; } = true;
+    public int CodexPollIntervalSeconds { get; set; } = DefaultCodexPollIntervalSeconds;
+    public int ClaudePollIntervalSeconds { get; set; } = DefaultClaudePollIntervalSeconds;
+    public string? CodexCliPath { get; set; } = null;
+    public string? ClaudeCliPath { get; set; } = null;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -198,6 +210,10 @@ public sealed class OverlayConfig
         CockpitDataDir = string.IsNullOrWhiteSpace(CockpitDataDir) ? null : CockpitDataDir.Trim();
         AntigravityDataDir = string.IsNullOrWhiteSpace(AntigravityDataDir) ? null : AntigravityDataDir.Trim();
         AntigravityCliDataDir = string.IsNullOrWhiteSpace(AntigravityCliDataDir) ? null : AntigravityCliDataDir.Trim();
+        CodexPollIntervalSeconds = Math.Clamp(CodexPollIntervalSeconds, MinCodexPollIntervalSeconds, MaxCodexPollIntervalSeconds);
+        ClaudePollIntervalSeconds = Math.Clamp(ClaudePollIntervalSeconds, MinClaudePollIntervalSeconds, MaxClaudePollIntervalSeconds);
+        CodexCliPath = string.IsNullOrWhiteSpace(CodexCliPath) ? null : CodexCliPath.Trim();
+        ClaudeCliPath = string.IsNullOrWhiteSpace(ClaudeCliPath) ? null : ClaudeCliPath.Trim();
         SwitchPlatform = string.IsNullOrWhiteSpace(SwitchPlatform)
             ? CockpitProtocol.AntigravityIdePlatform
             : SwitchPlatform.Trim();

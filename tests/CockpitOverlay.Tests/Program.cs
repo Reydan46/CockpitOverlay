@@ -446,6 +446,11 @@ internal static class Program
                   "dashboardZoom": 2.5,
                   "popupBlurMode": "unknown",
                   "popupOpacity": 5,
+                  "codexEnabled": false,
+                  "codexPollIntervalSeconds": 5,
+                  "claudePollIntervalSeconds": 99999,
+                  "codexCliPath": "  C:\\bin\\codex.exe  ",
+                  "claudeCliPath": "   ",
                 }
                 """);
 
@@ -473,6 +478,12 @@ internal static class Program
             AssertEqual(cfg.DashboardZoom, OverlayConfig.MaxDashboardZoom, "DashboardZoom clamped to max");
             AssertEqual(cfg.PopupBlurMode, OverlayConfig.PopupBlurAcrylic, "Invalid PopupBlurMode normalized to acrylic");
             AssertEqual(cfg.PopupOpacity, OverlayConfig.MinPopupOpacity, "PopupOpacity clamped to min");
+            AssertEqual(cfg.CodexEnabled, false, "CodexEnabled loaded");
+            AssertEqual(cfg.ClaudeEnabled, true, "ClaudeEnabled default");
+            AssertEqual(cfg.CodexPollIntervalSeconds, OverlayConfig.MinCodexPollIntervalSeconds, "CodexPollIntervalSeconds clamped to min");
+            AssertEqual(cfg.ClaudePollIntervalSeconds, OverlayConfig.MaxClaudePollIntervalSeconds, "ClaudePollIntervalSeconds clamped to max");
+            AssertEqual(cfg.CodexCliPath, @"C:\bin\codex.exe", "CodexCliPath trimmed");
+            AssertEqual(cfg.ClaudeCliPath, (string?)null, "Whitespace ClaudeCliPath normalized to null");
 
             cfg.WidgetOffset = 120;
             cfg.WidgetStyle = " BARS ";
@@ -491,6 +502,11 @@ internal static class Program
             cfg.ColorLevels = false;
             cfg.SwitchPlatform = "antigravity";
             cfg.DashboardZoom = 1.2;
+            cfg.CodexEnabled = true;
+            cfg.ClaudeEnabled = false;
+            cfg.CodexPollIntervalSeconds = 180;
+            cfg.ClaudePollIntervalSeconds = 420;
+            cfg.ClaudeCliPath = "  C:\\bin\\claude.exe  ";
             cfg.Save(path);
 
             var reloaded = OverlayConfig.Load(path);
@@ -511,6 +527,12 @@ internal static class Program
             AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
             AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
             AssertEqual(reloaded.DashboardZoom, 1.2, "Saved DashboardZoom");
+            AssertEqual(reloaded.CodexEnabled, true, "Saved CodexEnabled");
+            AssertEqual(reloaded.ClaudeEnabled, false, "Saved ClaudeEnabled");
+            AssertEqual(reloaded.CodexPollIntervalSeconds, 180, "Saved CodexPollIntervalSeconds");
+            AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "Saved ClaudePollIntervalSeconds");
+            AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "Saved CodexCliPath");
+            AssertEqual(reloaded.ClaudeCliPath, @"C:\bin\claude.exe", "Saved ClaudeCliPath trimmed");
 
             reloaded.ResetWidgetAppearance();
             AssertEqual(reloaded.WidgetEnabled, false, "ResetWidgetAppearance preserves WidgetEnabled");
@@ -531,6 +553,12 @@ internal static class Program
             AssertEqual(reloaded.WidgetBarWidth, OverlayConfig.DefaultWidgetBarWidth, "ResetWidgetAppearance resets WidgetBarWidth");
             AssertEqual(reloaded.WidgetBarHeight, OverlayConfig.DefaultWidgetBarHeight, "ResetWidgetAppearance resets WidgetBarHeight");
             AssertEqual(reloaded.WidgetIconSize, OverlayConfig.DefaultWidgetIconSize, "ResetWidgetAppearance resets WidgetIconSize");
+            AssertEqual(reloaded.CodexEnabled, true, "ResetWidgetAppearance preserves CodexEnabled");
+            AssertEqual(reloaded.ClaudeEnabled, false, "ResetWidgetAppearance preserves ClaudeEnabled");
+            AssertEqual(reloaded.CodexPollIntervalSeconds, 180, "ResetWidgetAppearance preserves CodexPollIntervalSeconds");
+            AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "ResetWidgetAppearance preserves ClaudePollIntervalSeconds");
+            AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "ResetWidgetAppearance preserves CodexCliPath");
+            AssertEqual(reloaded.ClaudeCliPath, @"C:\bin\claude.exe", "ResetWidgetAppearance preserves ClaudeCliPath");
         }
         finally
         {

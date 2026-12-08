@@ -29,8 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::config::{DEFAULT_POPUP_OPACITY, POPUP_BLUR_ACRYLIC, POPUP_BLUR_OFF, POPUP_BLUR_SIMPLE};
 use crate::d2d_renderer::{D2dRenderer, DrawCtx, Rgba};
 use crate::ipc::{
-    AccountQuotaState, ActiveSessionContext, AnchorRect, ConnectionState, OverlaySnapshot,
-    QuotaWindow, SessionSurfaceKind,
+    AccountQuotaState, ActiveSessionContext, AnchorRect, ConnectionState, ExternalProviderSnapshot,
+    ExternalProviderStatus, OverlaySnapshot, QuotaWindow, SessionSurfaceKind,
 };
 use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 
@@ -74,6 +74,8 @@ const SKY_COLOR: Rgba = Rgba::rgb(0x38, 0xBD, 0xF8);
 const WARN_COLOR: Rgba = Rgba::rgb(0xFB, 0xBF, 0x24);
 const BAD_COLOR: Rgba = Rgba::rgb(0xF8, 0x71, 0x71);
 const PRO_DOT_COLOR: Rgba = Rgba::rgb(0x60, 0xA5, 0xFA);
+const PLUS_DOT_COLOR: Rgba = Rgba::rgb(0x34, 0xD3, 0x99);
+const MAX_DOT_COLOR: Rgba = Rgba::rgb(0xC0, 0x84, 0xFC);
 const FREE_DOT_COLOR: Rgba = Rgba::rgb(0x94, 0xA3, 0xB8);
 
 const TRACK_COLOR: Rgba = Rgba::rgba(0x1A, 0xFF, 0xFF, 0xFF);
@@ -273,6 +275,7 @@ struct PopupInner {
     others_anim_to: f32,
     last_anchor: Option<AnchorRect>,
     snapshot: OverlaySnapshot,
+    external_providers: Vec<ExternalProviderSnapshot>,
     is_refreshing: bool,
     switching_account_id: Option<String>,
     last_error: Option<String>,
@@ -316,6 +319,7 @@ impl QuotaPopup {
                 active_account: None,
                 other_accounts: Vec::new(),
             },
+            external_providers: Vec::new(),
             is_refreshing: false,
             switching_account_id: None,
             last_error: None,
@@ -377,6 +381,7 @@ impl QuotaPopup {
         &self,
         anchor: AnchorRect,
         snapshot: OverlaySnapshot,
+        external_providers: Vec<ExternalProviderSnapshot>,
         is_refreshing: bool,
         switching_account_id: Option<String>,
         last_error: Option<String>,
@@ -389,6 +394,7 @@ impl QuotaPopup {
             let mut inner = self.inner.borrow_mut();
             inner.last_anchor = Some(anchor);
             inner.snapshot = snapshot;
+            inner.external_providers = external_providers;
             inner.is_refreshing = is_refreshing;
             inner.switching_account_id = switching_account_id;
             inner.last_error = last_error;
@@ -411,6 +417,7 @@ impl QuotaPopup {
     pub fn update_if_visible(
         &self,
         snapshot: OverlaySnapshot,
+        external_providers: Vec<ExternalProviderSnapshot>,
         is_refreshing: bool,
         switching_account_id: Option<String>,
         last_error: Option<String>,
@@ -423,6 +430,7 @@ impl QuotaPopup {
         }
         let mut inner = self.inner.borrow_mut();
         inner.snapshot = snapshot;
+        inner.external_providers = external_providers;
         inner.is_refreshing = is_refreshing;
         inner.switching_account_id = switching_account_id;
         inner.last_error = last_error;
@@ -679,6 +687,13 @@ impl PopupInner {
         if others_section_h > 0.0 {
             total_content_h += 9.0 * s + 7.0 * s + others_section_h;
         }
+        let ext_sections_h: f32 = self
+            .external_providers
+            .iter()
+            .filter(|ext| ext.is_visible())
+            .map(|ext| 9.0 * s + 8.0 * s + measure_external_section_height(ext, s))
+            .sum();
+        total_content_h += ext_sections_h;
         if status_h > 0.0 {
             total_content_h += 6.0 * s + status_h;
         }
@@ -819,6 +834,7 @@ impl PopupInner {
 
         let mut new_hitboxes: Vec<Hitbox> = Vec::new();
         let snapshot = self.snapshot.clone();
+        let external_providers = self.external_providers.clone();
         let is_refreshing = self.is_refreshing;
         let switching_id = self.switching_account_id.clone();
         let color_levels = self.color_levels;
@@ -895,8 +911,11 @@ impl PopupInner {
 
                 let refresh_btn_sz = 24.0 * s;
                 let refresh_btn_x = x0 + content_w - refresh_btn_sz;
-                let refresh_enabled = snapshot.state == ConnectionState::Connected
+                let has_visible_ext = external_providers.iter().any(|p| p.is_visible());
+                let any_ext_refreshing = external_providers.iter().any(|p| p.is_refreshing);
+                let refresh_enabled = (snapshot.state == ConnectionState::Connected || has_visible_ext)
                     && !is_refreshing
+                    && !any_ext_refreshing
                     && switching_id.is_none();
                 let refresh_hovered =
                     refresh_enabled && hovered_action == Some(HitAction::Refresh);
@@ -1365,6 +1384,106 @@ impl PopupInner {
                     }
                 }
 
+                // --- External Providers (Codex / Claude) ---
+                for ext in &external_providers {
+                    if !ext.is_visible() {
+                        continue;
+                    }
+                    y += 9.0 * s;
+                    ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
+                    y += 8.0 * s;
+
+                    let sec_start_y = y;
+                    let dot_col = match ext.status {
+                        ExternalProviderStatus::Ready if ext.is_stale => WARN_COLOR,
+                        ExternalProviderStatus::Ready => GOOD_COLOR,
+                        ExternalProviderStatus::Loading => WARN_COLOR,
+                        ExternalProviderStatus::SignedOut
+                        | ExternalProviderStatus::Unsupported => MUTED_COLOR,
+                        _ => BAD_COLOR,
+                    };
+                    ctx.fill_ellipse(x0 + 4.0 * s, y + 9.0 * s, 3.0 * s, 3.0 * s, dot_col);
+
+                    let (name_w, name_h) =
+                        ctx.measure(None, true, 12.0 * s, &ext.display_name, None);
+                    ctx.draw_text(
+                        None,
+                        true,
+                        12.0 * s,
+                        &ext.display_name,
+                        x0 + 13.0 * s,
+                        y + (18.0 * s - name_h) / 2.0,
+                        TEXT_COLOR,
+                        None,
+                    );
+
+                    let badge = if ext.is_stale {
+                        Some(("STALE".to_string(), WARN_COLOR))
+                    } else {
+                        ext.subscription_tier.as_deref().and_then(format_tier_badge)
+                    };
+
+                    let mut right_edge = x0 + content_w;
+                    if let Some((ref label, badge_dot)) = badge {
+                        let bw = 54.0 * s;
+                        let bh = 17.0 * s;
+                        let bx = right_edge - bw;
+                        draw_style2_badge(ctx, bx, y + 0.5 * s, bw, bh, label, badge_dot, s);
+                        right_edge = bx - 6.0 * s;
+                    }
+
+                    if let Some(ref raw_email) = ext.email {
+                        let (local, _) = split_email_for_display(raw_email);
+                        let short_email = if local.is_empty() {
+                            raw_email.as_str()
+                        } else {
+                            local.as_str()
+                        };
+                        let email_x = x0 + 13.0 * s + name_w + 6.0 * s;
+                        let email_max_w = right_edge - email_x;
+                        if email_max_w > 18.0 * s {
+                            let (_, eh) = ctx.measure(None, false, 10.5 * s, short_email, None);
+                            ctx.draw_text_ellipsis(
+                                None,
+                                false,
+                                10.5 * s,
+                                short_email,
+                                email_x,
+                                y + (18.0 * s - eh) / 2.0,
+                                email_max_w,
+                                EMAIL_SUB_COLOR,
+                            );
+                        }
+                    }
+                    y += 18.0 * s;
+
+                    if let Some((ref note_text, note_col)) = external_note_text_and_color(ext) {
+                        y += 2.0 * s;
+                        ctx.draw_text_ellipsis(
+                            None,
+                            false,
+                            11.0 * s,
+                            note_text,
+                            x0,
+                            y,
+                            content_w,
+                            note_col,
+                        );
+                        y += 14.0 * s;
+                    }
+
+                    if ext.has_quotas() {
+                        let rows = build_external_rows(ext, now_ms, color_levels);
+                        y += 4.0 * s;
+                        for r in &rows {
+                            draw_quota_row(ctx, x0, y + 2.0 * s, content_w, r, s);
+                            y += 20.0 * s;
+                        }
+                    }
+
+                    y = sec_start_y + measure_external_section_height(ext, s);
+                }
+
                 // --- Transient Status / Error Banner (no Updated: footer) ---
                 if let Some((ref banner_str, banner_col)) = status_banner {
                     y += 6.0 * s;
@@ -1524,6 +1643,15 @@ pub fn format_tier_badge(raw: &str) -> Option<(String, Rgba)> {
     if lower.contains("ultra") {
         return Some(("ULTRA".to_string(), WARN_COLOR));
     }
+    if lower.contains("promax") || lower.contains("max") {
+        return Some(("MAX".to_string(), MAX_DOT_COLOR));
+    }
+    if lower.contains("plus") {
+        return Some(("PLUS".to_string(), PLUS_DOT_COLOR));
+    }
+    if lower.contains("team") {
+        return Some(("TEAM".to_string(), SKY_COLOR));
+    }
     if lower.contains("pro") {
         return Some(("PRO".to_string(), PRO_DOT_COLOR));
     }
@@ -1570,6 +1698,71 @@ fn build_rows(acc: &AccountQuotaState, now_ms: i64, color_levels: bool) -> Vec<Q
     rows.push(to_row("5h", acc.five_hour.as_ref(), now_ms, color_levels));
     rows.push(to_row("Week", acc.weekly.as_ref(), now_ms, color_levels));
     for ex in &acc.extra_windows {
+        rows.push(to_row(&ex.label, Some(ex), now_ms, color_levels));
+    }
+    rows
+}
+
+fn external_note_text_and_color(ext: &ExternalProviderSnapshot) -> Option<(String, Rgba)> {
+    if ext.is_stale {
+        let text = ext
+            .status_message
+            .clone()
+            .unwrap_or_else(|| "Showing cached data (refresh failed)".to_string());
+        Some((text, WARN_COLOR))
+    } else if !ext.has_quotas() {
+        let text = ext.status_message.clone().unwrap_or_else(|| {
+            if ext.status == ExternalProviderStatus::Loading {
+                "Loading quotas…".to_string()
+            } else {
+                "Unavailable".to_string()
+            }
+        });
+        let col = if ext.status == ExternalProviderStatus::Error {
+            BAD_COLOR
+        } else {
+            MUTED_COLOR
+        };
+        Some((text, col))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn measure_external_section_height(ext: &ExternalProviderSnapshot, s: f32) -> f32 {
+    if !ext.is_visible() {
+        return 0.0;
+    }
+    let has_note = ext.is_stale || !ext.has_quotas();
+    let note_h = if has_note { 16.0 * s } else { 0.0 };
+    let row_count = if ext.has_quotas() {
+        (ext.five_hour.is_some() as usize)
+            + (ext.weekly.is_some() as usize)
+            + ext.extra_windows.len()
+    } else {
+        0
+    };
+    let rows_h = if row_count > 0 {
+        4.0 * s + row_count as f32 * (20.0 * s)
+    } else {
+        0.0
+    };
+    (18.0 * s + note_h + rows_h).ceil()
+}
+
+fn build_external_rows(
+    ext: &ExternalProviderSnapshot,
+    now_ms: i64,
+    color_levels: bool,
+) -> Vec<QuotaRowData> {
+    let mut rows = Vec::with_capacity(2 + ext.extra_windows.len());
+    if let Some(ref w) = ext.five_hour {
+        rows.push(to_row("5h", Some(w), now_ms, color_levels));
+    }
+    if let Some(ref w) = ext.weekly {
+        rows.push(to_row("Week", Some(w), now_ms, color_levels));
+    }
+    for ex in &ext.extra_windows {
         rows.push(to_row(&ex.label, Some(ex), now_ms, color_levels));
     }
     rows
@@ -1957,6 +2150,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::ProviderKind;
 
     #[test]
     fn formats_compact_tokens_and_local_hms() {
@@ -1985,6 +2179,22 @@ mod tests {
         let (lbl, col) = format_tier_badge("free").unwrap();
         assert_eq!(lbl, "FREE");
         assert_eq!(col, FREE_DOT_COLOR);
+
+        let (lbl, col) = format_tier_badge("plus").unwrap();
+        assert_eq!(lbl, "PLUS");
+        assert_eq!(col, PLUS_DOT_COLOR);
+
+        let (lbl, col) = format_tier_badge("max").unwrap();
+        assert_eq!(lbl, "MAX");
+        assert_eq!(col, MAX_DOT_COLOR);
+
+        let (lbl, col) = format_tier_badge("promax").unwrap();
+        assert_eq!(lbl, "MAX");
+        assert_eq!(col, MAX_DOT_COLOR);
+
+        let (lbl, col) = format_tier_badge("team").unwrap();
+        assert_eq!(lbl, "TEAM");
+        assert_eq!(col, SKY_COLOR);
 
         let (lbl, _) = format_tier_badge("g1-enterprise-tier").unwrap();
         assert_eq!(lbl, "ENTERP");
@@ -2016,5 +2226,47 @@ mod tests {
         let (x, y) = compute_window_position(Some(&anchor), 1.0, 296, 170);
         assert!(x >= 0);
         assert!(y < 1030);
+    }
+
+    #[test]
+    fn measures_external_provider_section_heights() {
+        let hidden = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::NotInstalled,
+            None,
+        );
+        assert_eq!(measure_external_section_height(&hidden, 1.0), 0.0);
+
+        let loading = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::Loading,
+            Some("Checking Claude quotas…".into()),
+        );
+        assert_eq!(measure_external_section_height(&loading, 1.0), 34.0);
+
+        let mut ready = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Ready,
+            None,
+        );
+        ready.five_hour = Some(QuotaWindow {
+            id: "codex-5h".into(),
+            label: "5h".into(),
+            percentage: 100,
+            reset_at: None,
+            is_exhausted: false,
+        });
+        ready.weekly = Some(QuotaWindow {
+            id: "codex-weekly".into(),
+            label: "Week".into(),
+            percentage: 74,
+            reset_at: None,
+            is_exhausted: false,
+        });
+        assert_eq!(measure_external_section_height(&ready, 1.0), 62.0);
+
+        ready.is_stale = true;
+        ready.status_message = Some("Timeout".into());
+        assert_eq!(measure_external_section_height(&ready, 1.0), 78.0);
     }
 }

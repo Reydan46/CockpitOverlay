@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
+mod cli_providers;
 mod config;
 mod context_monitor;
 mod d2d_renderer;
@@ -43,9 +44,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_APP, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
 };
 
+use crate::cli_providers::{ExternalProvidersConfig, ExternalProvidersHandle};
 use crate::config::OverlayConfig;
 use crate::d2d_renderer::D2dRenderer;
-use crate::ipc::{ActiveSessionContext, AnchorRect, ConnectionState, HostToUiMessage, OverlaySnapshot, UiToHostMessage};
+use crate::ipc::{
+    ActiveSessionContext, AnchorRect, ConnectionState, ExternalProviderSnapshot,
+    ExternalProviderStatus, HostToUiMessage, OverlaySnapshot, ProviderKind, UiToHostMessage,
+};
 use crate::ipc_server::{UiHostBridge, UiMode};
 use crate::quota_popup::{PopupEvent, QuotaPopup};
 use crate::taskbar_widget::{TaskbarWidget, WidgetAppearance, WidgetEvent};
@@ -66,6 +71,7 @@ const TIMER_DISPLAY_SYNC: usize = 4;
 
 enum AppEvent {
     MonitorUpdated(MonitorUpdate),
+    ExternalProviderUpdated(ExternalProviderSnapshot),
     ContextUpdated(Option<ActiveSessionContext>),
     UiMessage(UiToHostMessage),
     Wake,
@@ -84,6 +90,7 @@ struct CliArgs {
     pipe_name: String,
     show_version: bool,
     run_check: bool,
+    probe_providers: bool,
     allow_multiple: bool,
 }
 
@@ -94,6 +101,7 @@ fn parse_args() -> CliArgs {
         pipe_name: "CockpitOverlay.Ipc".to_string(),
         show_version: false,
         run_check: false,
+        probe_providers: false,
         allow_multiple: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,6 +110,7 @@ fn parse_args() -> CliArgs {
         match args[i].as_str() {
             "--version" => out.show_version = true,
             "--check" => out.run_check = true,
+            "--probe-providers" => out.probe_providers = true,
             "--allow-multiple" => out.allow_multiple = true,
             "--config" if i + 1 < args.len() => {
                 i += 1;
@@ -134,6 +143,22 @@ fn main() {
         let probe = HostToUiMessage::Shutdown;
         if let Ok(json) = serde_json::to_string(&probe) {
             println!("ok: {json}");
+        }
+        return;
+    }
+    if cli.probe_providers {
+        let config_path = cli.config_path.unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("cockpit-overlay.json")))
+                .unwrap_or_else(|| PathBuf::from("cockpit-overlay.json"))
+        });
+        let cfg = OverlayConfig::load(&config_path);
+        let ext_cfg = ExternalProvidersConfig::from(&cfg);
+        let snapshots = cli_providers::probe_all_once(&ext_cfg, APP_VERSION);
+        match serde_json::to_string_pretty(&snapshots) {
+            Ok(json) => println!("{json}"),
+            Err(e) => eprintln!("Failed to serialize snapshots: {e}"),
         }
         return;
     }
@@ -309,6 +334,40 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         )
     };
 
+    let mut external_monitor = {
+        let tx = ev_tx.clone();
+        ExternalProvidersHandle::start(
+            ExternalProvidersConfig::from(&cfg),
+            APP_VERSION.to_string(),
+            Box::new(move |snap| {
+                if tx.send(AppEvent::ExternalProviderUpdated(snap)).is_ok() && host_hwnd != 0 {
+                    unsafe {
+                        PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+                    }
+                }
+            }),
+        )
+    };
+
+    let initial_codex = ExternalProviderSnapshot::empty(
+        ProviderKind::Codex,
+        if cfg.codex_enabled {
+            ExternalProviderStatus::Loading
+        } else {
+            ExternalProviderStatus::Disabled
+        },
+        None,
+    );
+    let initial_claude = ExternalProviderSnapshot::empty(
+        ProviderKind::Claude,
+        if cfg.claude_enabled {
+            ExternalProviderStatus::Loading
+        } else {
+            ExternalProviderStatus::Disabled
+        },
+        None,
+    );
+
     let mut state = HostState {
         config_path: &config_path,
         cfg: &mut cfg,
@@ -319,6 +378,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         tray: &tray,
         bridge: &mut bridge,
         monitor: &mut monitor,
+        external_monitor: &mut external_monitor,
         ctx_dirs: &ctx_dirs,
         ctx_wake: &ctx_wake,
         host_hwnd,
@@ -340,6 +400,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
             switching_account_id: None,
             last_error_message: None,
         },
+        external_providers: [initial_codex, initial_claude],
         last_context: None,
     };
 
@@ -383,6 +444,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
     state.widgets.clear();
     bridge.shutdown();
     monitor.shutdown();
+    external_monitor.shutdown();
 
     ctx_stop.store(true, Ordering::Release);
     {
@@ -428,6 +490,7 @@ struct HostState<'a> {
     tray: &'a TrayIcon,
     bridge: &'a mut UiHostBridge,
     monitor: &'a mut QuotaMonitorHandle,
+    external_monitor: &'a mut ExternalProvidersHandle,
     ctx_dirs: &'a Arc<Mutex<(Option<String>, Option<String>)>>,
     ctx_wake: &'a Arc<(Mutex<bool>, Condvar)>,
     host_hwnd: isize,
@@ -437,6 +500,7 @@ struct HostState<'a> {
     popup_visible: bool,
     popup_hover: bool,
     last_monitor: MonitorUpdate,
+    external_providers: [ExternalProviderSnapshot; 2],
     last_context: Option<ActiveSessionContext>,
 }
 
@@ -477,6 +541,14 @@ impl HostState<'_> {
                 self.last_monitor = upd;
                 self.refresh_views();
             }
+            AppEvent::ExternalProviderUpdated(snap) => {
+                match snap.provider {
+                    ProviderKind::Codex => self.external_providers[0] = snap,
+                    ProviderKind::Claude => self.external_providers[1] = snap,
+                    ProviderKind::Antigravity => {}
+                }
+                self.refresh_views();
+            }
             AppEvent::ContextUpdated(ctx) => {
                 self.last_context = ctx;
                 self.refresh_views();
@@ -497,6 +569,7 @@ impl HostState<'_> {
                 }
                 UiToHostMessage::Refresh => {
                     self.monitor.send(MonitorCommand::Refresh { force: true });
+                    self.external_monitor.refresh_all();
                 }
                 UiToHostMessage::SwitchAccount { account_id } => {
                     self.monitor.send(MonitorCommand::SwitchAccount { account_id });
@@ -588,6 +661,7 @@ impl HostState<'_> {
         match ev {
             PopupEvent::Refresh => {
                 self.monitor.send(MonitorCommand::Refresh { force: true });
+                self.external_monitor.refresh_all();
             }
             PopupEvent::SwitchAccount(account_id) => {
                 self.monitor.send(MonitorCommand::SwitchAccount { account_id });
@@ -617,6 +691,7 @@ impl HostState<'_> {
             }
             TrayEvent::ForceRefresh => {
                 self.monitor.send(MonitorCommand::Refresh { force: true });
+                self.external_monitor.refresh_all();
                 false
             }
             TrayEvent::ToggleWidget => {
@@ -777,6 +852,12 @@ impl HostState<'_> {
             || next_cfg.switch_platform != self.cfg.switch_platform;
         let ctx_changed = next_cfg.antigravity_data_dir != self.cfg.antigravity_data_dir
             || next_cfg.antigravity_cli_data_dir != self.cfg.antigravity_cli_data_dir;
+        let ext_changed = next_cfg.codex_enabled != self.cfg.codex_enabled
+            || next_cfg.claude_enabled != self.cfg.claude_enabled
+            || next_cfg.codex_poll_interval_seconds != self.cfg.codex_poll_interval_seconds
+            || next_cfg.claude_poll_interval_seconds != self.cfg.claude_poll_interval_seconds
+            || next_cfg.codex_cli_path != self.cfg.codex_cli_path
+            || next_cfg.claude_cli_path != self.cfg.claude_cli_path;
 
         *self.cfg = next_cfg;
         if self.cfg.widget_fixed_position != prev_fixed && !self.widgets.is_empty() {
@@ -789,6 +870,10 @@ impl HostState<'_> {
                 poll_interval_secs: self.cfg.poll_interval_seconds as u64,
                 switch_platform: self.cfg.switch_platform.clone(),
             });
+        }
+        if ext_changed {
+            self.external_monitor
+                .update_config(ExternalProvidersConfig::from(&*self.cfg));
         }
         if ctx_changed {
             if let Ok(mut g) = self.ctx_dirs.lock() {
@@ -881,6 +966,7 @@ impl HostState<'_> {
 
         self.popup.update_if_visible(
             snap.clone(),
+            self.external_providers.to_vec(),
             self.last_monitor.is_refreshing,
             self.last_monitor.switching_account_id.clone(),
             self.last_monitor.last_error_message.clone(),
@@ -891,6 +977,7 @@ impl HostState<'_> {
 
         self.tray.update_state(
             &snap,
+            &self.external_providers,
             self.last_monitor.is_refreshing,
             self.cfg.widget_enabled && !self.widgets.is_empty(),
             self.cfg.widget_pinned,
@@ -931,6 +1018,7 @@ impl HostState<'_> {
         self.popup.show(
             anchor,
             self.last_monitor.snapshot.clone(),
+            self.external_providers.to_vec(),
             self.last_monitor.is_refreshing,
             self.last_monitor.switching_account_id.clone(),
             self.last_monitor.last_error_message.clone(),

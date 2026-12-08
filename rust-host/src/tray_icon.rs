@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
-use crate::ipc::{ConnectionState, OverlaySnapshot};
+use crate::ipc::{ConnectionState, ExternalProviderSnapshot, OverlaySnapshot};
 use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 use crate::taskbar_discovery::TaskbarTarget;
 
@@ -71,6 +71,7 @@ struct TrayInner {
     app_version: String,
     account_text: String,
     quota_text: String,
+    extra_menu_lines: Vec<String>,
     tooltip_text: String,
     refresh_enabled: bool,
     widget_on: bool,
@@ -122,6 +123,7 @@ impl TrayIcon {
             app_version: app_version.to_string(),
             account_text: "Antigravity: —".to_string(),
             quota_text: "Quotas: —".to_string(),
+            extra_menu_lines: Vec::new(),
             tooltip_text: initial_tip,
             refresh_enabled: false,
             widget_on: true,
@@ -164,6 +166,7 @@ impl TrayIcon {
     pub fn update_state(
         &self,
         snapshot: &OverlaySnapshot,
+        external_providers: &[ExternalProviderSnapshot],
         is_refreshing: bool,
         widget_on: bool,
         widget_pinned: bool,
@@ -175,21 +178,68 @@ impl TrayIcon {
         inner.widget_pinned = widget_pinned;
         inner.widget_fixed_position = widget_fixed_position;
         inner.autostart = autostart;
-        inner.refresh_enabled =
-            snapshot.state == ConnectionState::Connected && !is_refreshing;
 
-        let next_tip = if snapshot.state != ConnectionState::Connected {
+        let any_ext_visible = external_providers.iter().any(|p| p.is_visible());
+        let any_ext_refreshing = external_providers.iter().any(|p| p.is_refreshing);
+        inner.refresh_enabled =
+            (snapshot.state == ConnectionState::Connected || any_ext_visible)
+                && !is_refreshing
+                && !any_ext_refreshing;
+
+        let mut extra_menu_lines = Vec::new();
+        let mut tip_extra_parts = Vec::new();
+        for ext in external_providers {
+            if !ext.is_visible() || !ext.has_quotas() {
+                continue;
+            }
+            let tier = ext
+                .subscription_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!(" [{}]", t.to_ascii_uppercase()))
+                .unwrap_or_default();
+
+            let mut menu_parts = Vec::new();
+            let mut tip_parts = Vec::new();
+            if let Some(ref w) = ext.five_hour {
+                menu_parts.push(format!("5h {}%", w.percentage));
+                tip_parts.push(format!("5h {}%", w.percentage));
+            }
+            if let Some(ref w) = ext.weekly {
+                menu_parts.push(format!("Week {}%", w.percentage));
+                tip_parts.push(format!("W {}%", w.percentage));
+            }
+            if menu_parts.is_empty() {
+                if let Some(ex) = ext.extra_windows.first() {
+                    menu_parts.push(format!("{} {}%", ex.label, ex.percentage));
+                    tip_parts.push(format!("{} {}%", ex.label, ex.percentage));
+                }
+            }
+            if !menu_parts.is_empty() {
+                extra_menu_lines.push(escape_menu_text(&format!(
+                    "{}{}: {}",
+                    ext.display_name,
+                    tier,
+                    menu_parts.join("  •  ")
+                )));
+                tip_extra_parts.push(format!("{}: {}", ext.display_name, tip_parts.join(" ")));
+            }
+        }
+        inner.extra_menu_lines = extra_menu_lines;
+
+        let base_tip = if snapshot.state != ConnectionState::Connected {
             let status = snapshot
                 .status_message
                 .as_deref()
                 .unwrap_or("Waiting for Cockpit Tools");
             inner.account_text = "Antigravity: offline".to_string();
             inner.quota_text = escape_menu_text(status);
-            truncate_tooltip(&format!(
+            format!(
                 "CockpitOverlay v{} — {}",
                 inner.app_version,
                 snapshot.status_message.as_deref().unwrap_or("offline")
-            ))
+            )
         } else if let Some(ref active) = snapshot.active_account {
             let tier = active
                 .subscription_tier
@@ -219,11 +269,17 @@ impl TrayIcon {
                 .unwrap_or_else(|| "Week: —".to_string());
 
             inner.quota_text = escape_menu_text(&format!("{s5}  •  {sw}"));
-            truncate_tooltip(&format!("{}\n{s5} | {sw}", active.email))
+            format!("{}\n{s5} | {sw}", active.email)
         } else {
             inner.account_text = "Antigravity: no accounts".to_string();
             inner.quota_text = "Quotas: —".to_string();
             "CockpitOverlay — no accounts".to_string()
+        };
+
+        let next_tip = if tip_extra_parts.is_empty() {
+            truncate_tooltip(&base_tip)
+        } else {
+            truncate_tooltip(&format!("{base_tip}\n{}", tip_extra_parts.join(" | ")))
         };
 
         if inner.tooltip_text != next_tip {
@@ -276,7 +332,7 @@ fn show_menu_internal<F>(inner_rc: &Rc<RefCell<TrayInner>>, on_menu_opening: Opt
 where
     F: FnOnce(),
 {
-    let (hwnd, app_ver, acc_text, q_text, refresh_on, widget_on, widget_pinned, widget_fixed_position, autostart) = {
+    let (hwnd, app_ver, acc_text, q_text, extra_lines, refresh_on, widget_on, widget_pinned, widget_fixed_position, autostart) = {
         let mut inner = inner_rc.borrow_mut();
         if inner.is_menu_open || inner.hwnd == 0 {
             return;
@@ -287,6 +343,7 @@ where
             inner.app_version.clone(),
             inner.account_text.clone(),
             inner.quota_text.clone(),
+            inner.extra_menu_lines.clone(),
             inner.refresh_enabled,
             inner.widget_on,
             inner.widget_pinned,
@@ -335,6 +392,9 @@ where
     );
     append_str(hmenu, MF_STRING | MF_GRAYED, 0, &acc_text);
     append_str(hmenu, MF_STRING | MF_GRAYED, 0, &q_text);
+    for line in &extra_lines {
+        append_str(hmenu, MF_STRING | MF_GRAYED, 0, line);
+    }
     unsafe {
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
     }

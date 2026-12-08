@@ -13,6 +13,12 @@ use crate::protocol::ANTIGRAVITY_IDE_PLATFORM;
 pub const MIN_POLL_INTERVAL_SECONDS: i32 = 5;
 pub const MAX_POLL_INTERVAL_SECONDS: i32 = 600;
 pub const DEFAULT_POLL_INTERVAL_SECONDS: i32 = 30;
+pub const MIN_CODEX_POLL_INTERVAL_SECONDS: i32 = 30;
+pub const MAX_CODEX_POLL_INTERVAL_SECONDS: i32 = 1800;
+pub const DEFAULT_CODEX_POLL_INTERVAL_SECONDS: i32 = 120;
+pub const MIN_CLAUDE_POLL_INTERVAL_SECONDS: i32 = 60;
+pub const MAX_CLAUDE_POLL_INTERVAL_SECONDS: i32 = 3600;
+pub const DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS: i32 = 600;
 pub const MIN_DASHBOARD_ZOOM: f64 = 0.75;
 pub const MAX_DASHBOARD_ZOOM: f64 = 1.60;
 pub const MIN_WIDGET_FONT_SCALE: f64 = 0.80;
@@ -86,6 +92,14 @@ pub struct OverlayConfig {
     pub dashboard_zoom: f64,
     pub popup_blur_mode: String,
     pub popup_opacity: i32,
+    pub codex_enabled: bool,
+    pub claude_enabled: bool,
+    pub codex_poll_interval_seconds: i32,
+    pub claude_poll_interval_seconds: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_cli_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_cli_path: Option<String>,
 }
 
 impl Default for OverlayConfig {
@@ -119,6 +133,12 @@ impl Default for OverlayConfig {
             dashboard_zoom: 1.0,
             popup_blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
             popup_opacity: DEFAULT_POPUP_OPACITY,
+            codex_enabled: true,
+            claude_enabled: true,
+            codex_poll_interval_seconds: DEFAULT_CODEX_POLL_INTERVAL_SECONDS,
+            claude_poll_interval_seconds: DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS,
+            codex_cli_path: None,
+            claude_cli_path: None,
         }
     }
 }
@@ -279,6 +299,16 @@ impl OverlayConfig {
         self.cockpit_data_dir = normalize_opt_string(self.cockpit_data_dir.take());
         self.antigravity_data_dir = normalize_opt_string(self.antigravity_data_dir.take());
         self.antigravity_cli_data_dir = normalize_opt_string(self.antigravity_cli_data_dir.take());
+        self.codex_poll_interval_seconds = self.codex_poll_interval_seconds.clamp(
+            MIN_CODEX_POLL_INTERVAL_SECONDS,
+            MAX_CODEX_POLL_INTERVAL_SECONDS,
+        );
+        self.claude_poll_interval_seconds = self.claude_poll_interval_seconds.clamp(
+            MIN_CLAUDE_POLL_INTERVAL_SECONDS,
+            MAX_CLAUDE_POLL_INTERVAL_SECONDS,
+        );
+        self.codex_cli_path = normalize_opt_string(self.codex_cli_path.take());
+        self.claude_cli_path = normalize_opt_string(self.claude_cli_path.take());
         let platform = self.switch_platform.trim();
         self.switch_platform = if platform.is_empty() {
             ANTIGRAVITY_IDE_PLATFORM.to_string()
@@ -711,6 +741,12 @@ mod tests {
             "colorLevels": false,
             "popupBlurMode": "BLUR",
             "popupOpacity": 5,
+            "codexEnabled": false,
+            "claudeEnabled": true,
+            "codexPollIntervalSeconds": 5,
+            "claudePollIntervalSeconds": 99999,
+            "codexCliPath": "  C:\\bin\\codex.exe  ",
+            "claudeCliPath": "   ",
         }"#;
         fs::write(&path, jsonc).unwrap();
 
@@ -732,12 +768,27 @@ mod tests {
         assert!(!cfg.color_levels);
         assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_SIMPLE);
         assert_eq!(cfg.popup_opacity, MIN_POPUP_OPACITY);
+        assert!(!cfg.codex_enabled);
+        assert!(cfg.claude_enabled);
+        assert_eq!(cfg.codex_poll_interval_seconds, MIN_CODEX_POLL_INTERVAL_SECONDS);
+        assert_eq!(cfg.claude_poll_interval_seconds, MAX_CLAUDE_POLL_INTERVAL_SECONDS);
+        assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
+        assert_eq!(cfg.claude_cli_path, None);
 
         cfg.reset_widget_appearance();
         assert!(cfg.widget_pinned);
         assert!(cfg.widget_fixed_position);
         assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_ACRYLIC);
         assert_eq!(cfg.popup_opacity, DEFAULT_POPUP_OPACITY);
+        assert!(!cfg.codex_enabled);
+        assert_eq!(cfg.codex_poll_interval_seconds, MIN_CODEX_POLL_INTERVAL_SECONDS);
+        assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
+
+        let def_cfg = OverlayConfig::default();
+        assert!(def_cfg.codex_enabled);
+        assert!(def_cfg.claude_enabled);
+        assert_eq!(def_cfg.codex_poll_interval_seconds, DEFAULT_CODEX_POLL_INTERVAL_SECONDS);
+        assert_eq!(def_cfg.claude_poll_interval_seconds, DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS);
 
         let _ = fs::remove_dir_all(&dir);
     }

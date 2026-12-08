@@ -94,6 +94,96 @@ pub struct AnchorRect {
     pub scale: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Antigravity,
+    Codex,
+    Claude,
+}
+
+impl ProviderKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProviderKind::Antigravity => "Antigravity",
+            ProviderKind::Codex => "Codex",
+            ProviderKind::Claude => "Claude",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalProviderStatus {
+    Disabled,
+    NotInstalled,
+    Loading,
+    Ready,
+    SignedOut,
+    Unsupported,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalProviderSnapshot {
+    pub provider: ProviderKind,
+    pub display_name: String,
+    pub status: ExternalProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<QuotaWindow>,
+    #[serde(default)]
+    pub extra_windows: Vec<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_available: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    pub is_stale: bool,
+    pub is_refreshing: bool,
+}
+
+impl ExternalProviderSnapshot {
+    pub fn empty(
+        provider: ProviderKind,
+        status: ExternalProviderStatus,
+        status_message: Option<String>,
+    ) -> Self {
+        Self {
+            provider,
+            display_name: provider.display_name().to_string(),
+            status,
+            status_message,
+            email: None,
+            subscription_tier: None,
+            five_hour: None,
+            weekly: None,
+            extra_windows: Vec::new(),
+            reset_credits_available: None,
+            last_synced_at: None,
+            is_stale: false,
+            is_refreshing: false,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        !matches!(
+            self.status,
+            ExternalProviderStatus::Disabled | ExternalProviderStatus::NotInstalled
+        )
+    }
+
+    pub fn has_quotas(&self) -> bool {
+        self.five_hour.is_some() || self.weekly.is_some() || !self.extra_windows.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToUiMessage {
@@ -294,5 +384,58 @@ mod tests {
             let reparsed: UiToHostMessage = serde_json::from_str(&serialized).unwrap();
             assert_eq!(reparsed, expected);
         }
+    }
+
+    #[test]
+    fn external_provider_snapshot_roundtrips_json() {
+        let mut snap = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Ready,
+            None,
+        );
+        snap.email = Some("dev@example.com".into());
+        snap.subscription_tier = Some("plus".into());
+        snap.five_hour = Some(QuotaWindow {
+            id: "codex-5h".into(),
+            label: "5h".into(),
+            percentage: 92,
+            reset_at: Some("2026-12-08T18:00:00Z".into()),
+            is_exhausted: false,
+        });
+        snap.weekly = Some(QuotaWindow {
+            id: "codex-weekly".into(),
+            label: "Week".into(),
+            percentage: 74,
+            reset_at: Some("2026-12-12T06:00:00Z".into()),
+            is_exhausted: false,
+        });
+        snap.extra_windows.push(QuotaWindow {
+            id: "sonnet".into(),
+            label: "Sonnet".into(),
+            percentage: 80,
+            reset_at: None,
+            is_exhausted: false,
+        });
+        snap.reset_credits_available = Some(2);
+        snap.last_synced_at = Some("2026-12-08T15:00:00Z".into());
+
+        assert!(snap.is_visible());
+        assert!(snap.has_quotas());
+
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains(r#""provider":"codex""#));
+        assert!(json.contains(r#""displayName":"Codex""#));
+        assert!(json.contains(r#""resetCreditsAvailable":2"#));
+
+        let decoded: ExternalProviderSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snap);
+
+        let hidden = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::NotInstalled,
+            None,
+        );
+        assert!(!hidden.is_visible());
+        assert!(!hidden.has_quotas());
     }
 }
