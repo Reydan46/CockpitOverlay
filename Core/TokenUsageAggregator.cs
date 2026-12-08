@@ -252,6 +252,7 @@ public static class TokenUsageAggregator
     {
         SessionSurfaceKind.VsCode => "VS Code",
         SessionSurfaceKind.Cli => "CLI (agy)",
+        SessionSurfaceKind.T3 => "T3 Code",
         SessionSurfaceKind.Subagent => "Субагент",
         SessionSurfaceKind.Swarm => "Рой (Swarm)",
         _ => "Другое",
@@ -347,6 +348,7 @@ public static class TokenUsageAggregator
         {
             [SessionSurfaceKind.VsCode] = new(),
             [SessionSurfaceKind.Cli] = new(),
+            [SessionSurfaceKind.T3] = new(),
             [SessionSurfaceKind.Subagent] = new(),
             [SessionSurfaceKind.Swarm] = new(),
         };
@@ -686,6 +688,7 @@ public static class TokenUsageAggregator
         {
             SessionSurfaceKind.VsCode,
             SessionSurfaceKind.Cli,
+            SessionSurfaceKind.T3,
             SessionSurfaceKind.Subagent,
             SessionSurfaceKind.Swarm,
         };

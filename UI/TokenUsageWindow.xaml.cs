@@ -71,6 +71,10 @@ public partial class TokenUsageWindow : Window
     private static readonly SolidColorBrush CliBorder = Freeze(Color.FromArgb(0x55, 0x38, 0xBD, 0xF8));
     private static readonly SolidColorBrush CliFg = Freeze(Color.FromRgb(0x56, 0xCC, 0xFC));
 
+    private static readonly SolidColorBrush T3Bg = Freeze(Color.FromArgb(0x28, 0xF5, 0x9E, 0x0B));
+    private static readonly SolidColorBrush T3Border = Freeze(Color.FromArgb(0x55, 0xF5, 0x9E, 0x0B));
+    private static readonly SolidColorBrush T3Fg = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
+
     private static readonly SolidColorBrush SubagentBg = Freeze(Color.FromArgb(0x28, 0xA7, 0x8B, 0xFA));
     private static readonly SolidColorBrush SubagentBorder = Freeze(Color.FromArgb(0x55, 0xA7, 0x8B, 0xFA));
     private static readonly SolidColorBrush SubagentFg = Freeze(Color.FromRgb(0xC0, 0xAA, 0xFF));
@@ -422,6 +426,7 @@ public partial class TokenUsageWindow : Window
             new ComboChoice<SessionSurfaceKind?>(null, "Все источники"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.VsCode, "VS Code / IDE"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Cli, "CLI (agy)"),
+            new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.T3, "T3 Code"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Subagent, "Субагенты"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Swarm, "Рой (Swarm)"),
         };
@@ -512,15 +517,21 @@ public partial class TokenUsageWindow : Window
         }
 
         // Compact header status badge
-        bool bothOk = currentScan.IdeDirExists || currentScan.CliDirExists;
-        StoresStatusDot.Fill = bothOk ? GoodDotBrush : WarnDotBrush;
-        var storesLabel = currentScan.IdeDirExists && currentScan.CliDirExists
-            ? "IDE+CLI"
-            : currentScan.IdeDirExists ? "IDE" : currentScan.CliDirExists ? "CLI" : "Нет БД";
+        var storeParts = new List<string>(3);
+        if (currentScan.IdeDirExists) storeParts.Add("IDE");
+        if (currentScan.CliDirExists) storeParts.Add("CLI");
+        if (currentScan.T3DirExists) storeParts.Add("T3");
+        bool anyOk = storeParts.Count > 0;
+        StoresStatusDot.Fill = anyOk ? GoodDotBrush : WarnDotBrush;
+        var storesLabel = anyOk ? string.Join("+", storeParts) : "Нет БД";
+        var t3Summary = currentScan.T3DirExists && currentScan.T3DataDirs is { Count: > 0 }
+            ? $"{string.Join(", ", currentScan.T3DataDirs)} (найдена)"
+            : "~/.t3/userdata/providers/antigravity (нет)";
         ScanStatsText.Text = $"{storesLabel} · {currentScan.DbFilesChecked} БД · {currentScan.DurationMs} мс";
         StoresStatusBadge.ToolTip =
             $"IDE / VS Code: {currentScan.IdeDataDir} ({(currentScan.IdeDirExists ? "найдена" : "нет")})\n" +
             $"CLI (agy): {currentScan.CliDataDir} ({(currentScan.CliDirExists ? "найдена" : "нет")})\n" +
+            $"T3 Code (ACP): {t3Summary}\n" +
             $"Проверено БД: {currentScan.DbFilesChecked} (кэш: {currentScan.CacheHits}, новых: {currentScan.CacheMisses})\n" +
             $"Синхронизировано: {currentScan.SyncedAt.ToLocalTime():dd.MM.yyyy HH:mm:ss}";
 
@@ -2317,6 +2328,7 @@ public partial class TokenUsageWindow : Window
     private static (Brush Bg, Brush Border, Brush Fg) GetSurfaceBrushes(SessionSurfaceKind surface) => surface switch
     {
         SessionSurfaceKind.Cli => (CliBg, CliBorder, CliFg),
+        SessionSurfaceKind.T3 => (T3Bg, T3Border, T3Fg),
         SessionSurfaceKind.Subagent => (SubagentBg, SubagentBorder, SubagentFg),
         SessionSurfaceKind.Swarm => (SwarmBg, SwarmBorder, SwarmFg),
         _ => (VsCodeBg, VsCodeBorder, VsCodeFg),

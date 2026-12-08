@@ -9,6 +9,7 @@ public enum SessionSurfaceKind
     Cli = 1,
     Subagent = 2,
     Swarm = 3,
+    T3 = 4,
 }
 
 public enum SessionDataState
@@ -65,4 +66,6 @@ public sealed record TokenScanReport(
     int CacheMisses,
     long DurationMs,
     DateTimeOffset SyncedAt,
-    IReadOnlyList<SessionUsageEntry> Sessions);
+    IReadOnlyList<SessionUsageEntry> Sessions,
+    IReadOnlyList<string>? T3DataDirs = null,
+    bool T3DirExists = false);

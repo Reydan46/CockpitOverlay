@@ -749,10 +749,10 @@ impl PopupInner {
                         let iw = content_w - 20.0 * s;
                         let iy = y + 8.0 * s;
 
-                        let surf = if sc.surface == SessionSurfaceKind::Cli {
-                            "CLI"
-                        } else {
-                            "IDE"
+                        let surf = match sc.surface {
+                            SessionSurfaceKind::Cli => "CLI",
+                            SessionSurfaceKind::T3 => "T3",
+                            _ => "IDE",
                         };
                         let (bw, bh) = measure_badge(ctx, surf, s);
                         let bx = ix + iw - bw;

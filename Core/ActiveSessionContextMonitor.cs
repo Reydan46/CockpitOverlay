@@ -99,6 +99,9 @@ public sealed class ActiveSessionContextMonitor : IDisposable
         TryAddWatcher(Path.Combine(ideDir, "conversations"));
         if (!string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase))
             TryAddWatcher(Path.Combine(cliDir, "conversations"));
+
+        foreach (var t3Dir in TokenUsageScanner.ResolveDistinctT3Directories(ideDir, cliDir))
+            TryAddWatcher(Path.Combine(t3Dir, "conversations"));
     }
 
     private void TryAddWatcher(string conversationsDir)
@@ -142,14 +145,18 @@ public sealed class ActiveSessionContextMonitor : IDisposable
 
     public static ActiveSessionContext? ScanLatestActiveSession(
         string? customIdeDir = null,
-        string? customCliDir = null)
+        string? customCliDir = null,
+        IReadOnlyList<string>? customT3Dirs = null)
     {
         var (ideDir, cliDir) = TokenUsageScanner.ResolveDataDirectories(customIdeDir, customCliDir);
+        var t3Dirs = TokenUsageScanner.ResolveDistinctT3Directories(ideDir, cliDir, customT3Dirs);
         var candidates = new List<DbCandidate>();
 
-        CollectCandidates(ideDir, isCli: false, candidates);
+        CollectCandidates(ideDir, isCli: false, isT3: false, candidates);
         if (!string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase))
-            CollectCandidates(cliDir, isCli: true, candidates);
+            CollectCandidates(cliDir, isCli: true, isT3: false, candidates);
+        foreach (var t3Dir in t3Dirs)
+            CollectCandidates(t3Dir, isCli: false, isT3: true, candidates);
 
         if (candidates.Count == 0)
             return null;
@@ -167,12 +174,18 @@ public sealed class ActiveSessionContextMonitor : IDisposable
             .Take(MaxCandidatesToInspect)
             .ToList();
 
-        var ideSummaryPath = Path.Combine(ideDir, "conversation_summaries.db");
-        var cliSummaryPath = Path.Combine(cliDir, "conversation_summaries.db");
+        var summarySources = new List<(string DbPath, bool IsCli)>
+        {
+            (Path.Combine(ideDir, "conversation_summaries.db"), false),
+        };
+        if (!string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase))
+            summarySources.Add((Path.Combine(cliDir, "conversation_summaries.db"), true));
+        foreach (var t3Dir in t3Dirs)
+            summarySources.Add((Path.Combine(t3Dir, "conversation_summaries.db"), false));
 
         foreach (var cand in ordered)
         {
-            var summary = ReadSingleSummary(ideSummaryPath, cliSummaryPath, cand.ConversationId);
+            var summary = ReadSingleSummary(summarySources, cand.ConversationId);
             if (summary is { IsSubagentOrSwarm: true })
                 continue;
 
@@ -180,12 +193,17 @@ public sealed class ActiveSessionContextMonitor : IDisposable
             if (parsed is null)
                 continue;
 
+            bool isT3 = cand.IsT3;
             bool isCli = cand.IsCli
                 || (summary?.IsCli == true)
                 || parsed.DbSourceCode == 17
                 || parsed.TrajectorySource.Contains("CLI", StringComparison.OrdinalIgnoreCase);
 
-            var surface = isCli ? SessionSurfaceKind.Cli : SessionSurfaceKind.VsCode;
+            var surface = isT3
+                ? SessionSurfaceKind.T3
+                : isCli
+                    ? SessionSurfaceKind.Cli
+                    : SessionSurfaceKind.VsCode;
             var title = TokenUsageScanner.ResolveTitle(cand.ConversationId, summary?.Title, summary?.Preview, summary?.AgentName);
             long maxCtx = TokenPricing.GetContextWindowTokens(parsed.ModelDisplayName, parsed.ProviderName);
             double fillPct = maxCtx > 0
@@ -207,7 +225,7 @@ public sealed class ActiveSessionContextMonitor : IDisposable
         return null;
     }
 
-    private static void CollectCandidates(string rootDir, bool isCli, List<DbCandidate> target)
+    private static void CollectCandidates(string rootDir, bool isCli, bool isT3, List<DbCandidate> target)
     {
         var convDir = Path.Combine(rootDir, "conversations");
         if (!Directory.Exists(convDir))
@@ -225,7 +243,7 @@ public sealed class ActiveSessionContextMonitor : IDisposable
                 if (mtime == DateTime.MinValue)
                     continue;
 
-                target.Add(new DbCandidate(id, file, isCli, mtime));
+                target.Add(new DbCandidate(id, file, isCli, isT3, mtime));
             }
         }
         catch
@@ -255,22 +273,33 @@ public sealed class ActiveSessionContextMonitor : IDisposable
         return best;
     }
 
-    private static SummarySnippet? ReadSingleSummary(string ideSummaryPath, string cliSummaryPath, string conversationId)
+    private static SummarySnippet? ReadSingleSummary(
+        IReadOnlyList<(string DbPath, bool IsCli)> summarySources,
+        string conversationId)
     {
-        var a = QuerySummaryDb(ideSummaryPath, isCliDb: false, conversationId);
-        var b = !string.Equals(ideSummaryPath, cliSummaryPath, StringComparison.OrdinalIgnoreCase)
-            ? QuerySummaryDb(cliSummaryPath, isCliDb: true, conversationId)
-            : null;
+        SummarySnippet? merged = null;
+        foreach (var (dbPath, isCliDb) in summarySources)
+        {
+            var next = QuerySummaryDb(dbPath, isCliDb, conversationId);
+            if (next is null)
+                continue;
 
-        if (a is null) return b;
-        if (b is null) return a;
+            if (merged is null)
+            {
+                merged = next;
+            }
+            else
+            {
+                merged = new SummarySnippet(
+                    Title: !string.IsNullOrWhiteSpace(merged.Title) ? merged.Title : next.Title,
+                    Preview: !string.IsNullOrWhiteSpace(merged.Preview) ? merged.Preview : next.Preview,
+                    AgentName: !string.IsNullOrWhiteSpace(merged.AgentName) ? merged.AgentName : next.AgentName,
+                    IsCli: merged.IsCli || next.IsCli,
+                    IsSubagentOrSwarm: merged.IsSubagentOrSwarm || next.IsSubagentOrSwarm);
+            }
+        }
 
-        return new SummarySnippet(
-            Title: !string.IsNullOrWhiteSpace(a.Title) ? a.Title : b.Title,
-            Preview: !string.IsNullOrWhiteSpace(a.Preview) ? a.Preview : b.Preview,
-            AgentName: !string.IsNullOrWhiteSpace(a.AgentName) ? a.AgentName : b.AgentName,
-            IsCli: a.IsCli || b.IsCli,
-            IsSubagentOrSwarm: a.IsSubagentOrSwarm || b.IsSubagentOrSwarm);
+        return merged;
     }
 
     private static SummarySnippet? QuerySummaryDb(string dbPath, bool isCliDb, string conversationId)
@@ -384,6 +413,7 @@ public sealed class ActiveSessionContextMonitor : IDisposable
         string ConversationId,
         string DbPath,
         bool IsCli,
+        bool IsT3,
         DateTime EffectiveMtimeUtc);
 
     private sealed record SummarySnippet(

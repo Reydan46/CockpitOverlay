@@ -283,7 +283,12 @@ public partial class QuotaPopupWindow : Window
 
         ContextCard.Visibility = Visibility.Visible;
         ContextTitleText.Text = ctx.Title;
-        ContextSurfaceText.Text = ctx.Surface == SessionSurfaceKind.Cli ? "CLI" : "IDE";
+        ContextSurfaceText.Text = ctx.Surface switch
+        {
+            SessionSurfaceKind.Cli => "CLI",
+            SessionSurfaceKind.T3 => "T3",
+            _ => "IDE",
+        };
 
         double pct = Math.Clamp(ctx.FillPercent, 0.0, 100.0);
         ContextProgressBar.Value = pct;

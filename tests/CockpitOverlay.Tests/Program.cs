@@ -49,6 +49,7 @@ internal static class Program
         Run("TokenUsageAggregator: группировка субагентов и роёв под родительскую сессию", TestSubagentGroupingTree);
         Run("TokenUsageScanner + Aggregator: скорость генерации (tok/s, E2E), TTFT и динамика по дням", TestGenerationSpeedAndTtft);
         Run("ActiveSessionContextMonitor: контекстное окно активной сессии, лимиты моделей и фильтр субагентов", TestActiveSessionContextMonitor);
+        Run("T3 Code: обнаружение antigravity-acp хранилищ, сканирование, агрегатор и контекст", TestT3AcpStoreDiscoveryAndScanning);
         Run("TaskbarWidget: dirty-check (Skip / MoveOnly / FullRender), кэш замороженных кистей и TrimWorkingSet", TestTaskbarWidgetRenderOptimization);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
@@ -859,13 +860,13 @@ internal static class Program
             var scanner = new TokenUsageScanner(cacheFile);
 
             // First scan: 4 cache misses
-            var report1 = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            var report1 = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
             AssertEqual(report1.DbFilesChecked, 4, "All 4 DBs across IDE + CLI checked");
             AssertEqual(report1.CacheMisses, 4, "First scan misses cache");
             AssertEqual(report1.CacheHits, 0, "First scan 0 cache hits");
 
             // Second scan: 4 cache hits!
-            var report2 = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            var report2 = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
             AssertEqual(report2.CacheHits, 4, "Second scan hits disk/memory cache");
             AssertEqual(report2.CacheMisses, 0, "Second scan 0 cache misses");
 
@@ -1233,7 +1234,7 @@ internal static class Program
             File.SetLastWriteTimeUtc(mainDb, DateTime.UtcNow.AddSeconds(-20));
             File.SetLastWriteTimeUtc(subDb, DateTime.UtcNow.AddSeconds(-2));
 
-            var ctx = ActiveSessionContextMonitor.ScanLatestActiveSession(ideDir, cliDir);
+            var ctx = ActiveSessionContextMonitor.ScanLatestActiveSession(ideDir, cliDir, customT3Dirs: Array.Empty<string>());
             Assert(ctx is not null, "ActiveSessionContext must be detected");
             AssertEqual(ctx!.ConversationId, mainId, "Must skip subagent and select main session");
             AssertEqual(ctx.Title, "Active IDE Session", "Resolved session title");
@@ -1241,6 +1242,124 @@ internal static class Program
             AssertEqual(ctx.MaxContextTokens, 1_000_000L, "Gemini 1M limit");
             Assert(Math.Abs(ctx.FillPercent - 15.0) < 0.01, $"Expected ~15.0% fill, got {ctx.FillPercent}");
             AssertEqual(ctx.Surface, SessionSurfaceKind.VsCode, "Detected IDE surface");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestT3AcpStoreDiscoveryAndScanning()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"cockpit-t3-test-{Guid.NewGuid():N}");
+        var ideDir = Path.Combine(tempRoot, "antigravity");
+        var cliDir = Path.Combine(tempRoot, "antigravity-cli");
+        var t3ProvidersRoot = Path.Combine(tempRoot, "t3", "userdata", "providers", "antigravity");
+        var t3AcpDir = Path.Combine(t3ProvidersRoot, "deadbeef1234", "antigravity-acp");
+        var cacheFile = Path.Combine(tempRoot, "token-cache.json");
+
+        Directory.CreateDirectory(Path.Combine(ideDir, "conversations"));
+        Directory.CreateDirectory(Path.Combine(cliDir, "conversations"));
+        Directory.CreateDirectory(Path.Combine(t3AcpDir, "conversations"));
+
+        try
+        {
+            var discovered = TokenUsageScanner.DiscoverT3AcpDirectories(t3ProvidersRoot);
+            AssertEqual(discovered.Count, 1, "Must discover 1 T3 antigravity-acp directory");
+            AssertEqual(Path.GetFullPath(discovered[0]), Path.GetFullPath(t3AcpDir), "Discovered T3 ACP path matches");
+
+            var now = DateTimeOffset.UtcNow;
+            var nowSec = now.ToUnixTimeSeconds();
+            var ideId = "11111111-1111-1111-1111-111111111111";
+            var t3MainId = "22222222-2222-2222-2222-222222222222";
+            var t3SubId = "33333333-3333-3333-3333-333333333333";
+
+            CreateSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), new[]
+            {
+                (ideId, "IDE Task", "", 2, now.AddMinutes(-10).ToString("yyyy-MM-dd HH:mm:ss+00:00"), "[\"file:///D:/Work/Repo\"]", "", "", "", 0, ""),
+            });
+
+            CreateSummariesDb(Path.Combine(t3AcpDir, "conversation_summaries.db"), new[]
+            {
+                // Antigravity ACP syncs cloud summaries for IDE sessions too; only .db location marks T3
+                (ideId, "IDE Task", "", 2, now.AddMinutes(-10).ToString("yyyy-MM-dd HH:mm:ss+00:00"), "[\"file:///D:/Work/Repo\"]", "", "", "", 0, ""),
+                (t3MainId, "T3 Antigravity Session", "", 6, now.ToString("yyyy-MM-dd HH:mm:ss+00:00"), "[\"file:///D:/Work/Repo\"]", "CLI", "", "", 0, ""),
+                (t3SubId, "T3 Worker", "", 2, now.ToString("yyyy-MM-dd HH:mm:ss+00:00"), "[\"file:///D:/Work/Repo\"]", "CLI", "research", t3MainId, 1, ""),
+            });
+
+            var ideDbPath = Path.Combine(ideDir, "conversations", ideId + ".db");
+            var t3MainDbPath = Path.Combine(t3AcpDir, "conversations", t3MainId + ".db");
+            var t3SubDbPath = Path.Combine(t3AcpDir, "conversations", t3SubId + ".db");
+
+            CreateConversationDb(
+                ideDbPath,
+                ideId,
+                sourceCode: 1,
+                workspaceUri: "file:///D:/Work/Repo",
+                stepSec: nowSec - 600,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 10_000L, 100L, 200L, 40_000L),
+                });
+
+            CreateConversationDb(
+                t3MainDbPath,
+                t3MainId,
+                sourceCode: 17,
+                workspaceUri: "file:///D:/Work/Repo",
+                stepSec: nowSec - 60,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 80_000L, 500L, 1_500L, 120_000L),
+                });
+
+            CreateConversationDb(
+                t3SubDbPath,
+                t3SubId,
+                sourceCode: 17,
+                workspaceUri: "file:///D:/Work/Repo",
+                stepSec: nowSec - 20,
+                calls: new[]
+                {
+                    (1533L, "Gemini 4 Neon (Medium)", 5_000L, 50L, 100L, 10_000L),
+                });
+
+            var scanner = new TokenUsageScanner(cacheFile);
+            var report = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: discovered);
+            AssertEqual(report.T3DirExists, true, "Report T3DirExists must be true");
+            AssertEqual(report.T3DataDirs?.Count ?? 0, 1, "Report T3DataDirs count");
+            AssertEqual(report.DbFilesChecked, 3, "IDE + T3 main + T3 sub DBs checked");
+
+            var snap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true, GroupSubagents = false });
+            AssertEqual(snap.MatchingSessionCount, 3, "All 3 sessions included");
+
+            var ideRow = snap.Sessions.First(s => s.ConversationId == ideId);
+            AssertEqual(ideRow.Surface, SessionSurfaceKind.VsCode, "IDE session remains VsCode even when summary synced into T3 ACP summaries DB");
+
+            var t3Row = snap.Sessions.First(s => s.ConversationId == t3MainId);
+            AssertEqual(t3Row.Title, "T3 Antigravity Session", "T3 session title resolved");
+            AssertEqual(t3Row.Surface, SessionSurfaceKind.T3, "T3 ACP main session classified as T3 even with CLI sourceCode=17");
+
+            var t3SubRow = snap.Sessions.First(s => s.ConversationId == t3SubId);
+            AssertEqual(t3SubRow.Surface, SessionSurfaceKind.Subagent, "T3 subagent still classified as Subagent");
+
+            var t3SurfaceRow = snap.Surfaces.First(s => s.Surface == SessionSurfaceKind.T3);
+            AssertEqual(t3SurfaceRow.Label, "T3 Code", "T3 surface label");
+            AssertEqual(t3SurfaceRow.SessionCount, 1, "T3 surface session count");
+            AssertEqual(t3SurfaceRow.TotalTokens, 202_000L, "T3 surface total tokens");
+
+            var filteredT3 = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Surface = SessionSurfaceKind.T3, GroupSubagents = true });
+            AssertEqual(filteredT3.MatchingSessionCount, 1, "Surface filter T3 returns only T3 session");
+
+            File.SetLastWriteTimeUtc(ideDbPath, DateTime.UtcNow.AddMinutes(-5));
+            File.SetLastWriteTimeUtc(t3MainDbPath, DateTime.UtcNow.AddSeconds(-10));
+            File.SetLastWriteTimeUtc(t3SubDbPath, DateTime.UtcNow.AddSeconds(-2));
+
+            var ctx = ActiveSessionContextMonitor.ScanLatestActiveSession(ideDir, cliDir, customT3Dirs: discovered);
+            Assert(ctx is not null, "ActiveSessionContext must pick up T3 session");
+            AssertEqual(ctx!.ConversationId, t3MainId, "Must skip T3 subagent and pick newer T3 main session");
+            AssertEqual(ctx.Surface, SessionSurfaceKind.T3, "ActiveSessionContext surface must be T3");
+            AssertEqual(ctx.ContextTokens, 200_000L, "T3 context tokens = Input(80k) + CacheRead(120k)");
         }
         finally
         {
@@ -1392,7 +1511,7 @@ internal static class Program
             var scanner = new TokenUsageScanner(cacheFile);
             Assert(!scanner.HasMemoryCache, "Before first Scan memoryCache is null");
 
-            var first = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            var first = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
             AssertEqual(first.CacheMisses, 1, "First scan misses cache");
             Assert(scanner.HasMemoryCache, "After Scan memoryCache is populated");
             Assert(File.Exists(cacheFile), "Disk cache file is persisted");
@@ -1401,7 +1520,7 @@ internal static class Program
             Assert(!scanner.HasMemoryCache, "ReleaseMemoryCache drops in-memory cache");
             Assert(File.Exists(cacheFile), "Disk cache file remains intact after ReleaseMemoryCache");
 
-            var second = scanner.Scan(ideDir, cliDir, forceRescan: false);
+            var second = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
             AssertEqual(second.CacheHits, 1, "Second scan reloads from disk cache with hit");
             AssertEqual(second.CacheMisses, 0, "Second scan has 0 cache misses");
             AssertEqual(second.Sessions.Count, 1, "Reloaded session count matches");

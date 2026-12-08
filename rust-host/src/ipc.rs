@@ -16,6 +16,7 @@ pub enum SessionSurfaceKind {
     Cli,
     Subagent,
     Swarm,
+    T3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

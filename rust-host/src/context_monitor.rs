@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -43,6 +43,7 @@ struct DbCandidate {
     conversation_id: String,
     db_path: PathBuf,
     is_cli: bool,
+    is_t3: bool,
     effective_mtime_ns: u128,
 }
 
@@ -107,19 +108,116 @@ pub fn get_context_window_tokens(model_display_name: &str, provider_name: &str) 
     GEMINI_CONTEXT_WINDOW_TOKENS
 }
 
+pub fn discover_t3_acp_directories(t3_providers_root: Option<&Path>) -> Vec<PathBuf> {
+    let root = match t3_providers_root {
+        Some(p) => p.to_path_buf(),
+        None => user_profile_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity"),
+    };
+
+    if !root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    let mut try_add = |dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        let key = normalize_dir_key(&dir);
+        if seen.insert(key) {
+            results.push(dir);
+        }
+    };
+
+    if root.join("conversations").is_dir() || root.join("conversation_summaries.db").is_file() {
+        try_add(root);
+    } else if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                try_add(path.join("antigravity-acp"));
+            }
+        }
+    }
+
+    results.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+    results
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn resolve_distinct_t3_directories(
+    ide_dir: &Path,
+    cli_dir: &Path,
+    custom_t3_dirs: Option<&[PathBuf]>,
+) -> Vec<PathBuf> {
+    let discovered;
+    let candidates: &[PathBuf] = match custom_t3_dirs {
+        Some(dirs) => dirs,
+        None => {
+            discovered = discover_t3_acp_directories(None);
+            &discovered
+        }
+    };
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::new();
+    seen.insert(normalize_dir_key(ide_dir));
+    seen.insert(normalize_dir_key(cli_dir));
+
+    let mut results = Vec::new();
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        let key = normalize_dir_key(dir);
+        if seen.insert(key) {
+            results.push(dir.clone());
+        }
+    }
+
+    results.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+    results
+}
+
 pub fn scan_latest_active_session(
     custom_ide_dir: Option<&str>,
     custom_cli_dir: Option<&str>,
 ) -> Option<ActiveSessionContext> {
+    scan_latest_active_session_with_t3(custom_ide_dir, custom_cli_dir, None)
+}
+
+pub fn scan_latest_active_session_with_t3(
+    custom_ide_dir: Option<&str>,
+    custom_cli_dir: Option<&str>,
+    custom_t3_dirs: Option<&[PathBuf]>,
+) -> Option<ActiveSessionContext> {
     let (ide_dir, cli_dir) = resolve_data_directories(custom_ide_dir, custom_cli_dir);
+    let t3_dirs = resolve_distinct_t3_directories(&ide_dir, &cli_dir, custom_t3_dirs);
     let mut candidates = Vec::new();
 
-    collect_candidates(&ide_dir, false, &mut candidates);
+    collect_candidates(&ide_dir, false, false, &mut candidates);
     if !ide_dir
         .to_string_lossy()
         .eq_ignore_ascii_case(&cli_dir.to_string_lossy())
     {
-        collect_candidates(&cli_dir, true, &mut candidates);
+        collect_candidates(&cli_dir, true, false, &mut candidates);
+    }
+    for t3_dir in &t3_dirs {
+        collect_candidates(t3_dir, false, true, &mut candidates);
     }
 
     if candidates.is_empty() {
@@ -141,11 +239,20 @@ pub fn scan_latest_active_session(
     ordered.sort_by(|a, b| b.effective_mtime_ns.cmp(&a.effective_mtime_ns));
     ordered.truncate(MAX_CANDIDATES_TO_INSPECT);
 
-    let ide_summary_path = ide_dir.join("conversation_summaries.db");
-    let cli_summary_path = cli_dir.join("conversation_summaries.db");
+    let mut summary_sources: Vec<(PathBuf, bool)> =
+        vec![(ide_dir.join("conversation_summaries.db"), false)];
+    if !ide_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&cli_dir.to_string_lossy())
+    {
+        summary_sources.push((cli_dir.join("conversation_summaries.db"), true));
+    }
+    for t3_dir in &t3_dirs {
+        summary_sources.push((t3_dir.join("conversation_summaries.db"), false));
+    }
 
     for cand in ordered {
-        let summary = read_single_summary(&ide_summary_path, &cli_summary_path, &cand.conversation_id);
+        let summary = read_single_summary(&summary_sources, &cand.conversation_id);
         if summary
             .as_ref()
             .map(|s| s.is_subagent_or_swarm)
@@ -158,6 +265,7 @@ pub fn scan_latest_active_session(
             continue;
         };
 
+        let is_t3 = cand.is_t3;
         let is_cli = cand.is_cli
             || summary.as_ref().map(|s| s.is_cli).unwrap_or(false)
             || parsed.db_source_code == 17
@@ -166,7 +274,9 @@ pub fn scan_latest_active_session(
                 .to_ascii_lowercase()
                 .contains("cli");
 
-        let surface = if is_cli {
+        let surface = if is_t3 {
+            SessionSurfaceKind::T3
+        } else if is_cli {
             SessionSurfaceKind::Cli
         } else {
             SessionSurfaceKind::VsCode
@@ -203,7 +313,7 @@ pub fn scan_latest_active_session(
     None
 }
 
-fn collect_candidates(root_dir: &Path, is_cli: bool, target: &mut Vec<DbCandidate>) {
+fn collect_candidates(root_dir: &Path, is_cli: bool, is_t3: bool, target: &mut Vec<DbCandidate>) {
     let conv_dir = root_dir.join("conversations");
     let Ok(entries) = fs::read_dir(&conv_dir) else {
         return;
@@ -229,6 +339,7 @@ fn collect_candidates(root_dir: &Path, is_cli: bool, target: &mut Vec<DbCandidat
             conversation_id: id.to_string(),
             db_path: path,
             is_cli,
+            is_t3,
             effective_mtime_ns: mtime,
         });
     }
@@ -254,39 +365,26 @@ fn file_mtime_ns(path: &Path) -> u128 {
 }
 
 fn read_single_summary(
-    ide_summary_path: &Path,
-    cli_summary_path: &Path,
+    summary_sources: &[(PathBuf, bool)],
     conversation_id: &str,
 ) -> Option<SummarySnippet> {
-    let a = query_summary_db(ide_summary_path, false, conversation_id);
-    let b = if !ide_summary_path
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&cli_summary_path.to_string_lossy())
-    {
-        query_summary_db(cli_summary_path, true, conversation_id)
-    } else {
-        None
-    };
-
-    match (a, b) {
-        (None, None) => None,
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (Some(x), Some(y)) => Some(SummarySnippet {
-            title: if !x.title.trim().is_empty() { x.title } else { y.title },
-            preview: if !x.preview.trim().is_empty() {
-                x.preview
-            } else {
-                y.preview
+    let mut merged: Option<SummarySnippet> = None;
+    for (db_path, is_cli_db) in summary_sources {
+        let Some(next) = query_summary_db(db_path, *is_cli_db, conversation_id) else {
+            continue;
+        };
+        merged = Some(match merged {
+            None => next,
+            Some(prev) => SummarySnippet {
+                title: if !prev.title.trim().is_empty() { prev.title } else { next.title },
+                preview: if !prev.preview.trim().is_empty() { prev.preview } else { next.preview },
+                agent_name: if !prev.agent_name.trim().is_empty() { prev.agent_name } else { next.agent_name },
+                is_cli: prev.is_cli || next.is_cli,
+                is_subagent_or_swarm: prev.is_subagent_or_swarm || next.is_subagent_or_swarm,
             },
-            agent_name: if !x.agent_name.trim().is_empty() {
-                x.agent_name
-            } else {
-                y.agent_name
-            },
-            is_cli: x.is_cli || y.is_cli,
-            is_subagent_or_swarm: x.is_subagent_or_swarm || y.is_subagent_or_swarm,
-        }),
+        });
     }
+    merged
 }
 
 fn query_summary_db(
@@ -789,7 +887,7 @@ mod tests {
         drop(ins_sub);
         drop(sub_db);
 
-        let ctx = scan_latest_active_session(ide_dir.to_str(), cli_dir.to_str()).unwrap();
+        let ctx = scan_latest_active_session_with_t3(ide_dir.to_str(), cli_dir.to_str(), Some(&[])).unwrap();
         assert_eq!(ctx.conversation_id, "main-1");
         assert_eq!(ctx.title, "Main Session");
         assert_eq!(ctx.model_display_name, "Gemini 4 Neon (Medium)");
@@ -801,6 +899,61 @@ mod tests {
 
         assert_eq!(get_context_window_tokens("Claude Sonnet 4.5", "Anthropic"), CLAUDE_CONTEXT_WINDOW_TOKENS);
         assert_eq!(get_context_window_tokens("GPT-5", "OpenAI"), OPENAI_CONTEXT_WINDOW_TOKENS);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_and_scans_t3_acp_session() {
+        let root = std::env::temp_dir().join(format!(
+            "cockpit_t3_ctx_test_{}",
+            crate::reset_time::now_utc_ms()
+        ));
+        let ide_dir = root.join("antigravity");
+        let cli_dir = root.join("antigravity-cli");
+        let t3_providers_root = root.join("t3_providers_antigravity");
+        let t3_acp_dir = t3_providers_root.join("deadbeef1234").join("antigravity-acp");
+        fs::create_dir_all(ide_dir.join("conversations")).unwrap();
+        fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+        fs::create_dir_all(t3_acp_dir.join("conversations")).unwrap();
+
+        let discovered = discover_t3_acp_directories(Some(&t3_providers_root));
+        assert_eq!(discovered, vec![t3_acp_dir.clone()]);
+
+        let sum_db = SqliteDb::open_readwrite_create(&t3_acp_dir.join("conversation_summaries.db")).unwrap();
+        sum_db
+            .execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, source TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, group_id TEXT);",
+            )
+            .unwrap();
+        sum_db
+            .execute(
+                "INSERT INTO conversation_summaries VALUES ('t3-1', 'T3 ACP Task', '', 'CLI', '', '', 0, '');",
+            )
+            .unwrap();
+        drop(sum_db);
+
+        let t3_db = SqliteDb::open_readwrite_create(&t3_acp_dir.join("conversations").join("t3-1.db")).unwrap();
+        t3_db.execute("CREATE TABLE trajectory_meta (source INTEGER);").unwrap();
+        t3_db.execute("INSERT INTO trajectory_meta VALUES (17);").unwrap();
+        t3_db.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB);").unwrap();
+        let mut ins = t3_db.try_prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2);").unwrap();
+        ins.bind_i64(1, 0);
+        ins.bind_blob(2, &build_gen_blob(1533, 80_000, 20_000, 0, 24, "", "t3-1", "CLI"));
+        ins.step_done().unwrap();
+        drop(ins);
+        drop(t3_db);
+
+        let ctx = scan_latest_active_session_with_t3(
+            ide_dir.to_str(),
+            cli_dir.to_str(),
+            Some(&discovered),
+        )
+        .unwrap();
+        assert_eq!(ctx.conversation_id, "t3-1");
+        assert_eq!(ctx.title, "T3 ACP Task");
+        assert_eq!(ctx.surface, SessionSurfaceKind::T3);
+        assert_eq!(ctx.context_tokens, 100_000);
 
         let _ = fs::remove_dir_all(&root);
     }

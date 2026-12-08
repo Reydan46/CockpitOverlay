@@ -86,39 +86,136 @@ public sealed class TokenUsageScanner
         return (ideDir, cliDir);
     }
 
+    public static IReadOnlyList<string> DiscoverT3AcpDirectories(string? t3ProvidersRoot = null)
+    {
+        var root = !string.IsNullOrWhiteSpace(t3ProvidersRoot)
+            ? Path.GetFullPath(t3ProvidersRoot.Trim())
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".t3",
+                "userdata",
+                "providers",
+                "antigravity");
+
+        if (!Directory.Exists(root))
+            return Array.Empty<string>();
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var results = new List<string>();
+
+        void TryAdd(string dir)
+        {
+            if (!Directory.Exists(dir))
+                return;
+            var full = Path.GetFullPath(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (seen.Add(full))
+                results.Add(full);
+        }
+
+        try
+        {
+            if (Directory.Exists(Path.Combine(root, "conversations"))
+                || File.Exists(Path.Combine(root, "conversation_summaries.db")))
+            {
+                TryAdd(root);
+            }
+            else
+            {
+                foreach (var subDir in Directory.EnumerateDirectories(root))
+                {
+                    TryAdd(Path.Combine(subDir, "antigravity-acp"));
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable profile directories
+        }
+
+        results.Sort(StringComparer.OrdinalIgnoreCase);
+        return results;
+    }
+
+    internal static IReadOnlyList<string> ResolveDistinctT3Directories(
+        string ideDir,
+        string cliDir,
+        IReadOnlyList<string>? customT3Dirs = null)
+    {
+        var candidates = customT3Dirs ?? DiscoverT3AcpDirectories();
+        if (candidates.Count == 0)
+            return Array.Empty<string>();
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            Path.GetFullPath(ideDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)),
+            Path.GetFullPath(cliDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)),
+        };
+
+        var result = new List<string>();
+        foreach (var raw in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+            var full = Path.GetFullPath(raw.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (Directory.Exists(full) && seen.Add(full))
+                result.Add(full);
+        }
+
+        result.Sort(StringComparer.OrdinalIgnoreCase);
+        return result;
+    }
+
     public TokenScanReport Scan(
         string? customIdeDir = null,
         string? customCliDir = null,
-        bool forceRescan = false)
+        bool forceRescan = false,
+        IReadOnlyList<string>? customT3Dirs = null)
     {
         var sw = Stopwatch.StartNew();
         var (ideDir, cliDir) = ResolveDataDirectories(customIdeDir, customCliDir);
         bool ideExists = Directory.Exists(ideDir);
         bool cliExists = Directory.Exists(cliDir);
+        var t3Dirs = ResolveDistinctT3Directories(ideDir, cliDir, customT3Dirs);
+        bool t3Exists = t3Dirs.Count > 0;
 
         lock (syncLock)
         {
             var cache = forceRescan ? new CacheDocument() : LoadCache();
             var nextCacheEntries = new Dictionary<string, CachedDbRecord>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. Read summaries from both stores (CLI summaries often hold the real title when IDE summary has empty title)
+            // 1. Read summaries from IDE, CLI, and T3 ACP stores
             var summaries = new Dictionary<string, MergedSummary>(StringComparer.OrdinalIgnoreCase);
             if (ideExists)
                 ReadSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), isCliSummaryDb: false, summaries);
             if (cliExists && !string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase))
                 ReadSummariesDb(Path.Combine(cliDir, "conversation_summaries.db"), isCliSummaryDb: true, summaries);
+            foreach (var t3Dir in t3Dirs)
+                ReadSummariesDb(Path.Combine(t3Dir, "conversation_summaries.db"), isCliSummaryDb: false, summaries);
 
-            // 2. Discover all .db and .pb files in both conversations/ directories
+            // 2. Discover all .db and .pb files across IDE, CLI, and T3 ACP conversations/ directories
             var ideDbFiles = ListConversationFiles(ideDir, ".db");
             var cliDbFiles = string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase)
                 ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 : ListConversationFiles(cliDir, ".db");
+            var t3DbFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t3Dir in t3Dirs)
+            {
+                foreach (var kv in ListConversationFiles(t3Dir, ".db"))
+                {
+                    if (!t3DbFiles.TryGetValue(kv.Key, out var existingPath)
+                        || SafeFileLength(kv.Value) > SafeFileLength(existingPath))
+                    {
+                        t3DbFiles[kv.Key] = kv.Value;
+                    }
+                }
+            }
             var idePbFiles = ListConversationFiles(ideDir, ".pb");
 
             // Collect union of all conversation IDs
             var allIds = new HashSet<string>(summaries.Keys, StringComparer.OrdinalIgnoreCase);
             foreach (var id in ideDbFiles.Keys) allIds.Add(id);
             foreach (var id in cliDbFiles.Keys) allIds.Add(id);
+            foreach (var id in t3DbFiles.Keys) allIds.Add(id);
 
             int dbChecked = 0;
             int cacheHits = 0;
@@ -131,36 +228,50 @@ public sealed class TokenUsageScanner
             {
                 summaries.TryGetValue(id, out var sum);
 
-                // Resolve best .db file (prefer IDE .db if non-CLI, or CLI .db if CLI; if both exist pick larger)
+                // Resolve best .db file across IDE, CLI, and T3 ACP (if multiple exist, pick largest)
                 string? dbPath = null;
                 bool isCliDb = false;
+                bool isT3Db = false;
                 bool hasIdeDb = ideDbFiles.TryGetValue(id, out var ideDbPath);
                 bool hasCliDb = cliDbFiles.TryGetValue(id, out var cliDbPath);
+                bool hasT3Db = t3DbFiles.TryGetValue(id, out var t3DbPath);
 
-                if (hasIdeDb && hasCliDb)
+                int candCount = (hasIdeDb ? 1 : 0) + (hasCliDb ? 1 : 0) + (hasT3Db ? 1 : 0);
+                if (candCount == 1)
                 {
-                    var ideLen = SafeFileLength(ideDbPath!);
-                    var cliLen = SafeFileLength(cliDbPath!);
-                    if (cliLen > ideLen)
-                    {
-                        dbPath = cliDbPath;
-                        isCliDb = true;
-                    }
-                    else
+                    if (hasIdeDb) { dbPath = ideDbPath; }
+                    else if (hasCliDb) { dbPath = cliDbPath; isCliDb = true; }
+                    else { dbPath = t3DbPath; isT3Db = true; }
+                }
+                else if (candCount > 1)
+                {
+                    long bestLen = -1;
+                    if (hasIdeDb)
                     {
                         dbPath = ideDbPath;
-                        isCliDb = false;
+                        bestLen = SafeFileLength(ideDbPath!);
                     }
-                }
-                else if (hasCliDb)
-                {
-                    dbPath = cliDbPath;
-                    isCliDb = true;
-                }
-                else if (hasIdeDb)
-                {
-                    dbPath = ideDbPath;
-                    isCliDb = false;
+                    if (hasCliDb)
+                    {
+                        var cliLen = SafeFileLength(cliDbPath!);
+                        if (cliLen > bestLen)
+                        {
+                            dbPath = cliDbPath;
+                            isCliDb = true;
+                            isT3Db = false;
+                            bestLen = cliLen;
+                        }
+                    }
+                    if (hasT3Db)
+                    {
+                        var t3Len = SafeFileLength(t3DbPath!);
+                        if (t3Len > bestLen)
+                        {
+                            dbPath = t3DbPath;
+                            isCliDb = false;
+                            isT3Db = true;
+                        }
+                    }
                 }
 
                 CachedDbRecord? parsedDb = null;
@@ -234,7 +345,8 @@ public sealed class TokenUsageScanner
                 // Merge step count
                 int stepCount = Math.Max(sum?.StepCount ?? 0, parsedDb?.StepCount ?? 0);
 
-                // Determine surface kind
+                // Determine surface kind (check T3 before CLI because antigravity-acp DBs may carry CLI source codes)
+                bool isT3Origin = isT3Db;
                 bool isCliOrigin = isCliDb
                     || (sum?.IsCliSource == true)
                     || parsedDb?.DbSourceCode == 17
@@ -260,6 +372,10 @@ public sealed class TokenUsageScanner
                 else if (nesting > 0 || parentId is not null || agentName is not null)
                 {
                     surface = SessionSurfaceKind.Subagent;
+                }
+                else if (isT3Origin)
+                {
+                    surface = SessionSurfaceKind.T3;
                 }
                 else if (isCliOrigin)
                 {
@@ -313,7 +429,9 @@ public sealed class TokenUsageScanner
                 CacheMisses: cacheMisses,
                 DurationMs: sw.ElapsedMilliseconds,
                 SyncedAt: DateTimeOffset.Now,
-                Sessions: sessions);
+                Sessions: sessions,
+                T3DataDirs: t3Dirs,
+                T3DirExists: t3Exists);
         }
     }
 
