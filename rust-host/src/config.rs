@@ -39,6 +39,12 @@ pub const WIDGET_STYLE_BARS: &str = "bars";
 pub const BAR_TIME_ALIGN_LEFT: &str = "left";
 pub const BAR_TIME_ALIGN_CENTER: &str = "center";
 pub const BAR_TIME_ALIGN_RIGHT: &str = "right";
+pub const POPUP_BLUR_ACRYLIC: &str = "acrylic";
+pub const POPUP_BLUR_SIMPLE: &str = "blur";
+pub const POPUP_BLUR_OFF: &str = "off";
+pub const MIN_POPUP_OPACITY: i32 = 20;
+pub const MAX_POPUP_OPACITY: i32 = 100;
+pub const DEFAULT_POPUP_OPACITY: i32 = 55;
 
 const STARTUP_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "CockpitOverlay";
@@ -78,6 +84,8 @@ pub struct OverlayConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_cli_data_dir: Option<String>,
     pub dashboard_zoom: f64,
+    pub popup_blur_mode: String,
+    pub popup_opacity: i32,
 }
 
 impl Default for OverlayConfig {
@@ -109,6 +117,8 @@ impl Default for OverlayConfig {
             antigravity_data_dir: None,
             antigravity_cli_data_dir: None,
             dashboard_zoom: 1.0,
+            popup_blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
+            popup_opacity: DEFAULT_POPUP_OPACITY,
         }
     }
 }
@@ -165,6 +175,17 @@ impl OverlayConfig {
         }
     }
 
+    pub fn normalize_popup_blur_mode(value: Option<&str>) -> String {
+        let trimmed = value.map(str::trim).unwrap_or("");
+        if trimmed.eq_ignore_ascii_case(POPUP_BLUR_SIMPLE) {
+            POPUP_BLUR_SIMPLE.to_string()
+        } else if trimmed.eq_ignore_ascii_case(POPUP_BLUR_OFF) {
+            POPUP_BLUR_OFF.to_string()
+        } else {
+            POPUP_BLUR_ACRYLIC.to_string()
+        }
+    }
+
     pub fn normalize(&mut self) {
         if self.widget_offset < 0 {
             self.widget_offset = 0;
@@ -200,6 +221,10 @@ impl OverlayConfig {
         self.widget_icon_size = self
             .widget_icon_size
             .clamp(MIN_WIDGET_ICON_SIZE, MAX_WIDGET_ICON_SIZE);
+        self.popup_blur_mode = Self::normalize_popup_blur_mode(Some(&self.popup_blur_mode));
+        self.popup_opacity = self
+            .popup_opacity
+            .clamp(MIN_POPUP_OPACITY, MAX_POPUP_OPACITY);
 
         if let Some(displays) = self.widget_displays.take() {
             let mut seen = HashSet::new();
@@ -357,6 +382,8 @@ impl OverlayConfig {
         self.widget_bar_width = DEFAULT_WIDGET_BAR_WIDTH;
         self.widget_bar_height = DEFAULT_WIDGET_BAR_HEIGHT;
         self.widget_icon_size = DEFAULT_WIDGET_ICON_SIZE;
+        self.popup_blur_mode = POPUP_BLUR_ACRYLIC.to_string();
+        self.popup_opacity = DEFAULT_POPUP_OPACITY;
     }
 }
 
@@ -682,6 +709,8 @@ mod tests {
             "dashboardZoom": 0.1,
             "switchPlatform": "  ",
             "colorLevels": false,
+            "popupBlurMode": "BLUR",
+            "popupOpacity": 5,
         }"#;
         fs::write(&path, jsonc).unwrap();
 
@@ -701,10 +730,14 @@ mod tests {
         assert_eq!(cfg.dashboard_zoom, MIN_DASHBOARD_ZOOM);
         assert_eq!(cfg.switch_platform, ANTIGRAVITY_IDE_PLATFORM);
         assert!(!cfg.color_levels);
+        assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_SIMPLE);
+        assert_eq!(cfg.popup_opacity, MIN_POPUP_OPACITY);
 
         cfg.reset_widget_appearance();
         assert!(cfg.widget_pinned);
         assert!(cfg.widget_fixed_position);
+        assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_ACRYLIC);
+        assert_eq!(cfg.popup_opacity, DEFAULT_POPUP_OPACITY);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -196,6 +196,20 @@ function Copy-WithRetry([string]$src, [string]$dst) {
     }
 }
 
+function Start-DetachedOverlay([string]$exePath, [string]$workDir) {
+    try {
+        $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine      = "`"$exePath`""
+            CurrentDirectory = $workDir
+        } -ErrorAction Stop
+        if ($res -and $res.ReturnValue -eq 0) {
+            return
+        }
+    } catch { }
+
+    Start-Process -FilePath $exePath -WorkingDirectory $workDir | Out-Null
+}
+
 # 1. Resolve & optionally bump version
 $currentVersion = Get-CurrentVersion $propsPath
 $targetVersion = $currentVersion
@@ -360,7 +374,7 @@ if ($Deploy) {
         $deployedExe = $publishExe
     }
 
-    Start-Process -FilePath $deployedExe -WorkingDirectory $targetDirFull | Out-Null
+    Start-DetachedOverlay $deployedExe $targetDirFull
     Write-Host "-> Deployed & restarted: $deployedExe (v$targetVersion)"
 }
 

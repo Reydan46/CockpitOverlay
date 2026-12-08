@@ -1,14 +1,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BeginPaint, EndPaint, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, ValidateRect,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -17,11 +20,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindowVisible,
-    LoadCursorW, RegisterClassExW, SetCursor, ShowWindow, IDC_ARROW, IDC_HAND, MA_NOACTIVATE,
-    SW_HIDE, SW_SHOWNA, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::config::{DEFAULT_POPUP_OPACITY, POPUP_BLUR_ACRYLIC, POPUP_BLUR_OFF, POPUP_BLUR_SIMPLE};
 use crate::d2d_renderer::{D2dRenderer, DrawCtx, Rgba};
 use crate::ipc::{
     AccountQuotaState, ActiveSessionContext, AnchorRect, ConnectionState, OverlaySnapshot,
@@ -32,45 +37,172 @@ use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 const CLASS_NAME: &str = "CockpitOverlayQuotaPopup";
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-const CARD_WIDTH_DIP: f32 = 356.0;
-const SHADOW_PAD_DIP: f32 = 6.0;
-const OTHER_LIST_MAX_H_DIP: f32 = 310.0;
+const ANIM_TIMER_ID: usize = 1;
+const ANIM_DURATION_SECS: f32 = 0.22;
 
-const BG_COLOR: Rgba = Rgba::rgb(0x14, 0x17, 0x1E);
-const CARD_COLOR: Rgba = Rgba::rgb(0x1D, 0x21, 0x2B);
-const ACTIVE_CARD_COLOR: Rgba = Rgba::rgb(0x20, 0x26, 0x34);
-const HOVER_COLOR: Rgba = Rgba::rgb(0x28, 0x2E, 0x3B);
-const BORDER_COLOR: Rgba = Rgba::rgb(0x2B, 0x30, 0x3C);
-const ACTIVE_BORDER_COLOR: Rgba = Rgba::rgb(0x3A, 0x4B, 0x76);
+const CARD_WIDTH_DIP: f32 = 296.0;
+const OTHER_LIST_MAX_H_DIP: f32 = 240.0;
+
+const ACRYLIC_TINT_COLOR: Rgba = Rgba::rgba(0x01, 0x14, 0x17, 0x1E);
+const FALLBACK_BG_COLOR: Rgba = Rgba::rgb(0x14, 0x17, 0x1E);
+const ACRYLIC_BORDER_COLOR: Rgba = Rgba::rgba(0x22, 0xFF, 0xFF, 0xFF);
+const FALLBACK_BORDER_COLOR: Rgba = Rgba::rgb(0x2B, 0x30, 0x3C);
+
+const DIVIDER_COLOR: Rgba = Rgba::rgba(0x14, 0xFF, 0xFF, 0xFF);
+const ROW_HOVER_COLOR: Rgba = Rgba::rgba(0x10, 0xFF, 0xFF, 0xFF);
+const BTN_HOVER_COLOR: Rgba = Rgba::rgba(0x1A, 0xFF, 0xFF, 0xFF);
+const EMPTY_CARD_BG: Rgba = Rgba::rgba(0x0D, 0xFF, 0xFF, 0xFF);
+const BADGE_BG_COLOR: Rgba = Rgba::rgba(0x10, 0xFF, 0xFF, 0xFF);
+const BADGE_BORDER_COLOR: Rgba = Rgba::rgba(0x14, 0xFF, 0xFF, 0xFF);
+const BADGE_TEXT_COLOR: Rgba = Rgba::rgba(0xE0, 0xE7, 0xE9, 0xEE);
+
 const TEXT_COLOR: Rgba = Rgba::rgb(0xE7, 0xE9, 0xEE);
-const MUTED_COLOR: Rgba = Rgba::rgb(0x9A, 0xA3, 0xB8);
+const EMAIL_SUB_COLOR: Rgba = Rgba::rgba(0x66, 0xFF, 0xFF, 0xFF);
+const MUTED_COLOR: Rgba = Rgba::rgba(0x8C, 0xFF, 0xFF, 0xFF);
+const SUBTLE_COLOR: Rgba = Rgba::rgba(0x73, 0xFF, 0xFF, 0xFF);
+const HEADER_LABEL_COLOR: Rgba = Rgba::rgba(0xBF, 0xFF, 0xFF, 0xFF);
 const ACCENT_COLOR: Rgba = Rgba::rgb(0x6E, 0x8B, 0xFF);
 const ACCENT_SOFT_COLOR: Rgba = Rgba::rgba(0x33, 0x6E, 0x8B, 0xFF);
-const SWITCH_BG_COLOR: Rgba = Rgba::rgba(0x22, 0x6E, 0x8B, 0xFF);
-const SWITCH_BG_HOVER: Rgba = Rgba::rgba(0x3D, 0x6E, 0x8B, 0xFF);
-const SWITCH_BORDER_COLOR: Rgba = Rgba::rgba(0x44, 0x6E, 0x8B, 0xFF);
+const SWITCH_TEXT_COLOR: Rgba = Rgba::rgb(0xC2, 0xD0, 0xFF);
+const SWITCH_BG_IDLE: Rgba = Rgba::rgba(0x26, 0x6E, 0x8B, 0xFF);
+const SWITCH_BG_HOVER: Rgba = Rgba::rgba(0x55, 0x6E, 0x8B, 0xFF);
+const SWITCH_BORDER_IDLE: Rgba = Rgba::rgba(0x22, 0x6E, 0x8B, 0xFF);
+const SWITCH_BORDER_HOVER: Rgba = Rgba::rgba(0x90, 0x6E, 0x8B, 0xFF);
+
 const GOOD_COLOR: Rgba = Rgba::rgb(0x4A, 0xDE, 0x80);
-const GOOD_SOFT_COLOR: Rgba = Rgba::rgba(0x26, 0x4A, 0xDE, 0x80);
 const SKY_COLOR: Rgba = Rgba::rgb(0x38, 0xBD, 0xF8);
 const WARN_COLOR: Rgba = Rgba::rgb(0xFB, 0xBF, 0x24);
-const WARN_SOFT_COLOR: Rgba = Rgba::rgba(0x33, 0xFB, 0xBF, 0x24);
 const BAD_COLOR: Rgba = Rgba::rgb(0xF8, 0x71, 0x71);
-const BAD_SOFT_COLOR: Rgba = Rgba::rgba(0x33, 0xF8, 0x71, 0x71);
-const TRACK_COLOR: Rgba = Rgba::rgb(0x2B, 0x31, 0x40);
-const SCROLL_THUMB_COLOR: Rgba = Rgba::rgb(0x3A, 0x41, 0x52);
+const PRO_DOT_COLOR: Rgba = Rgba::rgb(0x60, 0xA5, 0xFA);
+const FREE_DOT_COLOR: Rgba = Rgba::rgb(0x94, 0xA3, 0xB8);
+
+const TRACK_COLOR: Rgba = Rgba::rgba(0x1A, 0xFF, 0xFF, 0xFF);
+const SCROLL_THUMB_COLOR: Rgba = Rgba::rgba(0x33, 0xFF, 0xFF, 0xFF);
+
+#[repr(C)]
+struct Margins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: i32,
+    accent_flags: i32,
+    gradient_color: u32,
+    animation_id: i32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: i32,
+    pv_data: *const c_void,
+    cb_data: usize,
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
+}
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(hwnd: HWND, data: *const WindowCompositionAttribData) -> i32;
+
+fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
+    let user32_name = to_wide("user32.dll");
+    let hmod = unsafe { GetModuleHandleW(user32_name.as_ptr()) };
+    if hmod.is_null() {
+        return None;
+    }
+    let proc = unsafe { GetProcAddress(hmod, b"SetWindowCompositionAttribute\0".as_ptr()) };
+    proc.map(|f| unsafe { std::mem::transmute::<_, SetWindowCompositionAttributeFn>(f) })
+}
+
+fn apply_popup_backdrop(hwnd: HWND, blur_mode: &str, opacity_pct: i32) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let use_dark: i32 = 1;
+    unsafe {
+        if DwmSetWindowAttribute(
+            hwnd,
+            20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+            (&use_dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) != 0
+        {
+            DwmSetWindowAttribute(
+                hwnd,
+                19,
+                (&use_dark as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        let margins = Margins {
+            cx_left_width: -1,
+            cx_right_width: -1,
+            cy_top_height: -1,
+            cy_bottom_height: -1,
+        };
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        let corner: i32 = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(
+            hwnd,
+            33, // DWMWA_WINDOW_CORNER_PREFERENCE
+            (&corner as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let Some(set_wca) = resolve_set_window_composition_attribute() else {
+            return false;
+        };
+
+        let alpha = ((opacity_pct.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u32;
+        let (accent_state, accent_flags, gradient_color) = if blur_mode == POPUP_BLUR_OFF {
+            (0, 0, 0)
+        } else if blur_mode == POPUP_BLUR_SIMPLE {
+            (3, 0, 0)
+        } else {
+            // ABGR tint #14171E with user opacity
+            (4, 2, (alpha << 24) | 0x001E_1714)
+        };
+
+        let accent = AccentPolicy {
+            accent_state,
+            accent_flags,
+            gradient_color,
+            animation_id: 0,
+        };
+        let data = WindowCompositionAttribData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            pv_data: (&accent as *const AccentPolicy).cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        set_wca(hwnd, &data) != 0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupEvent {
     Refresh,
-    OpenTokens,
     SwitchAccount(String),
     HoverChanged(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HitAction {
-    OpenTokens,
     Refresh,
+    ToggleOthers,
     SwitchAccount(String),
 }
 
@@ -108,26 +240,37 @@ struct QuotaRowData {
     countdown: String,
 }
 
-struct OtherAccountCardData {
+struct OtherAccountRowData {
     id: String,
-    email: String,
-    badge: Option<(String, Rgba, Rgba)>,
+    email_short: String,
+    badge: Option<(String, Rgba)>,
     show_switch: bool,
     can_switch: bool,
     switch_text: String,
-    rows: Vec<QuotaRowData>,
-    height: f32,
+    five_hour: QuotaRowData,
+    weekly: QuotaRowData,
+    health_dot: Rgba,
 }
 
 struct PopupInner {
     renderer: Rc<RefCell<D2dRenderer>>,
     hwnd: isize,
+    acrylic_enabled: bool,
+    blur_mode: String,
+    opacity_pct: i32,
     visible: bool,
     hovering_window: bool,
     hovered_action: Option<HitAction>,
     hitboxes: Vec<Hitbox>,
     scroll_offset: f32,
     max_scroll: f32,
+    last_w: i32,
+    last_h: i32,
+    others_expanded: bool,
+    others_anim_progress: f32,
+    others_anim_start: Option<Instant>,
+    others_anim_from: f32,
+    others_anim_to: f32,
     last_anchor: Option<AnchorRect>,
     snapshot: OverlaySnapshot,
     is_refreshing: bool,
@@ -148,12 +291,22 @@ impl QuotaPopup {
         let inner = Rc::new(RefCell::new(PopupInner {
             renderer,
             hwnd: 0,
+            acrylic_enabled: false,
+            blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
+            opacity_pct: DEFAULT_POPUP_OPACITY,
             visible: false,
             hovering_window: false,
             hovered_action: None,
             hitboxes: Vec::new(),
             scroll_offset: 0.0,
             max_scroll: 0.0,
+            last_w: 0,
+            last_h: 0,
+            others_expanded: false,
+            others_anim_progress: 0.0,
+            others_anim_start: None,
+            others_anim_from: 0.0,
+            others_anim_to: 0.0,
             last_anchor: None,
             snapshot: OverlaySnapshot {
                 state: ConnectionState::Disconnected,
@@ -171,6 +324,32 @@ impl QuotaPopup {
             show_context_bar: true,
         }));
         Self { inner }
+    }
+
+    pub fn set_backdrop(&self, blur_mode: &str, opacity_pct: i32) {
+        let norm_mode = crate::config::OverlayConfig::normalize_popup_blur_mode(Some(blur_mode));
+        let norm_opacity = opacity_pct.clamp(
+            crate::config::MIN_POPUP_OPACITY,
+            crate::config::MAX_POPUP_OPACITY,
+        );
+        let (hwnd, changed, is_vis) = {
+            let mut inner = self.inner.borrow_mut();
+            let diff = inner.blur_mode != norm_mode || inner.opacity_pct != norm_opacity;
+            inner.blur_mode = norm_mode;
+            inner.opacity_pct = norm_opacity;
+            (inner.hwnd, diff, inner.visible)
+        };
+        if changed && hwnd != 0 {
+            let ok = apply_popup_backdrop(
+                hwnd as _,
+                &self.inner.borrow().blur_mode,
+                self.inner.borrow().opacity_pct,
+            );
+            self.inner.borrow_mut().acrylic_enabled = ok;
+            if is_vis {
+                self.inner.borrow_mut().render(true);
+            }
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -206,7 +385,7 @@ impl QuotaPopup {
         show_context_bar: bool,
     ) {
         ensure_window_created(&self.inner);
-        {
+        let hwnd = {
             let mut inner = self.inner.borrow_mut();
             inner.last_anchor = Some(anchor);
             inner.snapshot = snapshot;
@@ -217,13 +396,14 @@ impl QuotaPopup {
             inner.session_context = session_context;
             inner.show_context_bar = show_context_bar;
             inner.visible = true;
-            inner.render();
-        }
-        let hwnd = self.inner.borrow().hwnd;
+            inner.render(false);
+            inner.hwnd
+        };
         if hwnd != 0 {
             unsafe {
                 ShowWindow(hwnd as _, SW_SHOWNA);
             }
+            self.inner.borrow_mut().render(true);
         }
     }
 
@@ -249,7 +429,12 @@ impl QuotaPopup {
         inner.color_levels = color_levels;
         inner.session_context = session_context;
         inner.show_context_bar = show_context_bar;
-        inner.render();
+        if inner.snapshot.other_accounts.is_empty() && inner.others_expanded {
+            inner.others_expanded = false;
+            inner.others_anim_progress = 0.0;
+            inner.others_anim_start = None;
+        }
+        inner.render(true);
     }
 
     pub fn hide(&self) {
@@ -258,10 +443,15 @@ impl QuotaPopup {
             inner.visible = false;
             inner.hovering_window = false;
             inner.hovered_action = None;
+            inner.others_expanded = false;
+            inner.others_anim_progress = 0.0;
+            inner.others_anim_start = None;
+            inner.scroll_offset = 0.0;
             inner.hwnd
         };
         if hwnd != 0 {
             unsafe {
+                KillTimer(hwnd as _, ANIM_TIMER_ID);
                 ShowWindow(hwnd as _, SW_HIDE);
             }
         }
@@ -279,6 +469,7 @@ impl Drop for QuotaPopup {
         if hwnd != 0 {
             POPUP_INSTANCES.with(|m| m.borrow_mut().remove(&hwnd));
             unsafe {
+                KillTimer(hwnd as _, ANIM_TIMER_ID);
                 DestroyWindow(hwnd as _);
             }
         }
@@ -294,7 +485,7 @@ fn ensure_window_created(inner_rc: &Rc<RefCell<PopupInner>>) {
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             cls.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
@@ -310,7 +501,16 @@ fn ensure_window_created(inner_rc: &Rc<RefCell<PopupInner>>) {
     } as isize;
 
     if hwnd != 0 {
-        inner_rc.borrow_mut().hwnd = hwnd;
+        let (mode, opacity) = {
+            let inner = inner_rc.borrow();
+            (inner.blur_mode.clone(), inner.opacity_pct)
+        };
+        let acrylic = apply_popup_backdrop(hwnd as _, &mode, opacity);
+        {
+            let mut inner = inner_rc.borrow_mut();
+            inner.hwnd = hwnd;
+            inner.acrylic_enabled = acrylic;
+        }
         POPUP_INSTANCES.with(|m| m.borrow_mut().insert(hwnd, Rc::clone(inner_rc)));
     }
 }
@@ -331,21 +531,204 @@ impl PopupInner {
         1.0
     }
 
-    fn render(&mut self) {
+    fn toggle_others(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        self.others_expanded = !self.others_expanded;
+        self.others_anim_from = self.others_anim_progress;
+        self.others_anim_to = if self.others_expanded { 1.0 } else { 0.0 };
+        self.others_anim_start = Some(Instant::now());
+        unsafe {
+            SetTimer(self.hwnd as _, ANIM_TIMER_ID, 16, None);
+        }
+    }
+
+    fn render(&mut self, paint_now: bool) {
         if self.hwnd == 0 {
             return;
         }
 
         let s = self.scale() as f32;
-        let pad_shadow = (SHADOW_PAD_DIP * s).round();
         let card_w = (CARD_WIDTH_DIP * s).round();
-        let inner_pad_x = 14.0 * s;
-        let inner_pad_y = 12.0 * s;
+        let inner_pad_x = 12.0 * s;
+        let inner_pad_y = 10.0 * s;
         let content_w = card_w - inner_pad_x * 2.0;
-
         let now_ms = now_utc_ms();
 
-        // 1. Measure dynamic text sections
+        // Measure layout height first
+        let empty_box_h = if self.snapshot.state != ConnectionState::Connected
+            || self.snapshot.active_account.is_none()
+        {
+            let (title, body) = if self.snapshot.state == ConnectionState::Connected {
+                (
+                    "No Antigravity accounts".to_string(),
+                    "Add an account in Cockpit Tools to see quotas here.".to_string(),
+                )
+            } else {
+                (
+                    self.snapshot
+                        .status_message
+                        .clone()
+                        .unwrap_or_else(|| "Cockpit Tools is not running".to_string()),
+                    "Start Cockpit Tools and ensure its local WebSocket server is enabled."
+                        .to_string(),
+                )
+            };
+            let text_w = (content_w - 20.0 * s).max(40.0);
+            let mut r = self.renderer.borrow_mut();
+            let (_, th) = r.measure_text(None, true, 12.0 * s, &title, Some(text_w));
+            let (_, bh) = r.measure_text(None, false, 11.0 * s, &body, Some(text_w));
+            (16.0 * s + th + 3.0 * s + bh).ceil()
+        } else {
+            0.0
+        };
+
+        let active_rows = self
+            .snapshot
+            .active_account
+            .as_ref()
+            .map(|a| build_rows(a, now_ms, self.color_levels))
+            .unwrap_or_default();
+        let active_note = self
+            .snapshot
+            .active_account
+            .as_ref()
+            .and_then(format_account_note);
+
+        let active_section_h = if self.snapshot.state == ConnectionState::Connected
+            && self.snapshot.active_account.is_some()
+        {
+            let note_h = if active_note.is_some() { 16.0 * s } else { 0.0 };
+            let rows_h = active_rows.len() as f32 * (20.0 * s);
+            (18.0 * s + note_h + 4.0 * s + rows_h).ceil()
+        } else {
+            0.0
+        };
+
+        let show_ctx = self.show_context_bar
+            && self
+                .session_context
+                .as_ref()
+                .map(|c| c.context_tokens > 0)
+                .unwrap_or(false);
+        let ctx_section_h = if show_ctx { (44.0 * s).ceil() } else { 0.0 };
+
+        let other_rows: Vec<OtherAccountRowData> = if self.snapshot.state
+            == ConnectionState::Connected
+            && self.snapshot.active_account.is_some()
+        {
+            self.snapshot
+                .other_accounts
+                .iter()
+                .map(|acc| {
+                    build_other_row(
+                        acc,
+                        now_ms,
+                        self.switching_account_id.as_deref(),
+                        self.color_levels,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let row_h = 42.0 * s;
+        let row_gap = 2.0 * s;
+        let total_others_h: f32 = if other_rows.is_empty() {
+            0.0
+        } else {
+            other_rows.len() as f32 * (row_h + row_gap)
+        };
+        let max_list_h = OTHER_LIST_MAX_H_DIP * s;
+        let full_viewport_h = total_others_h.min(max_list_h);
+        self.max_scroll = (total_others_h - full_viewport_h).max(0.0);
+        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
+
+        let anim_t = self.others_anim_progress.clamp(0.0, 1.0);
+        let animated_list_h = (full_viewport_h * anim_t).round();
+
+        let others_section_h = if other_rows.is_empty() {
+            0.0
+        } else {
+            let list_pad = if animated_list_h > 0.5 { 4.0 * s } else { 0.0 };
+            (24.0 * s + list_pad + animated_list_h).ceil()
+        };
+
+        let status_banner = if let Some(ref err) = self.last_error {
+            Some((err.clone(), BAD_COLOR))
+        } else if self.switching_account_id.is_some() {
+            Some(("Switching account…".to_string(), MUTED_COLOR))
+        } else {
+            None
+        };
+        let status_h = if status_banner.is_some() { 18.0 * s } else { 0.0 };
+
+        let header_h = 28.0 * s;
+        let mut total_content_h = header_h;
+        if empty_box_h > 0.0 {
+            total_content_h += 8.0 * s + empty_box_h;
+        }
+        if active_section_h > 0.0 {
+            total_content_h += 9.0 * s + active_section_h;
+        }
+        if ctx_section_h > 0.0 {
+            total_content_h += 9.0 * s + 8.0 * s + ctx_section_h;
+        }
+        if others_section_h > 0.0 {
+            total_content_h += 9.0 * s + 7.0 * s + others_section_h;
+        }
+        if status_h > 0.0 {
+            total_content_h += 6.0 * s + status_h;
+        }
+
+        let card_h = (inner_pad_y * 2.0 + total_content_h).ceil();
+        let win_w = card_w as i32;
+        let win_h = card_h as i32;
+
+        let (win_x, win_y) =
+            compute_window_position(self.last_anchor.as_ref(), s as f64, win_w, win_h);
+        self.last_w = win_w;
+        self.last_h = win_h;
+
+        unsafe {
+            SetWindowPos(
+                self.hwnd as _,
+                HWND_TOPMOST,
+                win_x,
+                win_y,
+                win_w,
+                win_h,
+                SWP_NOACTIVATE,
+            );
+        }
+
+        if paint_now {
+            let hdc = unsafe { GetDC(self.hwnd as _) };
+            if !hdc.is_null() {
+                self.paint_to_hdc(hdc);
+                unsafe {
+                    ReleaseDC(self.hwnd as _, hdc);
+                    ValidateRect(self.hwnd as _, std::ptr::null());
+                }
+            }
+        }
+    }
+
+    fn paint_to_hdc(&mut self, target_hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
+        if self.hwnd == 0 || self.last_w <= 0 || self.last_h <= 0 || target_hdc.is_null() {
+            return;
+        }
+
+        let s = self.scale() as f32;
+        let card_w = self.last_w as f32;
+        let card_h = self.last_h as f32;
+        let inner_pad_x = 12.0 * s;
+        let inner_pad_y = 10.0 * s;
+        let content_w = card_w - inner_pad_x * 2.0;
+        let now_ms = now_utc_ms();
+
         let (empty_title, empty_body, empty_box_h) = if self.snapshot.state
             != ConnectionState::Connected
             || self.snapshot.active_account.is_none()
@@ -365,11 +748,11 @@ impl PopupInner {
                         .to_string(),
                 )
             };
-            let text_w = (content_w - 24.0 * s).max(40.0);
+            let text_w = (content_w - 20.0 * s).max(40.0);
             let mut r = self.renderer.borrow_mut();
-            let (_, th) = r.measure_text(None, true, 12.5 * s, &title, Some(text_w));
-            let (_, bh) = r.measure_text(None, false, 11.5 * s, &body, Some(text_w));
-            (Some(title), Some(body), (20.0 * s + th + 4.0 * s + bh).ceil())
+            let (_, th) = r.measure_text(None, true, 12.0 * s, &title, Some(text_w));
+            let (_, bh) = r.measure_text(None, false, 11.0 * s, &body, Some(text_w));
+            (Some(title), Some(body), (16.0 * s + th + 3.0 * s + bh).ceil())
         } else {
             (None, None, 0.0)
         };
@@ -386,385 +769,323 @@ impl PopupInner {
             .as_ref()
             .and_then(format_account_note);
 
-        let active_card_h = if self.snapshot.state == ConnectionState::Connected
-            && self.snapshot.active_account.is_some()
-        {
-            let note_h = if active_note.is_some() { 18.0 * s } else { 0.0 };
-            let rows_h = active_rows.len() as f32 * (20.0 * s);
-            (18.0 * s + 18.0 * s + note_h + 4.0 * s + rows_h).ceil()
-        } else {
-            0.0
-        };
-
         let show_ctx = self.show_context_bar
             && self
                 .session_context
                 .as_ref()
                 .map(|c| c.context_tokens > 0)
                 .unwrap_or(false);
-        let ctx_card_h = if show_ctx { (54.0 * s).ceil() } else { 0.0 };
 
-        let other_cards: Vec<OtherAccountCardData> = if self.snapshot.state
+        let other_rows: Vec<OtherAccountRowData> = if self.snapshot.state
             == ConnectionState::Connected
             && self.snapshot.active_account.is_some()
         {
             self.snapshot
                 .other_accounts
                 .iter()
-                .map(|acc| build_other_card(acc, now_ms, self.switching_account_id.as_deref(), self.color_levels, s))
+                .map(|acc| {
+                    build_other_row(
+                        acc,
+                        now_ms,
+                        self.switching_account_id.as_deref(),
+                        self.color_levels,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
         };
 
-        let total_others_h: f32 = other_cards.iter().map(|c| c.height + 6.0 * s).sum();
-        let max_list_h = OTHER_LIST_MAX_H_DIP * s;
-        let has_scroll = total_others_h > max_list_h;
-        let viewport_h = total_others_h.min(max_list_h);
-        self.max_scroll = (total_others_h - viewport_h).max(0.0);
-        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
-
-        let others_section_h = if other_cards.is_empty() {
+        let row_h = 42.0 * s;
+        let row_gap = 2.0 * s;
+        let total_others_h: f32 = if other_rows.is_empty() {
             0.0
         } else {
-            (22.0 * s + viewport_h).ceil()
+            other_rows.len() as f32 * (row_h + row_gap)
         };
+        let max_list_h = OTHER_LIST_MAX_H_DIP * s;
+        let full_viewport_h = total_others_h.min(max_list_h);
+        let has_scroll = total_others_h > max_list_h;
+        let anim_t = self.others_anim_progress.clamp(0.0, 1.0);
+        let animated_list_h = (full_viewport_h * anim_t).round();
 
-        let header_h = 26.0 * s;
-        let footer_h = 16.0 * s;
-
-        let mut total_content_h = header_h + 10.0 * s;
-        if empty_box_h > 0.0 {
-            total_content_h += empty_box_h + 6.0 * s;
-        }
-        if active_card_h > 0.0 {
-            total_content_h += active_card_h + 8.0 * s;
-        }
-        if ctx_card_h > 0.0 {
-            total_content_h += ctx_card_h + 8.0 * s;
-        }
-        if others_section_h > 0.0 {
-            total_content_h += others_section_h;
-        }
-        total_content_h += 6.0 * s + footer_h;
-
-        let card_h = (inner_pad_y * 2.0 + total_content_h).ceil();
-        let win_w = (card_w + pad_shadow * 2.0) as i32;
-        let win_h = (card_h + pad_shadow * 2.0) as i32;
-
-        let (win_x, win_y) = compute_window_position(
-            self.last_anchor.as_ref(),
-            s as f64,
-            win_w,
-            win_h,
-            pad_shadow as i32,
-        );
+        let status_banner = if let Some(ref err) = self.last_error {
+            Some((err.clone(), BAD_COLOR))
+        } else if self.switching_account_id.is_some() {
+            Some(("Switching account…".to_string(), MUTED_COLOR))
+        } else {
+            None
+        };
 
         let mut new_hitboxes: Vec<Hitbox> = Vec::new();
         let snapshot = self.snapshot.clone();
         let is_refreshing = self.is_refreshing;
         let switching_id = self.switching_account_id.clone();
-        let last_error = self.last_error.clone();
         let color_levels = self.color_levels;
         let session_ctx = self.session_context.clone();
         let hovered_action = self.hovered_action.clone();
         let scroll_offset = self.scroll_offset;
+        let acrylic_enabled = self.acrylic_enabled;
+        let blur_mode = self.blur_mode.clone();
+        let opacity_pct = self.opacity_pct;
+        let others_expanded = self.others_expanded;
 
-        let res = self.renderer.borrow_mut().render_and_commit(
-            self.hwnd,
-            0,
-            false,
-            win_x,
-            win_y,
-            win_w,
-            win_h,
+        let res = self.renderer.borrow_mut().render_into_hdc(
+            target_hdc,
+            self.last_w,
+            self.last_h,
             |ctx| {
-                let cx = pad_shadow;
-                let cy = pad_shadow;
-
-                // Soft outer drop-shadow halo
-                ctx.fill_rounded_rect(
-                    cx - 2.0 * s,
-                    cy,
-                    card_w + 4.0 * s,
-                    card_h + 5.0 * s,
-                    14.0 * s,
-                    Rgba::rgba(22, 0, 0, 0),
+                // Background tint (DWM clips to rounded corners on Win11)
+                let alpha = ((opacity_pct.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8;
+                let bg = if acrylic_enabled && blur_mode == POPUP_BLUR_ACRYLIC {
+                    ACRYLIC_TINT_COLOR
+                } else if acrylic_enabled {
+                    Rgba::rgba(alpha, 0x14, 0x17, 0x1E)
+                } else {
+                    FALLBACK_BG_COLOR
+                };
+                let border = if acrylic_enabled {
+                    ACRYLIC_BORDER_COLOR
+                } else {
+                    FALLBACK_BORDER_COLOR
+                };
+                ctx.fill_rect(0.0, 0.0, card_w, card_h, bg);
+                ctx.stroke_rounded_rect(
+                    0.5,
+                    0.5,
+                    card_w - 1.0,
+                    card_h - 1.0,
+                    if acrylic_enabled { 8.0 * s } else { 2.0 },
+                    1.0 * s,
+                    border,
                 );
-                ctx.fill_rounded_rect(
-                    cx - 1.0 * s,
-                    cy + 1.0 * s,
-                    card_w + 2.0 * s,
-                    card_h + 3.0 * s,
-                    13.0 * s,
-                    Rgba::rgba(42, 0, 0, 0),
-                );
 
-                // Main container
-                ctx.fill_rounded_rect(cx, cy, card_w, card_h, 12.0 * s, BG_COLOR);
-                ctx.stroke_rounded_rect(cx, cy, card_w, card_h, 12.0 * s, 1.0 * s, BORDER_COLOR);
+                let x0 = inner_pad_x;
+                let mut y = inner_pad_y;
 
-                let x0 = cx + inner_pad_x;
-                let mut y = cy + inner_pad_y;
-
-                // --- Header ---
+                // --- Slim Header (Status Dot + Antigravity + Refresh button only) ---
+                let header_h = 24.0 * s;
                 let dot_color = match snapshot.state {
                     ConnectionState::Connected => GOOD_COLOR,
                     ConnectionState::Connecting => WARN_COLOR,
                     ConnectionState::Disconnected => MUTED_COLOR,
                     _ => BAD_COLOR,
                 };
-                ctx.fill_ellipse(x0 + 4.0 * s, y + header_h / 2.0, 4.0 * s, 4.0 * s, dot_color);
+                // Subtle dot glow + solid core
+                ctx.fill_ellipse(
+                    x0 + 4.0 * s,
+                    y + header_h / 2.0,
+                    6.0 * s,
+                    6.0 * s,
+                    Rgba::rgba(0x45, dot_color.r, dot_color.g, dot_color.b),
+                );
+                ctx.fill_ellipse(x0 + 4.0 * s, y + header_h / 2.0, 3.8 * s, 3.8 * s, dot_color);
 
-                let (_, title_h) = ctx.measure(None, true, 14.0 * s, "Antigravity", None);
+                let (_, title_h) = ctx.measure(None, true, 13.0 * s, "Antigravity", None);
                 ctx.draw_text(
                     None,
                     true,
-                    14.0 * s,
+                    13.0 * s,
                     "Antigravity",
-                    x0 + 16.0 * s,
+                    x0 + 15.0 * s,
                     y + (header_h - title_h) / 2.0,
                     TEXT_COLOR,
                     None,
                 );
 
-                let refresh_btn_w = 26.0 * s;
-                let refresh_btn_x = x0 + content_w - refresh_btn_w;
+                let refresh_btn_sz = 24.0 * s;
+                let refresh_btn_x = x0 + content_w - refresh_btn_sz;
                 let refresh_enabled = snapshot.state == ConnectionState::Connected
                     && !is_refreshing
                     && switching_id.is_none();
                 let refresh_hovered =
                     refresh_enabled && hovered_action == Some(HitAction::Refresh);
 
-                draw_button(
-                    ctx,
-                    refresh_btn_x,
-                    y,
-                    refresh_btn_w,
-                    header_h,
-                    6.0 * s,
-                    if refresh_hovered { HOVER_COLOR } else { CARD_COLOR },
-                    BORDER_COLOR,
-                    if refresh_enabled {
-                        if refresh_hovered { TEXT_COLOR } else { MUTED_COLOR }
+                if refresh_hovered {
+                    ctx.fill_rounded_rect(
+                        refresh_btn_x,
+                        y,
+                        refresh_btn_sz,
+                        refresh_btn_sz,
+                        6.0 * s,
+                        BTN_HOVER_COLOR,
+                    );
+                }
+                let refresh_fg = if refresh_enabled {
+                    if refresh_hovered {
+                        TEXT_COLOR
                     } else {
-                        Rgba::rgba(102, MUTED_COLOR.r, MUTED_COLOR.g, MUTED_COLOR.b)
-                    },
-                    "↻",
-                    14.0 * s,
+                        Rgba::rgba(0x99, 0xFF, 0xFF, 0xFF)
+                    }
+                } else {
+                    Rgba::rgba(0x55, 0xFF, 0xFF, 0xFF)
+                };
+                let (rw, rh) = ctx.measure(None, false, 13.5 * s, "↻", None);
+                ctx.draw_text(
+                    None,
                     false,
-                    s,
+                    13.5 * s,
+                    "↻",
+                    refresh_btn_x + (refresh_btn_sz - rw) / 2.0,
+                    y + (refresh_btn_sz - rh) / 2.0 - 0.5 * s,
+                    refresh_fg,
+                    None,
                 );
                 new_hitboxes.push(Hitbox {
                     x: refresh_btn_x,
                     y,
-                    w: refresh_btn_w,
-                    h: header_h,
+                    w: refresh_btn_sz,
+                    h: refresh_btn_sz,
                     action: HitAction::Refresh,
                     enabled: refresh_enabled,
                 });
 
-                let tokens_label = "⚡ Tokens";
-                let (tok_tw, _) = ctx.measure(None, true, 11.0 * s, tokens_label, None);
-                let tokens_btn_w = (tok_tw + 18.0 * s).ceil();
-                let tokens_btn_x = refresh_btn_x - 6.0 * s - tokens_btn_w;
-                let tokens_hovered = hovered_action == Some(HitAction::OpenTokens);
+                y += header_h + 4.0 * s;
+                ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
 
-                draw_button(
-                    ctx,
-                    tokens_btn_x,
-                    y,
-                    tokens_btn_w,
-                    header_h,
-                    5.0 * s,
-                    if tokens_hovered { SWITCH_BG_HOVER } else { SWITCH_BG_COLOR },
-                    if tokens_hovered { ACCENT_COLOR } else { SWITCH_BORDER_COLOR },
-                    if tokens_hovered { TEXT_COLOR } else { ACCENT_COLOR },
-                    tokens_label,
-                    11.0 * s,
-                    true,
-                    s,
-                );
-                new_hitboxes.push(Hitbox {
-                    x: tokens_btn_x,
-                    y,
-                    w: tokens_btn_w,
-                    h: header_h,
-                    action: HitAction::OpenTokens,
-                    enabled: true,
-                });
-
-                let server_info = match snapshot.state {
-                    ConnectionState::Connected => snapshot
-                        .server_version
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(|v| format!("v{v}"))
-                        .unwrap_or_else(|| "Cockpit Tools".to_string()),
-                    ConnectionState::Connecting => "connecting…".to_string(),
-                    ConnectionState::IncompatibleVersion => "incompatible".to_string(),
-                    ConnectionState::Unauthorized => "auth error".to_string(),
-                    ConnectionState::Error => "error".to_string(),
-                    ConnectionState::Disconnected => "offline".to_string(),
-                };
-                let srv_left = x0 + 96.0 * s;
-                let srv_max_w = (tokens_btn_x - 8.0 * s - srv_left).max(20.0);
-                let (srv_w, srv_h) = ctx.measure(None, false, 11.5 * s, &server_info, None);
-                let srv_draw_x = (tokens_btn_x - 8.0 * s - srv_w.min(srv_max_w)).max(srv_left);
-                ctx.draw_text_ellipsis(
-                    None,
-                    false,
-                    11.5 * s,
-                    &server_info,
-                    srv_draw_x,
-                    y + (header_h - srv_h) / 2.0,
-                    srv_max_w,
-                    MUTED_COLOR,
-                );
-
-                y += header_h + 10.0 * s;
-
-                // --- Empty / Offline Notice ---
+                // --- Offline / Empty Notice ---
                 if let (Some(et), Some(eb)) = (empty_title, empty_body) {
-                    ctx.fill_rounded_rect(x0, y, content_w, empty_box_h, 8.0 * s, CARD_COLOR);
-                    ctx.stroke_rounded_rect(x0, y, content_w, empty_box_h, 8.0 * s, 1.0 * s, BORDER_COLOR);
-                    let tx = x0 + 12.0 * s;
-                    let tw = content_w - 24.0 * s;
-                    let (_, th1) = ctx.measure(None, true, 12.5 * s, &et, Some(tw));
-                    ctx.draw_text(None, true, 12.5 * s, &et, tx, y + 10.0 * s, TEXT_COLOR, Some(tw));
+                    y += 8.0 * s;
+                    ctx.fill_rounded_rect(x0, y, content_w, empty_box_h, 7.0 * s, EMPTY_CARD_BG);
+                    ctx.stroke_rounded_rect(
+                        x0,
+                        y,
+                        content_w,
+                        empty_box_h,
+                        7.0 * s,
+                        1.0 * s,
+                        DIVIDER_COLOR,
+                    );
+                    let tx = x0 + 10.0 * s;
+                    let tw = content_w - 20.0 * s;
+                    let (_, th1) = ctx.measure(None, true, 12.0 * s, &et, Some(tw));
+                    ctx.draw_text(None, true, 12.0 * s, &et, tx, y + 8.0 * s, TEXT_COLOR, Some(tw));
                     ctx.draw_text(
                         None,
                         false,
-                        11.5 * s,
+                        11.0 * s,
                         &eb,
                         tx,
-                        y + 10.0 * s + th1 + 4.0 * s,
+                        y + 8.0 * s + th1 + 3.0 * s,
                         MUTED_COLOR,
                         Some(tw),
                     );
-                    y += empty_box_h + 6.0 * s;
+                    y += empty_box_h;
                 }
 
-                // --- Active Account Card ---
-                if active_card_h > 0.0 {
+                // --- Active Account (Flat layout, no nested box) ---
+                if snapshot.state == ConnectionState::Connected {
                     if let Some(ref active) = snapshot.active_account {
-                        ctx.fill_rounded_rect(x0, y, content_w, active_card_h, 9.0 * s, ACTIVE_CARD_COLOR);
-                        ctx.stroke_rounded_rect(
-                            x0,
-                            y,
-                            content_w,
-                            active_card_h,
-                            9.0 * s,
-                            1.0 * s,
-                            ACTIVE_BORDER_COLOR,
-                        );
+                        y += 9.0 * s;
 
-                        let pad_card_x = 11.0 * s;
-                        let mut row_y = y + 9.0 * s;
-                        let inner_x = x0 + pad_card_x;
-                        let inner_w = content_w - pad_card_x * 2.0;
-
-                        let (act_badge_w, act_badge_h) = measure_badge(ctx, "Active", s);
-                        let act_badge_x = inner_x + inner_w - act_badge_w;
-                        draw_badge(
-                            ctx,
-                            act_badge_x,
-                            row_y,
-                            act_badge_w,
-                            act_badge_h,
-                            "Active",
-                            GOOD_SOFT_COLOR,
-                            GOOD_COLOR,
-                            s,
-                        );
-
-                        let mut email_right = act_badge_x - 6.0 * s;
-                        if let Some(ref tier) = active
+                        let badge = active
                             .subscription_tier
                             .as_deref()
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                        {
-                            let (tw, th) = measure_badge(ctx, tier, s);
-                            let tx = act_badge_x - 6.0 * s - tw;
-                            draw_badge(
-                                ctx,
-                                tx,
-                                row_y,
-                                tw,
-                                th,
-                                tier,
-                                ACCENT_SOFT_COLOR,
-                                ACCENT_COLOR,
-                                s,
-                            );
-                            email_right = tx - 6.0 * s;
+                            .and_then(format_tier_badge);
+                        let badge_w = 54.0 * s;
+                        let badge_h = 17.0 * s;
+                        let mut email_max_w = content_w;
+                        if let Some((ref label, dot_col)) = badge {
+                            let bx = x0 + content_w - badge_w;
+                            draw_style2_badge(ctx, bx, y + 0.5 * s, badge_w, badge_h, label, dot_col, s);
+                            email_max_w = (bx - 8.0 * s - x0).max(40.0);
                         }
 
+                        let (local, domain) = split_email_for_display(&active.email);
+                        let (dom_w, _) = if domain.is_empty() {
+                            (0.0, 0.0)
+                        } else {
+                            ctx.measure(None, false, 11.0 * s, &domain, None)
+                        };
+                        let local_max_w = if domain.is_empty() {
+                            email_max_w
+                        } else {
+                            (email_max_w - dom_w - 1.0 * s).max(30.0)
+                        };
                         ctx.draw_text_ellipsis(
                             None,
                             true,
-                            13.0 * s,
-                            &active.email,
-                            inner_x,
-                            row_y,
-                            (email_right - inner_x).max(40.0),
+                            12.5 * s,
+                            &local,
+                            x0,
+                            y,
+                            local_max_w,
                             TEXT_COLOR,
                         );
-                        row_y += 18.0 * s;
+                        if !domain.is_empty() {
+                            let (loc_w, _) = ctx.measure(None, true, 12.5 * s, &local, None);
+                            let dom_x = x0 + loc_w.min(local_max_w) + 1.0 * s;
+                            ctx.draw_text(
+                                None,
+                                false,
+                                11.0 * s,
+                                &domain,
+                                dom_x,
+                                y + 1.5 * s,
+                                EMAIL_SUB_COLOR,
+                                None,
+                            );
+                        }
+                        y += 18.0 * s;
 
                         if let Some(ref note) = active_note {
-                            row_y += 3.0 * s;
+                            y += 2.0 * s;
                             ctx.draw_text_ellipsis(
                                 None,
                                 false,
                                 11.0 * s,
                                 note,
-                                inner_x,
-                                row_y,
-                                inner_w,
+                                x0,
+                                y,
+                                content_w,
                                 WARN_COLOR,
                             );
-                            row_y += 15.0 * s;
+                            y += 14.0 * s;
                         }
 
-                        row_y += 4.0 * s;
+                        y += 4.0 * s;
                         for r in &active_rows {
-                            draw_quota_row(ctx, inner_x, row_y + 4.0 * s, inner_w, r, s);
-                            row_y += 20.0 * s;
+                            draw_quota_row(ctx, x0, y + 2.0 * s, content_w, r, s);
+                            y += 20.0 * s;
                         }
-
-                        y += active_card_h + 8.0 * s;
                     }
                 }
 
                 // --- Active Session Context ---
-                if ctx_card_h > 0.0 {
+                if show_ctx {
                     if let Some(ref sc) = session_ctx {
-                        ctx.fill_rounded_rect(x0, y, content_w, ctx_card_h, 8.0 * s, CARD_COLOR);
-                        ctx.stroke_rounded_rect(x0, y, content_w, ctx_card_h, 8.0 * s, 1.0 * s, BORDER_COLOR);
-
-                        let ix = x0 + 10.0 * s;
-                        let iw = content_w - 20.0 * s;
-                        let iy = y + 8.0 * s;
+                        y += 9.0 * s;
+                        ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
+                        y += 8.0 * s;
 
                         let surf = match sc.surface {
                             SessionSurfaceKind::Cli => "CLI",
                             SessionSurfaceKind::T3 => "T3",
                             _ => "IDE",
                         };
-                        let (bw, bh) = measure_badge(ctx, surf, s);
-                        let bx = ix + iw - bw;
-                        draw_badge(ctx, bx, iy, bw, bh, surf, ACCENT_SOFT_COLOR, ACCENT_COLOR, s);
+                        let (stw, _) = ctx.measure(None, true, 9.5 * s, surf, None);
+                        let bw = (stw + 10.0 * s).ceil();
+                        let bh = 16.0 * s;
+                        let bx = x0 + content_w - bw;
+                        ctx.fill_rounded_rect(bx, y, bw, bh, 4.0 * s, ACCENT_SOFT_COLOR);
+                        ctx.draw_text(
+                            None,
+                            true,
+                            9.5 * s,
+                            surf,
+                            bx + (bw - stw) / 2.0,
+                            y + 2.0 * s,
+                            ACCENT_COLOR,
+                            None,
+                        );
                         ctx.draw_text_ellipsis(
                             None,
                             true,
-                            12.0 * s,
+                            11.5 * s,
                             &sc.title,
-                            ix,
-                            iy,
-                            (bx - 6.0 * s - ix).max(40.0),
+                            x0,
+                            y,
+                            (bx - 6.0 * s - x0).max(40.0),
                             TEXT_COLOR,
                         );
 
@@ -775,8 +1096,8 @@ impl PopupInner {
                             format_compact_tokens(sc.max_context_tokens),
                             pct.round() as i32
                         );
-                        let bar_row_y = iy + 22.0 * s;
-                        let (vw, vh) = ctx.measure(None, true, 11.5 * s, &val_text, None);
+                        let bar_row_y = y + 21.0 * s;
+                        let (vw, vh) = ctx.measure(None, true, 11.0 * s, &val_text, None);
                         let val_color = if color_levels && pct >= 80.0 {
                             BAD_COLOR
                         } else {
@@ -785,23 +1106,23 @@ impl PopupInner {
                         ctx.draw_text(
                             None,
                             true,
-                            11.5 * s,
+                            11.0 * s,
                             &val_text,
-                            ix + iw - vw,
+                            x0 + content_w - vw,
                             bar_row_y,
                             val_color,
                             None,
                         );
-                        ctx.draw_text(None, false, 11.5 * s, "Ctx", ix, bar_row_y, MUTED_COLOR, None);
+                        ctx.draw_text(None, false, 11.0 * s, "Ctx", x0, bar_row_y, MUTED_COLOR, None);
 
-                        let bar_x = ix + 34.0 * s + 2.0 * s;
-                        let bar_right = ix + iw - vw - 8.0 * s;
+                        let bar_x = x0 + 32.0 * s;
+                        let bar_right = x0 + content_w - vw - 8.0 * s;
                         let bar_w = (bar_right - bar_x).max(20.0);
-                        let bar_h = 6.0 * s;
+                        let bar_h = 5.0 * s;
                         let bar_y = bar_row_y + (vh - bar_h) / 2.0;
-                        ctx.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 3.0 * s, TRACK_COLOR);
+                        ctx.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 2.5 * s, TRACK_COLOR);
                         if pct > 0.0 {
-                            let fill_w = ((bar_w * (pct as f32 / 100.0))).clamp(bar_h, bar_w);
+                            let fill_w = (bar_w * (pct as f32 / 100.0)).clamp(bar_h, bar_w);
                             let fill_col = if !color_levels {
                                 ACCENT_COLOR
                             } else if pct >= 80.0 {
@@ -811,156 +1132,253 @@ impl PopupInner {
                             } else {
                                 SKY_COLOR
                             };
-                            ctx.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 3.0 * s, fill_col);
+                            ctx.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 2.5 * s, fill_col);
                         }
-
-                        y += ctx_card_h + 8.0 * s;
+                        y += 44.0 * s;
                     }
                 }
 
-                // --- Other Accounts ---
-                if !other_cards.is_empty() {
-                    let hdr = format!("Other accounts ({})", other_cards.len());
-                    ctx.draw_text(None, true, 11.0 * s, &hdr, x0 + 2.0 * s, y + 2.0 * s, MUTED_COLOR, None);
-                    y += 22.0 * s;
+                // --- Other Accounts (Animated Accordion) ---
+                if !other_rows.is_empty() {
+                    y += 9.0 * s;
+                    ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
+                    y += 7.0 * s;
 
-                    let list_x = x0;
-                    let list_y = y;
-                    let cards_w = if has_scroll {
-                        content_w - 8.0 * s
-                    } else {
-                        content_w
-                    };
+                    let toggle_h = 24.0 * s;
+                    let toggle_hovered = hovered_action == Some(HitAction::ToggleOthers);
+                    if toggle_hovered {
+                        ctx.fill_rounded_rect(x0, y, content_w, toggle_h, 7.0 * s, ROW_HOVER_COLOR);
+                    }
 
-                    ctx.push_clip(list_x, list_y, cards_w, viewport_h);
-                    let mut cur_y = list_y - scroll_offset;
+                    let chev = if others_expanded { "▾" } else { "▸" };
+                    let (cw, ch) = ctx.measure(None, false, 11.0 * s, chev, None);
+                    ctx.draw_text(
+                        None,
+                        false,
+                        11.0 * s,
+                        chev,
+                        x0 + 6.0 * s,
+                        y + (toggle_h - ch) / 2.0,
+                        MUTED_COLOR,
+                        None,
+                    );
 
-                    for card in &other_cards {
-                        let ch = card.height;
-                        if cur_y + ch >= list_y && cur_y <= list_y + viewport_h {
-                            ctx.fill_rounded_rect(list_x, cur_y, cards_w, ch, 8.0 * s, CARD_COLOR);
-                            ctx.stroke_rounded_rect(list_x, cur_y, cards_w, ch, 8.0 * s, 1.0 * s, BORDER_COLOR);
+                    let hdr = format!("Other accounts ({})", other_rows.len());
+                    let (_, hh) = ctx.measure(None, true, 11.5 * s, &hdr, None);
+                    ctx.draw_text(
+                        None,
+                        true,
+                        11.5 * s,
+                        &hdr,
+                        x0 + 6.0 * s + cw + 6.0 * s,
+                        y + (toggle_h - hh) / 2.0,
+                        HEADER_LABEL_COLOR,
+                        None,
+                    );
 
-                            let ix = list_x + 10.0 * s;
-                            let iw = cards_w - 20.0 * s;
-                            let mut ry = cur_y + 8.0 * s;
+                    // Health dots visible when collapsed (fade out as accordion opens)
+                    let dots_alpha = (1.0 - anim_t * 1.4).clamp(0.0, 1.0);
+                    if dots_alpha > 0.02 {
+                        let mut dot_x = x0 + content_w - 8.0 * s;
+                        for row in other_rows.iter().rev() {
+                            let c = Rgba::rgba(
+                                (row.health_dot.a as f32 * dots_alpha).round() as u8,
+                                row.health_dot.r,
+                                row.health_dot.g,
+                                row.health_dot.b,
+                            );
+                            ctx.fill_ellipse(dot_x, y + toggle_h / 2.0, 2.75 * s, 2.75 * s, c);
+                            dot_x -= 9.5 * s;
+                        }
+                    }
 
-                            let mut right_edge = ix + iw;
-                            if card.show_switch {
-                                let (sw_tw, _) = ctx.measure(None, true, 10.5 * s, &card.switch_text, None);
-                                let sw_w = (sw_tw + 14.0 * s).ceil();
-                                let sw_h = 20.0 * s;
-                                let sw_x = right_edge - sw_w;
-                                let action = HitAction::SwitchAccount(card.id.clone());
-                                let is_hov = card.can_switch
-                                    && hovered_action.as_ref() == Some(&action);
-                                draw_button(
-                                    ctx,
-                                    sw_x,
-                                    ry - 1.0 * s,
-                                    sw_w,
-                                    sw_h,
-                                    5.0 * s,
-                                    if is_hov { SWITCH_BG_HOVER } else { SWITCH_BG_COLOR },
-                                    if is_hov { ACCENT_COLOR } else { SWITCH_BORDER_COLOR },
-                                    if card.can_switch {
-                                        if is_hov { TEXT_COLOR } else { ACCENT_COLOR }
+                    new_hitboxes.push(Hitbox {
+                        x: x0,
+                        y,
+                        w: content_w,
+                        h: toggle_h,
+                        action: HitAction::ToggleOthers,
+                        enabled: true,
+                    });
+                    y += toggle_h;
+
+                    if animated_list_h > 0.5 {
+                        y += 4.0 * s;
+                        let list_x = x0;
+                        let list_y = y;
+                        let rows_w = if has_scroll {
+                            content_w - 7.0 * s
+                        } else {
+                            content_w
+                        };
+
+                        ctx.push_clip(list_x, list_y, rows_w, animated_list_h);
+                        let mut cur_y = list_y - scroll_offset;
+
+                        for row in &other_rows {
+                            if cur_y + row_h >= list_y && cur_y <= list_y + animated_list_h {
+                                let action = HitAction::SwitchAccount(row.id.clone());
+                                let is_hov =
+                                    row.can_switch && hovered_action.as_ref() == Some(&action);
+
+                                if is_hov {
+                                    ctx.fill_rounded_rect(
+                                        list_x,
+                                        cur_y,
+                                        rows_w,
+                                        row_h,
+                                        7.0 * s,
+                                        ROW_HOVER_COLOR,
+                                    );
+                                }
+
+                                let ix = list_x + 7.0 * s;
+                                let iw = rows_w - 14.0 * s;
+                                let ry = cur_y + 5.0 * s;
+
+                                let mut right_edge = ix + iw;
+                                if row.show_switch {
+                                    let (sw_tw, sw_th) =
+                                        ctx.measure(None, true, 10.0 * s, &row.switch_text, None);
+                                    let sw_w = (sw_tw + 12.0 * s).ceil();
+                                    let sw_h = 17.0 * s;
+                                    let sw_x = right_edge - sw_w;
+                                    let sw_bg = if is_hov {
+                                        SWITCH_BG_HOVER
                                     } else {
-                                        Rgba::rgba(115, ACCENT_COLOR.r, ACCENT_COLOR.g, ACCENT_COLOR.b)
-                                    },
-                                    &card.switch_text,
-                                    10.5 * s,
+                                        SWITCH_BG_IDLE
+                                    };
+                                    let sw_border = if is_hov {
+                                        SWITCH_BORDER_HOVER
+                                    } else {
+                                        SWITCH_BORDER_IDLE
+                                    };
+                                    let sw_fg = if row.can_switch {
+                                        if is_hov {
+                                            Rgba::rgb(0xFF, 0xFF, 0xFF)
+                                        } else {
+                                            Rgba::rgba(
+                                                0x8C,
+                                                SWITCH_TEXT_COLOR.r,
+                                                SWITCH_TEXT_COLOR.g,
+                                                SWITCH_TEXT_COLOR.b,
+                                            )
+                                        }
+                                    } else {
+                                        Rgba::rgba(0x55, 0xFF, 0xFF, 0xFF)
+                                    };
+                                    ctx.fill_rounded_rect(sw_x, ry, sw_w, sw_h, 5.0 * s, sw_bg);
+                                    ctx.stroke_rounded_rect(
+                                        sw_x,
+                                        ry,
+                                        sw_w,
+                                        sw_h,
+                                        5.0 * s,
+                                        1.0 * s,
+                                        sw_border,
+                                    );
+                                    ctx.draw_text(
+                                        None,
+                                        true,
+                                        10.0 * s,
+                                        &row.switch_text,
+                                        sw_x + (sw_w - sw_tw) / 2.0,
+                                        ry + (sw_h - sw_th) / 2.0,
+                                        sw_fg,
+                                        None,
+                                    );
+                                    right_edge = sw_x - 5.0 * s;
+                                }
+
+                                if let Some((ref label, dot_col)) = row.badge {
+                                    let bw = 54.0 * s;
+                                    let bh = 17.0 * s;
+                                    let bx = right_edge - bw;
+                                    draw_style2_badge(ctx, bx, ry, bw, bh, label, dot_col, s);
+                                    right_edge = bx - 6.0 * s;
+                                }
+
+                                ctx.draw_text_ellipsis(
+                                    None,
                                     true,
+                                    12.0 * s,
+                                    &row.email_short,
+                                    ix,
+                                    ry,
+                                    (right_edge - ix).max(30.0),
+                                    Rgba::rgba(0xE6, 0xFF, 0xFF, 0xFF),
+                                );
+
+                                // Mini 2-column quota bars (5h | W)
+                                let mini_y = ry + 20.0 * s;
+                                let col_gap = 10.0 * s;
+                                let col_w = ((iw - col_gap) / 2.0).max(40.0);
+                                draw_mini_quota_col(ctx, ix, mini_y, col_w, "5h", &row.five_hour, s);
+                                draw_mini_quota_col(
+                                    ctx,
+                                    ix + col_w + col_gap,
+                                    mini_y,
+                                    col_w,
+                                    "W",
+                                    &row.weekly,
                                     s,
                                 );
 
-                                // Clamp hitbox to visible scroll viewport
-                                let vis_top = (ry - 1.0 * s).max(list_y);
-                                let vis_bot = (ry - 1.0 * s + sw_h).min(list_y + viewport_h);
-                                if vis_bot > vis_top {
-                                    new_hitboxes.push(Hitbox {
-                                        x: sw_x,
-                                        y: vis_top,
-                                        w: sw_w,
-                                        h: vis_bot - vis_top,
-                                        action,
-                                        enabled: card.can_switch,
-                                    });
+                                // Entire row is clickable to switch (only once fully visible/open)
+                                if anim_t > 0.7 {
+                                    let vis_top = cur_y.max(list_y);
+                                    let vis_bot = (cur_y + row_h).min(list_y + animated_list_h);
+                                    if vis_bot > vis_top {
+                                        new_hitboxes.push(Hitbox {
+                                            x: list_x,
+                                            y: vis_top,
+                                            w: rows_w,
+                                            h: vis_bot - vis_top,
+                                            action,
+                                            enabled: row.can_switch,
+                                        });
+                                    }
                                 }
-                                right_edge = sw_x - 6.0 * s;
                             }
-
-                            if let Some((ref bt, bbg, bfg)) = card.badge {
-                                let (bw, bh) = measure_badge(ctx, bt, s);
-                                let bx = right_edge - bw;
-                                draw_badge(ctx, bx, ry + 1.0 * s, bw, bh, bt, bbg, bfg, s);
-                                right_edge = bx - 6.0 * s;
-                            }
-
-                            ctx.draw_text_ellipsis(
-                                None,
-                                true,
-                                12.5 * s,
-                                &card.email,
-                                ix,
-                                ry,
-                                (right_edge - ix).max(30.0),
-                                TEXT_COLOR,
-                            );
-                            ry += 20.0 * s;
-
-                            for r in &card.rows {
-                                draw_quota_row(ctx, ix, ry + 4.0 * s, iw, r, s);
-                                ry += 20.0 * s;
-                            }
+                            cur_y += row_h + row_gap;
                         }
-                        cur_y += ch + 6.0 * s;
-                    }
-                    ctx.pop_clip();
+                        ctx.pop_clip();
 
-                    if has_scroll && total_others_h > 0.0 {
-                        let track_x = list_x + cards_w + 2.0 * s;
-                        let thumb_h = ((viewport_h / total_others_h) * viewport_h).max(20.0 * s);
-                        let max_off = (total_others_h - viewport_h).max(1.0);
-                        let thumb_y = list_y + (scroll_offset / max_off) * (viewport_h - thumb_h);
-                        ctx.fill_rounded_rect(
-                            track_x,
-                            thumb_y,
-                            4.0 * s,
-                            thumb_h,
-                            2.0 * s,
-                            SCROLL_THUMB_COLOR,
-                        );
-                    }
+                        if has_scroll && total_others_h > 0.0 && anim_t > 0.9 {
+                            let track_x = list_x + rows_w + 2.0 * s;
+                            let thumb_h =
+                                ((animated_list_h / total_others_h) * animated_list_h).max(18.0 * s);
+                            let max_off = (total_others_h - full_viewport_h).max(1.0);
+                            let thumb_y =
+                                list_y + (scroll_offset / max_off) * (animated_list_h - thumb_h);
+                            ctx.fill_rounded_rect(
+                                track_x,
+                                thumb_y,
+                                3.5 * s,
+                                thumb_h,
+                                1.75 * s,
+                                SCROLL_THUMB_COLOR,
+                            );
+                        }
 
-                    y += viewport_h;
+                        y += animated_list_h;
+                    }
                 }
 
-                // --- Footer ---
-                y += 6.0 * s;
-                let (footer_str, footer_col) = if let Some(ref err) = last_error {
-                    (err.clone(), BAD_COLOR)
-                } else if switching_id.is_some() {
-                    ("Switching account…".to_string(), MUTED_COLOR)
-                } else if is_refreshing {
-                    ("Refreshing quotas…".to_string(), MUTED_COLOR)
-                } else if let Some(ref synced) = snapshot.last_synced_at {
-                    let hms = format_local_hms(synced).unwrap_or_else(|| "—".to_string());
-                    (format!("Updated: {hms}"), MUTED_COLOR)
-                } else {
-                    ("Waiting for data…".to_string(), MUTED_COLOR)
-                };
-
-                ctx.draw_text_ellipsis(
-                    None,
-                    false,
-                    11.0 * s,
-                    &footer_str,
-                    x0 + 2.0 * s,
-                    y,
-                    content_w - 4.0 * s,
-                    footer_col,
-                );
+                // --- Transient Status / Error Banner (no Updated: footer) ---
+                if let Some((ref banner_str, banner_col)) = status_banner {
+                    y += 6.0 * s;
+                    ctx.draw_text_ellipsis(
+                        None,
+                        false,
+                        11.0 * s,
+                        banner_str,
+                        x0 + 2.0 * s,
+                        y,
+                        content_w - 4.0 * s,
+                        banner_col,
+                    );
+                }
 
                 Ok(())
             },
@@ -973,88 +1391,65 @@ impl PopupInner {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_button(
+fn draw_style2_badge(
     ctx: &mut DrawCtx<'_>,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    radius: f32,
-    bg: Rgba,
-    border: Rgba,
-    fg: Rgba,
-    text: &str,
-    font_sz: f32,
-    semi_bold: bool,
+    label: &str,
+    dot_color: Rgba,
     s: f32,
 ) {
-    ctx.fill_rounded_rect(x, y, w, h, radius, bg);
-    ctx.stroke_rounded_rect(x, y, w, h, radius, 1.0 * s, border);
-    let (tw, th) = ctx.measure(None, semi_bold, font_sz, text, None);
-    ctx.draw_text(
-        None,
-        semi_bold,
-        font_sz,
-        text,
-        x + (w - tw) / 2.0,
-        y + (h - th) / 2.0,
-        fg,
-        None,
+    ctx.fill_rounded_rect(x, y, w, h, 5.0 * s, BADGE_BG_COLOR);
+    ctx.stroke_rounded_rect(x, y, w, h, 5.0 * s, (1.0 * s).max(1.0), BADGE_BORDER_COLOR);
+
+    let dot_r = 2.5 * s;
+    let gap = 4.0 * s;
+    let (tw, th) = ctx.measure(None, true, 9.0 * s, label, None);
+    let total_w = dot_r * 2.0 + gap + tw;
+    let start_x = x + (w - total_w) / 2.0;
+
+    ctx.fill_ellipse(
+        start_x + dot_r,
+        y + h / 2.0,
+        dot_r,
+        dot_r,
+        dot_color,
     );
-}
-
-fn measure_badge(ctx: &mut DrawCtx<'_>, text: &str, s: f32) -> (f32, f32) {
-    let (tw, th) = ctx.measure(None, true, 10.5 * s, text, None);
-    ((tw + 12.0 * s).ceil(), (th + 2.0 * s).ceil())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_badge(
-    ctx: &mut DrawCtx<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    text: &str,
-    bg: Rgba,
-    fg: Rgba,
-    s: f32,
-) {
-    ctx.fill_rounded_rect(x, y, w, h, 4.0 * s, bg);
-    let (tw, th) = ctx.measure(None, true, 10.5 * s, text, None);
     ctx.draw_text(
         None,
         true,
-        10.5 * s,
-        text,
-        x + (w - tw) / 2.0,
+        9.0 * s,
+        label,
+        start_x + dot_r * 2.0 + gap,
         y + (h - th) / 2.0,
-        fg,
+        BADGE_TEXT_COLOR,
         None,
     );
 }
 
 fn draw_quota_row(ctx: &mut DrawCtx<'_>, x: f32, y: f32, w: f32, row: &QuotaRowData, s: f32) {
-    let col_label_w = 46.0 * s;
-    let col_pct_w = 38.0 * s;
-    let col_cd_w = 54.0 * s;
+    let col_label_w = 36.0 * s;
+    let col_pct_w = 34.0 * s;
+    let col_cd_w = 42.0 * s;
     let bar_area_x = x + col_label_w + 4.0 * s;
-    let bar_area_w = (w - col_label_w - col_pct_w - col_cd_w - 12.0 * s).max(20.0);
+    let bar_area_w = (w - col_label_w - col_pct_w - col_cd_w - 10.0 * s).max(20.0);
     let row_h = 16.0 * s;
 
-    ctx.draw_text_ellipsis(None, false, 12.0 * s, &row.label, x, y, col_label_w, MUTED_COLOR);
+    ctx.draw_text_ellipsis(None, false, 11.5 * s, &row.label, x, y, col_label_w, MUTED_COLOR);
 
-    let bar_h = 6.0 * s;
+    let bar_h = 5.0 * s;
     let bar_y = y + (row_h - bar_h) / 2.0;
-    ctx.fill_rounded_rect(bar_area_x, bar_y, bar_area_w, bar_h, 3.0 * s, TRACK_COLOR);
+    ctx.fill_rounded_rect(bar_area_x, bar_y, bar_area_w, bar_h, 2.5 * s, TRACK_COLOR);
     if let Some(p) = row.percentage {
         if p > 0 {
             let fill_w = (bar_area_w * (p as f32 / 100.0)).clamp(bar_h, bar_area_w);
-            ctx.fill_rounded_rect(bar_area_x, bar_y, fill_w, bar_h, 3.0 * s, row.bar_color);
+            ctx.fill_rounded_rect(bar_area_x, bar_y, fill_w, bar_h, 2.5 * s, row.bar_color);
         }
     }
 
-    let pct_x = x + col_label_w + 4.0 * s + bar_area_w + 8.0 * s;
+    let pct_x = x + col_label_w + 4.0 * s + bar_area_w + 6.0 * s;
     let (pw, _) = ctx.measure(None, true, 12.0 * s, &row.percent_text, None);
     ctx.draw_text(
         None,
@@ -1068,17 +1463,106 @@ fn draw_quota_row(ctx: &mut DrawCtx<'_>, x: f32, y: f32, w: f32, row: &QuotaRowD
     );
 
     let cd_x = pct_x + col_pct_w;
-    let (cw, _) = ctx.measure(None, false, 11.5 * s, &row.countdown, None);
+    let (cw, _) = ctx.measure(None, false, 11.0 * s, &row.countdown, None);
     ctx.draw_text(
         None,
         false,
-        11.5 * s,
+        11.0 * s,
         &row.countdown,
         cd_x + col_cd_w - cw,
-        y,
-        MUTED_COLOR,
+        y + 0.5 * s,
+        SUBTLE_COLOR,
         None,
     );
+}
+
+fn draw_mini_quota_col(
+    ctx: &mut DrawCtx<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    row: &QuotaRowData,
+    s: f32,
+) {
+    let (lw, lh) = ctx.measure(None, false, 10.5 * s, label, None);
+    let (pw, _) = ctx.measure(None, true, 11.0 * s, &row.percent_text, None);
+
+    ctx.draw_text(None, false, 10.5 * s, label, x, y, SUBTLE_COLOR, None);
+
+    let bar_x = x + lw + 5.0 * s;
+    let bar_w = (w - lw - pw - 10.0 * s).max(16.0);
+    let bar_h = 3.5 * s;
+    let bar_y = y + (lh - bar_h) / 2.0;
+
+    ctx.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 1.75 * s, TRACK_COLOR);
+    if let Some(p) = row.percentage {
+        if p > 0 {
+            let fill_w = (bar_w * (p as f32 / 100.0)).clamp(bar_h, bar_w);
+            ctx.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 1.75 * s, row.bar_color);
+        }
+    }
+
+    ctx.draw_text(
+        None,
+        true,
+        11.0 * s,
+        &row.percent_text,
+        x + w - pw,
+        y - 0.5 * s,
+        row.text_color,
+        None,
+    );
+}
+
+pub fn format_tier_badge(raw: &str) -> Option<(String, Rgba)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("ultra") {
+        return Some(("ULTRA".to_string(), WARN_COLOR));
+    }
+    if lower.contains("pro") {
+        return Some(("PRO".to_string(), PRO_DOT_COLOR));
+    }
+    if lower.contains("free") {
+        return Some(("FREE".to_string(), FREE_DOT_COLOR));
+    }
+
+    let mut clean = trimmed;
+    if clean.len() >= 3 && clean[..3].eq_ignore_ascii_case("g1-") {
+        clean = &clean[3..];
+    }
+    if clean.len() >= 5 && clean[clean.len() - 5..].eq_ignore_ascii_case("-tier") {
+        clean = &clean[..clean.len() - 5];
+    }
+    let mut upper = clean.trim_matches(|c| c == '-' || c == '_' || c == ' ').to_ascii_uppercase();
+    if upper.is_empty() {
+        upper = trimmed.to_ascii_uppercase();
+    }
+    if upper.chars().count() > 6 {
+        upper = upper.chars().take(6).collect();
+    }
+    Some((upper, ACCENT_COLOR))
+}
+
+pub fn split_email_for_display(email: &str) -> (String, String) {
+    let trimmed = email.trim();
+    let Some(at) = trimmed.find('@') else {
+        return (trimmed.to_string(), String::new());
+    };
+    if at == 0 || at + 1 >= trimmed.len() {
+        return (trimmed.to_string(), String::new());
+    }
+    let local = &trimmed[..at];
+    let host = &trimmed[at + 1..];
+    let short_domain = match host.find('.') {
+        Some(dot) if dot > 0 => format!("@{}", &host[..dot]),
+        _ => format!("@{host}"),
+    };
+    (local.to_string(), short_domain)
 }
 
 fn build_rows(acc: &AccountQuotaState, now_ms: i64, color_levels: bool) -> Vec<QuotaRowData> {
@@ -1134,45 +1618,61 @@ fn to_row(
     }
 }
 
-fn build_other_card(
+fn build_other_row(
     acc: &AccountQuotaState,
     now_ms: i64,
     switching_account_id: Option<&str>,
     color_levels: bool,
-    s: f32,
-) -> OtherAccountCardData {
+) -> OtherAccountRowData {
     let badge = if acc.disabled {
-        Some(("Disabled".to_string(), BAD_SOFT_COLOR, BAD_COLOR))
+        Some(("OFF".to_string(), BAD_COLOR))
     } else if acc.is_forbidden {
-        Some(("Restricted".to_string(), BAD_SOFT_COLOR, BAD_COLOR))
+        Some(("403".to_string(), BAD_COLOR))
     } else if acc.is_stale {
-        Some(("Stale".to_string(), WARN_SOFT_COLOR, WARN_COLOR))
+        Some(("STALE".to_string(), WARN_COLOR))
     } else {
-        acc.subscription_tier
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|t| (t.to_string(), ACCENT_SOFT_COLOR, ACCENT_COLOR))
+        acc.subscription_tier.as_deref().and_then(format_tier_badge)
+    };
+
+    let health_dot = if acc.disabled || acc.is_forbidden {
+        BAD_COLOR
+    } else if !color_levels {
+        ACCENT_COLOR
+    } else {
+        let p5 = acc.five_hour.as_ref().map(|w| w.percentage).unwrap_or(100);
+        let pw = acc.weekly.as_ref().map(|w| w.percentage).unwrap_or(100);
+        let min_p = p5.min(pw);
+        if min_p >= 50 {
+            GOOD_COLOR
+        } else if min_p >= 20 {
+            WARN_COLOR
+        } else {
+            BAD_COLOR
+        }
     };
 
     let is_switching_this = switching_account_id == Some(acc.id.as_str());
     let can_switch = !acc.disabled && switching_account_id.is_none();
-    let rows = build_rows(acc, now_ms, color_levels);
-    let height = (16.0 * s + 20.0 * s + rows.len() as f32 * 20.0 * s).ceil();
+    let (local, _) = split_email_for_display(&acc.email);
 
-    OtherAccountCardData {
+    OtherAccountRowData {
         id: acc.id.clone(),
-        email: acc.email.clone(),
+        email_short: if local.is_empty() {
+            acc.email.clone()
+        } else {
+            local
+        },
         badge,
         show_switch: !acc.disabled,
         can_switch,
         switch_text: if is_switching_this {
-            "Switching…".to_string()
+            "…".to_string()
         } else {
             "Switch".to_string()
         },
-        rows,
-        height,
+        five_hour: to_row("5h", acc.five_hour.as_ref(), now_ms, color_levels),
+        weekly: to_row("Week", acc.weekly.as_ref(), now_ms, color_levels),
+        health_dot,
     }
 }
 
@@ -1234,7 +1734,6 @@ fn compute_window_position(
     scale: f64,
     win_w: i32,
     win_h: i32,
-    shadow_pad: i32,
 ) -> (i32, i32) {
     let a = match anchor {
         Some(v) => v.clone(),
@@ -1265,22 +1764,19 @@ fn compute_window_position(
     });
 
     let margin = (8.0 * scale).round() as i32;
-    let card_w = win_w - shadow_pad * 2;
-    let card_h = win_h - shadow_pad * 2;
-
     let min_x = wa.left + margin;
-    let max_x = (wa.right - card_w - margin).max(min_x);
-    let card_x = (((a.left + a.right) / 2) - card_w / 2).clamp(min_x, max_x);
+    let max_x = (wa.right - win_w - margin).max(min_x);
+    let card_x = (((a.left + a.right) / 2) - win_w / 2).clamp(min_x, max_x);
 
     let min_y = wa.top + margin;
-    let max_y = (wa.bottom - card_h - margin).max(min_y);
-    let mut card_y = a.top - card_h - margin;
+    let max_y = (wa.bottom - win_h - margin).max(min_y);
+    let mut card_y = a.top - win_h - margin;
     if card_y < min_y {
         card_y = a.bottom + margin;
     }
     card_y = card_y.clamp(min_y, max_y);
 
-    (card_x - shadow_pad, card_y - shadow_pad)
+    (card_x, card_y)
 }
 
 fn monitor_work_area(pt: POINT) -> Option<RECT> {
@@ -1332,6 +1828,35 @@ unsafe extern "system" fn wnd_proc(
     if let Some(rc) = instance {
         match msg {
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(h, &mut ps);
+                rc.borrow_mut().paint_to_hdc(hdc);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            WM_TIMER => {
+                if w == ANIM_TIMER_ID {
+                    let mut inner = rc.borrow_mut();
+                    let done = if let Some(start) = inner.others_anim_start {
+                        let raw_t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
+                        let eased = 1.0 - (1.0 - raw_t).powi(3);
+                        inner.others_anim_progress =
+                            inner.others_anim_from + (inner.others_anim_to - inner.others_anim_from) * eased;
+                        raw_t >= 1.0
+                    } else {
+                        true
+                    };
+                    if done {
+                        inner.others_anim_progress = inner.others_anim_to;
+                        inner.others_anim_start = None;
+                        KillTimer(h, ANIM_TIMER_ID);
+                    }
+                    inner.render(true);
+                    return 0;
+                }
+            }
             WM_MOUSEMOVE => {
                 let px = (l as usize & 0xFFFF) as i16 as f32;
                 let py = ((l as usize >> 16) & 0xFFFF) as i16 as f32;
@@ -1364,7 +1889,7 @@ unsafe extern "system" fn wnd_proc(
 
                 if inner.hovered_action != next_hover {
                     inner.hovered_action = next_hover;
-                    inner.render();
+                    inner.render(true);
                 }
             }
             WM_MOUSELEAVE => {
@@ -1372,7 +1897,7 @@ unsafe extern "system" fn wnd_proc(
                 inner.hovering_window = false;
                 if inner.hovered_action.is_some() {
                     inner.hovered_action = None;
-                    inner.render();
+                    inner.render(true);
                 }
                 PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(false)));
             }
@@ -1388,24 +1913,32 @@ unsafe extern "system" fn wnd_proc(
                         .map(|hb| hb.action.clone())
                 };
                 if let Some(act) = action {
-                    let ev = match act {
-                        HitAction::OpenTokens => PopupEvent::OpenTokens,
-                        HitAction::Refresh => PopupEvent::Refresh,
-                        HitAction::SwitchAccount(id) => PopupEvent::SwitchAccount(id),
-                    };
-                    PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(ev));
+                    match act {
+                        HitAction::ToggleOthers => {
+                            let mut inner = rc.borrow_mut();
+                            inner.toggle_others();
+                            inner.render(true);
+                        }
+                        HitAction::Refresh => {
+                            PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::Refresh));
+                        }
+                        HitAction::SwitchAccount(id) => {
+                            PENDING_POPUP_EVENTS
+                                .with(|q| q.borrow_mut().push(PopupEvent::SwitchAccount(id)));
+                        }
+                    }
                 }
                 return 0;
             }
             WM_MOUSEWHEEL => {
                 let delta = ((w >> 16) as i16) as f32 / 120.0;
                 let mut inner = rc.borrow_mut();
-                if inner.max_scroll > 0.0 {
+                if inner.others_expanded && inner.max_scroll > 0.0 {
                     let s = inner.scale() as f32;
                     let next = (inner.scroll_offset - delta * 36.0 * s).clamp(0.0, inner.max_scroll);
                     if (next - inner.scroll_offset).abs() > 0.5 {
                         inner.scroll_offset = next;
-                        inner.render();
+                        inner.render(true);
                     }
                 }
                 return 0;
@@ -1440,6 +1973,38 @@ mod tests {
     }
 
     #[test]
+    fn formats_tier_badges_and_splits_emails() {
+        let (lbl, col) = format_tier_badge("g1-ultra-tier").unwrap();
+        assert_eq!(lbl, "ULTRA");
+        assert_eq!(col, WARN_COLOR);
+
+        let (lbl, col) = format_tier_badge("g1-pro-tier").unwrap();
+        assert_eq!(lbl, "PRO");
+        assert_eq!(col, PRO_DOT_COLOR);
+
+        let (lbl, col) = format_tier_badge("free").unwrap();
+        assert_eq!(lbl, "FREE");
+        assert_eq!(col, FREE_DOT_COLOR);
+
+        let (lbl, _) = format_tier_badge("g1-enterprise-tier").unwrap();
+        assert_eq!(lbl, "ENTERP");
+        assert!(format_tier_badge("   ").is_none());
+
+        assert_eq!(
+            split_email_for_display("bellarichards625183@gmail.com"),
+            ("bellarichards625183".to_string(), "@gmail".to_string())
+        );
+        assert_eq!(
+            split_email_for_display("user@corp.io"),
+            ("user".to_string(), "@corp".to_string())
+        );
+        assert_eq!(
+            split_email_for_display("plain"),
+            ("plain".to_string(), String::new())
+        );
+    }
+
+    #[test]
     fn positions_popup_above_or_below_within_bounds() {
         let anchor = AnchorRect {
             left: 1400,
@@ -1448,7 +2013,7 @@ mod tests {
             bottom: 1078,
             scale: 1.0,
         };
-        let (x, y) = compute_window_position(Some(&anchor), 1.0, 368, 260, 6);
+        let (x, y) = compute_window_position(Some(&anchor), 1.0, 296, 170);
         assert!(x >= 0);
         assert!(y < 1030);
     }

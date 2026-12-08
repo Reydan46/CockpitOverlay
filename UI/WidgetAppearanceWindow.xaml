@@ -692,6 +692,69 @@
                 </StackPanel>
             </Border>
 
+            <!-- Popup Backdrop Card -->
+            <Border Background="{StaticResource CardBrush}"
+                    BorderBrush="{StaticResource BorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="10,9"
+                    Margin="0,0,0,10">
+                <StackPanel>
+                    <TextBlock Text="Popup blur"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource MutedBrush}"
+                               Margin="0,0,0,5" />
+                    <Border Background="#FF14171E"
+                            BorderBrush="{StaticResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="7"
+                            Padding="2"
+                            Margin="0,0,0,9">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <RadioButton x:Name="PopupBlurAcrylicRadio"
+                                         Grid.Column="0"
+                                         Content="Acrylic"
+                                         GroupName="PopupBlurMode"
+                                         Style="{StaticResource SegmentedBtnStyle}"
+                                         Checked="ControlChanged" />
+                            <RadioButton x:Name="PopupBlurSimpleRadio"
+                                         Grid.Column="1"
+                                         Content="Blur"
+                                         GroupName="PopupBlurMode"
+                                         Style="{StaticResource SegmentedBtnStyle}"
+                                         Checked="ControlChanged" />
+                            <RadioButton x:Name="PopupBlurOffRadio"
+                                         Grid.Column="2"
+                                         Content="Off"
+                                         GroupName="PopupBlurMode"
+                                         Style="{StaticResource SegmentedBtnStyle}"
+                                         Checked="ControlChanged" />
+                        </Grid>
+                    </Border>
+
+                    <Grid Margin="0,0,0,7">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Popup opacity" FontSize="11.5" Foreground="{StaticResource TextBrush}" />
+                        <TextBlock x:Name="PopupOpacityValueText" Grid.Column="1" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" />
+                    </Grid>
+                    <Slider x:Name="PopupOpacitySlider"
+                            Style="{StaticResource CompactSliderStyle}"
+                            Minimum="20" Maximum="100"
+                            SmallChange="5" LargeChange="10"
+                            TickFrequency="5" IsSnapToTickEnabled="True"
+                            ValueChanged="SliderChanged" />
+                </StackPanel>
+            </Border>
+
             <!-- Footer -->
             <Grid>
                 <Grid.ColumnDefinitions>

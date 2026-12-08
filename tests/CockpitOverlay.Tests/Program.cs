@@ -55,6 +55,7 @@ internal static class Program
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
+        Run("QuotaPopupWindow: форматирование бейджей/email, XAML-инициализация в STA и аккордеон", TestQuotaPopupFormattingAndLifecycle);
         Run("UiHostIpc: разбор CLI-аргументов --ui-host, сериализация JSON и обмен по Named Pipe", TestUiHostIpc);
 
         Console.WriteLine();
@@ -443,6 +444,8 @@ internal static class Program
                   "cockpitDataDir": "  C:\\data  ",
                   "switchPlatform": "   ",
                   "dashboardZoom": 2.5,
+                  "popupBlurMode": "unknown",
+                  "popupOpacity": 5,
                 }
                 """);
 
@@ -468,6 +471,8 @@ internal static class Program
             AssertEqual(cfg.CockpitDataDir, @"C:\data", "CockpitDataDir trimmed");
             AssertEqual(cfg.SwitchPlatform, CockpitProtocol.AntigravityIdePlatform, "SwitchPlatform default");
             AssertEqual(cfg.DashboardZoom, OverlayConfig.MaxDashboardZoom, "DashboardZoom clamped to max");
+            AssertEqual(cfg.PopupBlurMode, OverlayConfig.PopupBlurAcrylic, "Invalid PopupBlurMode normalized to acrylic");
+            AssertEqual(cfg.PopupOpacity, OverlayConfig.MinPopupOpacity, "PopupOpacity clamped to min");
 
             cfg.WidgetOffset = 120;
             cfg.WidgetStyle = " BARS ";
@@ -1788,6 +1793,8 @@ internal static class Program
                     WidgetBarWidth = 72,
                     WidgetBarHeight = 7.5,
                     WidgetIconSize = 21,
+                    PopupBlurMode = OverlayConfig.PopupBlurSimple,
+                    PopupOpacity = 40,
                 };
 
                 win.LoadFromConfig(input);
@@ -1811,6 +1818,8 @@ internal static class Program
                 AssertEqual(output.WidgetBarWidth, 72, "Round-trip WidgetBarWidth");
                 AssertEqual(output.WidgetBarHeight, 7.5, "Round-trip WidgetBarHeight");
                 AssertEqual(output.WidgetIconSize, 21, "Round-trip WidgetIconSize");
+                AssertEqual(output.PopupBlurMode, OverlayConfig.PopupBlurSimple, "Round-trip PopupBlurMode");
+                AssertEqual(output.PopupOpacity, 40, "Round-trip PopupOpacity");
 
                 win.Close();
             }
@@ -1962,6 +1971,119 @@ internal static class Program
             AssertEqual(received[0].Type, "state", "Первое сообщение от сервера");
             AssertEqual(received[1].Type, "show_popup", "Второе сообщение от сервера");
         }
+    }
+
+    private static void TestQuotaPopupFormattingAndLifecycle()
+    {
+        var ultra = QuotaPopupWindow.FormatTierBadge("g1-ultra-tier");
+        Assert(ultra.HasValue, "ultra должен форматироваться");
+        AssertEqual(ultra!.Value.Label, "ULTRA", "Ultra label");
+        AssertEqual(ultra.Value.Tooltip, "g1-ultra-tier", "Ultra tooltip");
+
+        var pro = QuotaPopupWindow.FormatTierBadge("g1-pro-tier");
+        Assert(pro.HasValue && pro.Value.Label == "PRO", "Pro label");
+
+        var free = QuotaPopupWindow.FormatTierBadge("free");
+        Assert(free.HasValue && free.Value.Label == "FREE", "Free label");
+
+        var custom = QuotaPopupWindow.FormatTierBadge("g1-enterprise-tier");
+        Assert(custom.HasValue && custom.Value.Label == "ENTERP", "Custom tier label");
+        Assert(!QuotaPopupWindow.FormatTierBadge("  ").HasValue, "Пустой tier должен давать null");
+
+        var (l1, d1) = QuotaPopupWindow.SplitEmailForDisplay("bellarichards625183@gmail.com");
+        AssertEqual(l1, "bellarichards625183", "SplitEmail local");
+        AssertEqual(d1, "@gmail", "SplitEmail short domain");
+
+        var (l2, d2) = QuotaPopupWindow.SplitEmailForDisplay("user@corp.io");
+        AssertEqual(l2, "user", "SplitEmail corp local");
+        AssertEqual(d2, "@corp", "SplitEmail corp domain");
+
+        var (l3, d3) = QuotaPopupWindow.SplitEmailForDisplay("plain-account");
+        AssertEqual(l3, "plain-account", "SplitEmail fallback local");
+        AssertEqual(d3, "", "SplitEmail fallback domain");
+
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var popup = new QuotaPopupWindow();
+                Assert(!popup.IsOthersExpanded, "Список других аккаунтов по умолчанию должен быть свёрнут");
+
+                var now = DateTimeOffset.UtcNow;
+                var snap = new OverlaySnapshot(
+                    ConnectionState.Connected,
+                    "1.5.9",
+                    null,
+                    now,
+                    new AccountQuotaState(
+                        "a1",
+                        "bellarichards625183@gmail.com",
+                        "Bella",
+                        true,
+                        false,
+                        "g1-ultra-tier",
+                        "ok",
+                        now,
+                        false,
+                        false,
+                        new QuotaWindow("gemini-5h", "5h", 99, now.AddHours(1), false),
+                        new QuotaWindow("gemini-weekly", "Week", 99, now.AddDays(6), false),
+                        Array.Empty<QuotaWindow>()),
+                    new[]
+                    {
+                        new AccountQuotaState(
+                            "a2",
+                            "aimee989powers296@gmail.com",
+                            "Aimee",
+                            false,
+                            false,
+                            "g1-ultra-tier",
+                            "ok",
+                            now,
+                            false,
+                            false,
+                            new QuotaWindow("gemini-5h", "5h", 67, now.AddHours(1), false),
+                            new QuotaWindow("gemini-weekly", "Week", 7, now.AddDays(4), false),
+                            Array.Empty<QuotaWindow>()),
+                        new AccountQuotaState(
+                            "a3",
+                            "gioiha942@gmail.com",
+                            "Gio",
+                            false,
+                            false,
+                            "g1-pro-tier",
+                            "ok",
+                            now,
+                            false,
+                            false,
+                            new QuotaWindow("gemini-5h", "5h", 100, now.AddHours(5), false),
+                            new QuotaWindow("gemini-weekly", "Week", 99, now.AddDays(4), false),
+                            Array.Empty<QuotaWindow>()),
+                    });
+
+                popup.UpdateView(snap, isRefreshing: false);
+                Assert(!popup.IsOthersExpanded, "UpdateView не должен самопроизвольно раскрывать аккордеон");
+
+                popup.UpdateView(snap, isRefreshing: false, switchingAccountId: "a2");
+                popup.UpdateView(snap, isRefreshing: false, switchError: "Switch failed");
+                popup.Close();
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA test failed: {threadError}", threadError);
     }
 
     private static void RunLocalSmoke()

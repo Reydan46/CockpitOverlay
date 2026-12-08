@@ -224,12 +224,6 @@ public sealed class UiHostController : IDisposable
         var created = new QuotaPopupWindow();
         created.RefreshRequested += () => SendToHost(new UiToHostMessage { Type = "refresh" });
         created.SwitchAccountRequested += id => SendToHost(new UiToHostMessage { Type = "switch_account", AccountId = id });
-        created.OpenTokenUsageRequested += () =>
-        {
-            SendToHost(new UiToHostMessage { Type = "open_dashboard" });
-            HidePopup();
-            OpenDashboard();
-        };
         created.MouseEnter += (_, _) => SendToHost(new UiToHostMessage { Type = "popup_hover", Inside = true });
         created.MouseLeave += (_, _) => SendToHost(new UiToHostMessage { Type = "popup_hover", Inside = false });
         popup = created;

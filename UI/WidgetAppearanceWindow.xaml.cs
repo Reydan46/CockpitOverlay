@@ -77,6 +77,12 @@ public partial class WidgetAppearanceWindow : Window
             BarTimeAlignCenterRadio.IsChecked = timeAlign == OverlayConfig.BarTimeAlignCenter;
             BarTimeAlignRightRadio.IsChecked = timeAlign == OverlayConfig.BarTimeAlignRight;
 
+            var blurMode = OverlayConfig.NormalizePopupBlurMode(config.PopupBlurMode);
+            PopupBlurAcrylicRadio.IsChecked = blurMode == OverlayConfig.PopupBlurAcrylic;
+            PopupBlurSimpleRadio.IsChecked = blurMode == OverlayConfig.PopupBlurSimple;
+            PopupBlurOffRadio.IsChecked = blurMode == OverlayConfig.PopupBlurOff;
+            PopupOpacitySlider.Value = Math.Clamp(config.PopupOpacity, OverlayConfig.MinPopupOpacity, OverlayConfig.MaxPopupOpacity);
+
             UpdateDependentStates();
             UpdateValueLabels();
         }
@@ -111,6 +117,12 @@ public partial class WidgetAppearanceWindow : Window
             : BarTimeAlignRightRadio.IsChecked == true
                 ? OverlayConfig.BarTimeAlignRight
                 : OverlayConfig.BarTimeAlignLeft;
+        config.PopupBlurMode = PopupBlurSimpleRadio.IsChecked == true
+            ? OverlayConfig.PopupBlurSimple
+            : PopupBlurOffRadio.IsChecked == true
+                ? OverlayConfig.PopupBlurOff
+                : OverlayConfig.PopupBlurAcrylic;
+        config.PopupOpacity = (int)Math.Round(PopupOpacitySlider.Value);
     }
 
     public void PositionAbove(Win32.RECT widgetScreenRect, double scale)
@@ -234,6 +246,7 @@ public partial class WidgetAppearanceWindow : Window
         IconSizeValueText.Text = $"{(int)Math.Round(IconSizeSlider.Value)} px";
         BarWidthValueText.Text = $"{(int)Math.Round(BarWidthSlider.Value)} px";
         BarHeightValueText.Text = $"{Math.Round(BarHeightSlider.Value, 1).ToString("0.0", CultureInfo.InvariantCulture)} px";
+        PopupOpacityValueText.Text = $"{(int)Math.Round(PopupOpacitySlider.Value)}%";
     }
 
     private void ControlChanged(object sender, RoutedEventArgs e)

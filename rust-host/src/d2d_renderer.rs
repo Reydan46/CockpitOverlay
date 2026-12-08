@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC as GDI_HDC, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, UpdateLayeredWindow, HWND_TOPMOST, SWP_NOACTIVATE, ULW_ALPHA,
@@ -210,22 +210,18 @@ impl D2dRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_and_commit<F>(
+    fn render_to_dib<F, A>(
         &mut self,
-        hwnd: isize,
-        taskbar: isize,
-        child: bool,
-        x: i32,
-        y: i32,
         w: i32,
         h: i32,
         draw_fn: F,
+        after_draw: A,
     ) -> Result<(), String>
     where
         F: FnOnce(&mut DrawCtx<'_>) -> Result<(), String>,
+        A: FnOnce(GDI_HDC, GDI_HDC),
     {
-        if w <= 0 || h <= 0 || hwnd == 0 {
+        if w <= 0 || h <= 0 {
             return Ok(());
         }
 
@@ -298,6 +294,38 @@ impl D2dRenderer {
         };
 
         if draw_res.is_ok() {
+            after_draw(screen, mem);
+        }
+
+        unsafe {
+            SelectObject(mem, old);
+            DeleteObject(hbmp);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+
+        draw_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_and_commit<F>(
+        &mut self,
+        hwnd: isize,
+        taskbar: isize,
+        child: bool,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        draw_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut DrawCtx<'_>) -> Result<(), String>,
+    {
+        if hwnd == 0 {
+            return Ok(());
+        }
+        self.render_to_dib(w, h, draw_fn, |screen, mem| {
             let mut pos = POINT { x, y };
             if child && taskbar != 0 {
                 unsafe {
@@ -338,16 +366,25 @@ impl D2dRenderer {
                     ULW_ALPHA,
                 );
             }
-        }
+        })
+    }
 
-        unsafe {
-            SelectObject(mem, old);
-            DeleteObject(hbmp);
-            DeleteDC(mem);
-            ReleaseDC(std::ptr::null_mut(), screen);
+    pub fn render_into_hdc<F>(
+        &mut self,
+        target_hdc: GDI_HDC,
+        w: i32,
+        h: i32,
+        draw_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut DrawCtx<'_>) -> Result<(), String>,
+    {
+        if target_hdc.is_null() {
+            return Ok(());
         }
-
-        draw_res
+        self.render_to_dib(w, h, draw_fn, |_screen, mem| unsafe {
+            BitBlt(target_hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        })
     }
 }
 

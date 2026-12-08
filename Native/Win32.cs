@@ -352,8 +352,20 @@ public static class Win32
     public static extern uint ExtractIconEx(
         string lpszFile, int nIconIndex, IntPtr phiconLarge, out IntPtr phiconSmall, uint nIcons);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MARGINS
+    {
+        public int cxLeftWidth;
+        public int cxRightWidth;
+        public int cyTopHeight;
+        public int cyBottomHeight;
+    }
+
     [DllImport("dwmapi.dll", PreserveSig = true)]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
 
     /// <summary>
     /// Enables Windows 10/11 dark titlebar chrome on a standard top-level window.
@@ -365,6 +377,97 @@ public static class Win32
         // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+ / Win11), 19 = older Win10 fallback
         if (DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int)) != 0)
             DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AccentPolicy
+    {
+        public int AccentState;
+        public int AccentFlags;
+        public uint GradientColor;
+        public int AnimationId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowCompositionAttributeData
+    {
+        public int Attribute;
+        public IntPtr Data;
+        public int SizeOfData;
+    }
+
+    [DllImport("user32.dll", PreserveSig = true)]
+    private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+    /// <summary>
+    /// Enables Windows 10/11 Acrylic or Blur behind a non-activating popup window using SetWindowCompositionAttribute.
+    /// </summary>
+    public static bool TryEnablePopupAcrylic(IntPtr hwnd, string blurMode = "acrylic", int opacityPct = 55)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+
+        EnableDarkTitleBar(hwnd);
+
+        var margins = new MARGINS
+        {
+            cxLeftWidth = -1,
+            cxRightWidth = -1,
+            cyTopHeight = -1,
+            cyBottomHeight = -1,
+        };
+        DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+        // 33 = DWMWA_WINDOW_CORNER_PREFERENCE, 2 = DWMWCP_ROUND
+        int corner = 2;
+        DwmSetWindowAttribute(hwnd, 33, ref corner, sizeof(int));
+
+        uint alpha = (uint)Math.Round(Math.Clamp(opacityPct, 20, 100) / 100.0 * 255.0);
+        int accentState;
+        int accentFlags;
+        uint gradientColor;
+        if (string.Equals(blurMode, "off", StringComparison.OrdinalIgnoreCase))
+        {
+            accentState = 0;
+            accentFlags = 0;
+            gradientColor = 0;
+        }
+        else if (string.Equals(blurMode, "blur", StringComparison.OrdinalIgnoreCase))
+        {
+            accentState = 3; // ACCENT_ENABLE_BLURBEHIND
+            accentFlags = 0;
+            gradientColor = 0;
+        }
+        else
+        {
+            accentState = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            accentFlags = 2;
+            gradientColor = (alpha << 24) | 0x001E1714u;
+        }
+
+        var accent = new AccentPolicy
+        {
+            AccentState = accentState,
+            AccentFlags = accentFlags,
+            GradientColor = gradientColor,
+            AnimationId = 0,
+        };
+        int accentSize = Marshal.SizeOf<AccentPolicy>();
+        IntPtr accentPtr = Marshal.AllocHGlobal(accentSize);
+        try
+        {
+            Marshal.StructureToPtr(accent, accentPtr, false);
+            var data = new WindowCompositionAttributeData
+            {
+                Attribute = 19, // WCA_ACCENT_POLICY
+                Data = accentPtr,
+                SizeOfData = accentSize,
+            };
+            return SetWindowCompositionAttribute(hwnd, ref data) != 0;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(accentPtr);
+        }
     }
 
     /// <summary>

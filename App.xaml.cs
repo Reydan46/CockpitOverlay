@@ -347,7 +347,6 @@ public partial class App : Application
             if (monitor is not null)
                 _ = monitor.RefreshAsync(forceRefresh: true);
         };
-        created.OpenTokenUsageRequested += OpenTokenUsageDashboard;
         created.SwitchAccountRequested += id =>
         {
             if (monitor is not null)

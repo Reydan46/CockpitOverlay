@@ -41,6 +41,12 @@ public sealed class OverlayConfig
     public const string BarTimeAlignLeft = "left";
     public const string BarTimeAlignCenter = "center";
     public const string BarTimeAlignRight = "right";
+    public const string PopupBlurAcrylic = "acrylic";
+    public const string PopupBlurSimple = "blur";
+    public const string PopupBlurOff = "off";
+    public const int MinPopupOpacity = 20;
+    public const int MaxPopupOpacity = 100;
+    public const int DefaultPopupOpacity = 55;
     public static readonly string[] WidgetFontPresets =
     [
         "Segoe UI Variable Text",
@@ -80,6 +86,8 @@ public sealed class OverlayConfig
     public string? AntigravityDataDir { get; set; } = null;
     public string? AntigravityCliDataDir { get; set; } = null;
     public double DashboardZoom { get; set; } = 1.0;
+    public string PopupBlurMode { get; set; } = PopupBlurAcrylic;
+    public int PopupOpacity { get; set; } = DefaultPopupOpacity;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -130,6 +138,16 @@ public sealed class OverlayConfig
         return BarTimeAlignLeft;
     }
 
+    public static string NormalizePopupBlurMode(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.Equals(trimmed, PopupBlurSimple, StringComparison.OrdinalIgnoreCase))
+            return PopupBlurSimple;
+        if (string.Equals(trimmed, PopupBlurOff, StringComparison.OrdinalIgnoreCase))
+            return PopupBlurOff;
+        return PopupBlurAcrylic;
+    }
+
     public void Normalize()
     {
         if (WidgetOffset < 0) WidgetOffset = 0;
@@ -146,6 +164,8 @@ public sealed class OverlayConfig
             WidgetBarHeight = DefaultWidgetBarHeight;
         WidgetBarHeight = Math.Round(Math.Clamp(WidgetBarHeight, MinWidgetBarHeight, MaxWidgetBarHeight), 1);
         WidgetIconSize = Math.Clamp(WidgetIconSize, MinWidgetIconSize, MaxWidgetIconSize);
+        PopupBlurMode = NormalizePopupBlurMode(PopupBlurMode);
+        PopupOpacity = Math.Clamp(PopupOpacity, MinPopupOpacity, MaxPopupOpacity);
         if (WidgetDisplays is not null)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -291,6 +311,8 @@ public sealed class OverlayConfig
         WidgetBarWidth = DefaultWidgetBarWidth;
         WidgetBarHeight = DefaultWidgetBarHeight;
         WidgetIconSize = DefaultWidgetIconSize;
+        PopupBlurMode = PopupBlurAcrylic;
+        PopupOpacity = DefaultPopupOpacity;
     }
 
     public void Save(string path)

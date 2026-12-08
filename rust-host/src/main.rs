@@ -227,6 +227,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
 
     let tray = TrayIcon::new(APP_VERSION);
     let popup = QuotaPopup::new(Rc::clone(&renderer));
+    popup.set_backdrop(&cfg.popup_blur_mode, cfg.popup_opacity);
 
     let ctx_dirs = Arc::new(Mutex::new((
         cfg.antigravity_data_dir.clone(),
@@ -588,10 +589,6 @@ impl HostState<'_> {
             PopupEvent::Refresh => {
                 self.monitor.send(MonitorCommand::Refresh { force: true });
             }
-            PopupEvent::OpenTokens => {
-                self.hide_popup();
-                self.bridge.show_ui(UiMode::Dashboard, None);
-            }
             PopupEvent::SwitchAccount(account_id) => {
                 self.monitor.send(MonitorCommand::SwitchAccount { account_id });
             }
@@ -811,6 +808,8 @@ impl HostState<'_> {
         for w in self.widgets.values() {
             w.set_appearance(app.clone());
         }
+        self.popup
+            .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
         self.sync_widgets();
         self.refresh_views();
     }
@@ -926,6 +925,8 @@ impl HostState<'_> {
         if self.tray.is_menu_open() {
             return;
         }
+        self.popup
+            .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
         let anchor = self.resolve_anchor(device.or(self.hover_device.as_deref()));
         self.popup.show(
             anchor,
