@@ -431,7 +431,7 @@ public static class TokenUsageAggregator
                     continue;
                 }
 
-                double bCost = TokenPricing.EstimateCostUsd(
+                var (bCost, bCacheSavings) = TokenPricing.EstimateCostAndSavingsUsd(
                     b.ModelDisplayName,
                     b.ProviderName,
                     b.InputTokens,
@@ -439,10 +439,6 @@ public static class TokenUsageAggregator
                     b.OutputTokens,
                     b.CacheReadTokens,
                     b.CacheWriteTokens);
-                double bCacheSavings = TokenPricing.EstimateCacheSavingsUsd(
-                    b.ModelDisplayName,
-                    b.ProviderName,
-                    b.CacheReadTokens);
 
                 long effectiveTs = b.TimestampMs > 0 ? b.TimestampMs : s.LastModifiedAtMs;
 

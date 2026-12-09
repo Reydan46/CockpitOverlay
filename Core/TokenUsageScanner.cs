@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Tasks;
 using CockpitOverlay.Native;
 
 namespace CockpitOverlay.Core;
@@ -26,9 +27,11 @@ public sealed class TokenUsageScanner
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
+    private static readonly TokenUsageCacheJsonContext CacheJsonContext = new(CacheJsonOptions);
+
     private readonly string? cacheFilePath;
     private readonly object syncLock = new();
-    private CacheDocument? memoryCache;
+    private TokenUsageCacheDocument? memoryCache;
 
     public TokenUsageScanner(string? cacheFilePath = null)
     {
@@ -180,8 +183,8 @@ public sealed class TokenUsageScanner
 
         lock (syncLock)
         {
-            var cache = forceRescan ? new CacheDocument() : LoadCache();
-            var nextCacheEntries = new Dictionary<string, CachedDbRecord>(StringComparer.OrdinalIgnoreCase);
+            var cache = forceRescan ? new TokenUsageCacheDocument() : LoadCache();
+            var nextCacheEntries = new Dictionary<string, TokenUsageCachedDbRecord>(StringComparer.OrdinalIgnoreCase);
 
             // 1. Read summaries from IDE, CLI, and T3 ACP stores
             var summaries = new Dictionary<string, MergedSummary>(StringComparer.OrdinalIgnoreCase);
@@ -192,29 +195,29 @@ public sealed class TokenUsageScanner
             foreach (var t3Dir in t3Dirs)
                 ReadSummariesDb(Path.Combine(t3Dir, "conversation_summaries.db"), isCliSummaryDb: false, summaries);
 
-            // 2. Discover all .db and .pb files across IDE, CLI, and T3 ACP conversations/ directories
-            var ideDbFiles = ListConversationFiles(ideDir, ".db");
-            var cliDbFiles = string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase)
-                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                : ListConversationFiles(cliDir, ".db");
-            var t3DbFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            // 2. Single-pass directory scan for .db, .db-wal, and .pb across IDE, CLI, and T3 ACP conversations/
+            var ideSnap = ideExists ? ScanConversationDirectory(ideDir, includePb: true) : ConversationDirSnapshot.Empty;
+            var cliSnap = cliExists && !string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase)
+                ? ScanConversationDirectory(cliDir, includePb: false)
+                : ConversationDirSnapshot.Empty;
+            var t3DbFiles = new Dictionary<string, ScannedDbFile>(StringComparer.OrdinalIgnoreCase);
             foreach (var t3Dir in t3Dirs)
             {
-                foreach (var kv in ListConversationFiles(t3Dir, ".db"))
+                var t3Snap = ScanConversationDirectory(t3Dir, includePb: false);
+                foreach (var kv in t3Snap.DbFiles)
                 {
-                    if (!t3DbFiles.TryGetValue(kv.Key, out var existingPath)
-                        || SafeFileLength(kv.Value) > SafeFileLength(existingPath))
+                    if (!t3DbFiles.TryGetValue(kv.Key, out var existingFile)
+                        || kv.Value.Fingerprint.DbSize > existingFile.Fingerprint.DbSize)
                     {
                         t3DbFiles[kv.Key] = kv.Value;
                     }
                 }
             }
-            var idePbFiles = ListConversationFiles(ideDir, ".pb");
 
             // Collect union of all conversation IDs
             var allIds = new HashSet<string>(summaries.Keys, StringComparer.OrdinalIgnoreCase);
-            foreach (var id in ideDbFiles.Keys) allIds.Add(id);
-            foreach (var id in cliDbFiles.Keys) allIds.Add(id);
+            foreach (var id in ideSnap.DbFiles.Keys) allIds.Add(id);
+            foreach (var id in cliSnap.DbFiles.Keys) allIds.Add(id);
             foreach (var id in t3DbFiles.Keys) allIds.Add(id);
 
             int dbChecked = 0;
@@ -222,69 +225,63 @@ public sealed class TokenUsageScanner
             int cacheMisses = 0;
             bool cacheDirty = forceRescan;
 
-            var sessions = new List<SessionUsageEntry>(allIds.Count);
+            var slots = new SessionBuildSlot[allIds.Count];
+            var misses = new List<ParseMissItem>();
+            int slotIdx = 0;
 
             foreach (var id in allIds)
             {
                 summaries.TryGetValue(id, out var sum);
 
                 // Resolve best .db file across IDE, CLI, and T3 ACP (if multiple exist, pick largest)
-                string? dbPath = null;
+                ScannedDbFile? bestDb = null;
                 bool isCliDb = false;
                 bool isT3Db = false;
-                bool hasIdeDb = ideDbFiles.TryGetValue(id, out var ideDbPath);
-                bool hasCliDb = cliDbFiles.TryGetValue(id, out var cliDbPath);
-                bool hasT3Db = t3DbFiles.TryGetValue(id, out var t3DbPath);
+                bool hasIdeDb = ideSnap.DbFiles.TryGetValue(id, out var ideDb);
+                bool hasCliDb = cliSnap.DbFiles.TryGetValue(id, out var cliDb);
+                bool hasT3Db = t3DbFiles.TryGetValue(id, out var t3Db);
 
                 int candCount = (hasIdeDb ? 1 : 0) + (hasCliDb ? 1 : 0) + (hasT3Db ? 1 : 0);
                 if (candCount == 1)
                 {
-                    if (hasIdeDb) { dbPath = ideDbPath; }
-                    else if (hasCliDb) { dbPath = cliDbPath; isCliDb = true; }
-                    else { dbPath = t3DbPath; isT3Db = true; }
+                    if (hasIdeDb) { bestDb = ideDb; }
+                    else if (hasCliDb) { bestDb = cliDb; isCliDb = true; }
+                    else { bestDb = t3Db; isT3Db = true; }
                 }
                 else if (candCount > 1)
                 {
                     long bestLen = -1;
                     if (hasIdeDb)
                     {
-                        dbPath = ideDbPath;
-                        bestLen = SafeFileLength(ideDbPath!);
+                        bestDb = ideDb;
+                        bestLen = ideDb.Fingerprint.DbSize;
                     }
-                    if (hasCliDb)
+                    if (hasCliDb && cliDb.Fingerprint.DbSize > bestLen)
                     {
-                        var cliLen = SafeFileLength(cliDbPath!);
-                        if (cliLen > bestLen)
-                        {
-                            dbPath = cliDbPath;
-                            isCliDb = true;
-                            isT3Db = false;
-                            bestLen = cliLen;
-                        }
+                        bestDb = cliDb;
+                        isCliDb = true;
+                        isT3Db = false;
+                        bestLen = cliDb.Fingerprint.DbSize;
                     }
-                    if (hasT3Db)
+                    if (hasT3Db && t3Db.Fingerprint.DbSize > bestLen)
                     {
-                        var t3Len = SafeFileLength(t3DbPath!);
-                        if (t3Len > bestLen)
-                        {
-                            dbPath = t3DbPath;
-                            isCliDb = false;
-                            isT3Db = true;
-                        }
+                        bestDb = t3Db;
+                        isCliDb = false;
+                        isT3Db = true;
                     }
                 }
 
-                CachedDbRecord? parsedDb = null;
+                TokenUsageCachedDbRecord? parsedDb = null;
                 long fileMtimeMs = 0;
 
-                if (dbPath is not null)
+                if (bestDb is { } dbFile)
                 {
                     dbChecked++;
-                    var fp = CaptureFingerprint(dbPath);
+                    var fp = dbFile.Fingerprint;
                     fileMtimeMs = fp.WalMtimeMs > fp.DbMtimeMs ? fp.WalMtimeMs : fp.DbMtimeMs;
 
                     if (!forceRescan
-                        && cache.Entries.TryGetValue(dbPath, out var existing)
+                        && cache.Entries.TryGetValue(dbFile.Path, out var existing)
                         && existing.Fingerprint.Equals(fp))
                     {
                         parsedDb = existing;
@@ -292,14 +289,63 @@ public sealed class TokenUsageScanner
                     }
                     else
                     {
-                        parsedDb = ParseConversationDatabase(id, dbPath, fp);
-                        parsedDb.Fingerprint = CaptureFingerprint(dbPath);
+                        misses.Add(new ParseMissItem(slotIdx, id, dbFile));
                         cacheMisses++;
                         cacheDirty = true;
                     }
-
-                    nextCacheEntries[dbPath] = parsedDb;
                 }
+
+                slots[slotIdx] = new SessionBuildSlot
+                {
+                    Id = id,
+                    Summary = sum,
+                    DbPath = bestDb?.Path,
+                    IsCliDb = isCliDb,
+                    IsT3Db = isT3Db,
+                    FileMtimeMs = fileMtimeMs,
+                    ParsedDb = parsedDb,
+                };
+                slotIdx++;
+            }
+
+            if (misses.Count == 1)
+            {
+                var m = misses[0];
+                var rec = ParseConversationDatabase(m.Id, m.File.Path, m.File.Fingerprint, m.File.HasWal);
+                rec.Fingerprint = CaptureFingerprint(m.File.Path);
+                slots[m.SlotIndex].ParsedDb = rec;
+            }
+            else if (misses.Count > 1)
+            {
+                var parsedMisses = new TokenUsageCachedDbRecord[misses.Count];
+                var parallelOptions = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+                };
+                Parallel.For(0, misses.Count, parallelOptions, i =>
+                {
+                    var m = misses[i];
+                    var rec = ParseConversationDatabase(m.Id, m.File.Path, m.File.Fingerprint, m.File.HasWal);
+                    rec.Fingerprint = CaptureFingerprint(m.File.Path);
+                    parsedMisses[i] = rec;
+                });
+                for (int i = 0; i < misses.Count; i++)
+                {
+                    slots[misses[i].SlotIndex].ParsedDb = parsedMisses[i];
+                }
+            }
+
+            var sessions = new List<SessionUsageEntry>(slots.Length);
+            for (int i = 0; i < slots.Length; i++)
+            {
+                ref readonly var slot = ref slots[i];
+                var id = slot.Id;
+                var sum = slot.Summary;
+                var parsedDb = slot.ParsedDb;
+                long fileMtimeMs = slot.FileMtimeMs;
+
+                if (slot.DbPath is not null && parsedDb is not null)
+                    nextCacheEntries[slot.DbPath] = parsedDb;
 
                 // Determine data state
                 SessionDataState dataState;
@@ -309,7 +355,7 @@ public sealed class TokenUsageScanner
                         ? SessionDataState.SqliteExact
                         : SessionDataState.EmptySession;
                 }
-                else if (idePbFiles.ContainsKey(id))
+                else if (ideSnap.PbFiles.ContainsKey(id))
                 {
                     dataState = SessionDataState.LegacyProtobuf;
                 }
@@ -334,9 +380,9 @@ public sealed class TokenUsageScanner
                     if (lastModMs <= 0 && fileMtimeMs > 0)
                         lastModMs = fileMtimeMs;
                 }
-                else if (lastModMs <= 0 && idePbFiles.TryGetValue(id, out var pbPath))
+                else if (lastModMs <= 0 && ideSnap.PbFiles.TryGetValue(id, out var pbInfo))
                 {
-                    lastModMs = SafeFileMtimeMs(pbPath);
+                    lastModMs = pbInfo.MtimeMs;
                 }
 
                 if (createdMs <= 0)
@@ -346,8 +392,8 @@ public sealed class TokenUsageScanner
                 int stepCount = Math.Max(sum?.StepCount ?? 0, parsedDb?.StepCount ?? 0);
 
                 // Determine surface kind (check T3 before CLI because antigravity-acp DBs may carry CLI source codes)
-                bool isT3Origin = isT3Db;
-                bool isCliOrigin = isCliDb
+                bool isT3Origin = slot.IsT3Db;
+                bool isCliOrigin = slot.IsCliDb
                     || (sum?.IsCliSource == true)
                     || parsedDb?.DbSourceCode == 17
                     || (parsedDb?.TrajectorySource?.Contains("CLI", StringComparison.OrdinalIgnoreCase) == true);
@@ -408,7 +454,7 @@ public sealed class TokenUsageScanner
 
             if (cacheDirty || nextCacheEntries.Count != cache.Entries.Count)
             {
-                memoryCache = new CacheDocument
+                memoryCache = new TokenUsageCacheDocument
                 {
                     SchemaVersion = CurrentCacheSchemaVersion,
                     Entries = nextCacheEntries,
@@ -513,14 +559,18 @@ public sealed class TokenUsageScanner
         }
     }
 
-    private static CachedDbRecord ParseConversationDatabase(string conversationId, string dbPath, DbFingerprint fp)
+    private static TokenUsageCachedDbRecord ParseConversationDatabase(
+        string conversationId,
+        string dbPath,
+        TokenUsageDbFingerprint fp,
+        bool? hasWal = null)
     {
         var fallbackTsMs = fp.WalMtimeMs > fp.DbMtimeMs ? fp.WalMtimeMs : fp.DbMtimeMs;
 
-        using var db = WinSqlite3.Database.TryOpenReadOnly(dbPath);
+        using var db = WinSqlite3.Database.TryOpenReadOnly(dbPath, hasWal: hasWal);
         if (db is null)
         {
-            return new CachedDbRecord
+            return new TokenUsageCachedDbRecord
             {
                 Fingerprint = fp,
                 Buckets = new List<GenerationTurnBucket>(),
@@ -646,7 +696,7 @@ public sealed class TokenUsageScanner
             .ThenBy(b => b.ModelKey, StringComparer.Ordinal)
             .ToList();
 
-        return new CachedDbRecord
+        return new TokenUsageCachedDbRecord
         {
             Fingerprint = fp,
             DbSourceCode = dbSourceCode,
@@ -1147,30 +1197,81 @@ public sealed class TokenUsageScanner
         return 0;
     }
 
-    private static Dictionary<string, string> ListConversationFiles(string rootDir, string extension)
+    private static ConversationDirSnapshot ScanConversationDirectory(string rootDir, bool includePb)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var convDir = Path.Combine(rootDir, "conversations");
         if (!Directory.Exists(convDir))
-            return map;
+            return ConversationDirSnapshot.Empty;
+
+        var rawDbs = new Dictionary<string, (string Path, long Size, long MtimeMs)>(StringComparer.OrdinalIgnoreCase);
+        var rawWals = new Dictionary<string, (long Size, long MtimeMs)>(StringComparer.OrdinalIgnoreCase);
+        var pbFiles = includePb
+            ? new Dictionary<string, (string Path, long MtimeMs)>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, (string Path, long MtimeMs)>(0);
 
         try
         {
-            foreach (var file in Directory.EnumerateFiles(convDir, "*" + extension))
+            foreach (var fi in new DirectoryInfo(convDir).EnumerateFiles())
             {
-                if (!file.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var id = Path.GetFileNameWithoutExtension(file);
-                if (!string.IsNullOrWhiteSpace(id))
-                    map[id] = file;
+                var name = fi.Name;
+                if (name.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
+                {
+                    var id = name[..^3];
+                    if (string.IsNullOrWhiteSpace(id))
+                        continue;
+                    try
+                    {
+                        long size = fi.Length;
+                        long mtimeMs = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+                        rawDbs[id] = (fi.FullName, size, mtimeMs);
+                    }
+                    catch { }
+                }
+                else if (name.EndsWith(".db-wal", StringComparison.OrdinalIgnoreCase))
+                {
+                    var id = name[..^".db-wal".Length];
+                    if (string.IsNullOrWhiteSpace(id))
+                        continue;
+                    try
+                    {
+                        long size = fi.Length;
+                        long mtimeMs = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+                        rawWals[id] = (size, mtimeMs);
+                    }
+                    catch { }
+                }
+                else if (includePb && name.EndsWith(".pb", StringComparison.OrdinalIgnoreCase))
+                {
+                    var id = name[..^3];
+                    if (string.IsNullOrWhiteSpace(id))
+                        continue;
+                    try
+                    {
+                        long mtimeMs = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+                        pbFiles[id] = (fi.FullName, mtimeMs);
+                    }
+                    catch { }
+                }
             }
         }
         catch { }
 
-        return map;
+        var dbFiles = new Dictionary<string, ScannedDbFile>(rawDbs.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in rawDbs)
+        {
+            bool hasWal = rawWals.TryGetValue(kv.Key, out var wal);
+            var fp = new TokenUsageDbFingerprint(
+                DbSize: kv.Value.Size,
+                DbMtimeMs: kv.Value.MtimeMs,
+                WalSize: hasWal ? wal.Size : 0,
+                WalMtimeMs: hasWal ? wal.MtimeMs : 0);
+            dbFiles[kv.Key] = new ScannedDbFile(kv.Value.Path, fp, hasWal);
+        }
+
+        return new ConversationDirSnapshot(dbFiles, pbFiles);
     }
 
-    private static DbFingerprint CaptureFingerprint(string dbPath)
+    private static TokenUsageDbFingerprint CaptureFingerprint(string dbPath)
     {
         long dbSize = 0, dbMtime = 0, walSize = 0, walMtime = 0;
         try
@@ -1191,25 +1292,13 @@ public sealed class TokenUsageScanner
         }
         catch { }
 
-        return new DbFingerprint(dbSize, dbMtime, walSize, walMtime);
-    }
-
-    private static long SafeFileLength(string path)
-    {
-        try { return new FileInfo(path).Length; }
-        catch { return 0; }
-    }
-
-    private static long SafeFileMtimeMs(string path)
-    {
-        try { return new DateTimeOffset(File.GetLastWriteTimeUtc(path)).ToUnixTimeMilliseconds(); }
-        catch { return 0; }
+        return new TokenUsageDbFingerprint(dbSize, dbMtime, walSize, walMtime);
     }
 
     private static string? NullIfWhiteSpace(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    private CacheDocument LoadCache()
+    private TokenUsageCacheDocument LoadCache()
     {
         if (memoryCache is not null)
             return memoryCache;
@@ -1219,14 +1308,14 @@ public sealed class TokenUsageScanner
         {
             try
             {
-                var raw = File.ReadAllText(path);
-                var doc = JsonSerializer.Deserialize<CacheDocument>(raw, CacheJsonOptions);
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 65536);
+                var doc = JsonSerializer.Deserialize(fs, CacheJsonContext.TokenUsageCacheDocument);
                 if (doc is not null && doc.SchemaVersion == CurrentCacheSchemaVersion && doc.Entries is not null)
                 {
-                    memoryCache = new CacheDocument
+                    memoryCache = new TokenUsageCacheDocument
                     {
                         SchemaVersion = CurrentCacheSchemaVersion,
-                        Entries = new Dictionary<string, CachedDbRecord>(doc.Entries, StringComparer.OrdinalIgnoreCase),
+                        Entries = new Dictionary<string, TokenUsageCachedDbRecord>(doc.Entries, StringComparer.OrdinalIgnoreCase),
                     };
                     return memoryCache;
                 }
@@ -1234,28 +1323,75 @@ public sealed class TokenUsageScanner
             catch { }
         }
 
-        memoryCache = new CacheDocument();
+        memoryCache = new TokenUsageCacheDocument();
         return memoryCache;
     }
 
-    private void SaveCache(CacheDocument doc)
+    private void SaveCache(TokenUsageCacheDocument doc)
     {
         var path = ResolveCachePath();
         if (string.IsNullOrEmpty(path))
             return;
 
+        var tmpPath = path + ".tmp";
         try
         {
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
-            File.WriteAllText(path, JsonSerializer.Serialize(doc, CacheJsonOptions));
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536))
+            {
+                JsonSerializer.Serialize(fs, doc, CacheJsonContext.TokenUsageCacheDocument);
+            }
+            File.Move(tmpPath, path, overwrite: true);
         }
-        catch { }
+        catch
+        {
+            try { File.Delete(tmpPath); } catch { }
+        }
     }
 
     private string ResolveCachePath() =>
         cacheFilePath ?? Path.Combine(AppContext.BaseDirectory, "token-usage-cache.json");
+
+    private readonly record struct ScannedDbFile(
+        string Path,
+        TokenUsageDbFingerprint Fingerprint,
+        bool HasWal);
+
+    private sealed class ConversationDirSnapshot
+    {
+        public static readonly ConversationDirSnapshot Empty = new(
+            new Dictionary<string, ScannedDbFile>(0),
+            new Dictionary<string, (string Path, long MtimeMs)>(0));
+
+        public Dictionary<string, ScannedDbFile> DbFiles { get; }
+        public Dictionary<string, (string Path, long MtimeMs)> PbFiles { get; }
+
+        public ConversationDirSnapshot(
+            Dictionary<string, ScannedDbFile> dbFiles,
+            Dictionary<string, (string Path, long MtimeMs)> pbFiles)
+        {
+            DbFiles = dbFiles;
+            PbFiles = pbFiles;
+        }
+    }
+
+    private readonly record struct ParseMissItem(
+        int SlotIndex,
+        string Id,
+        ScannedDbFile File);
+
+    private struct SessionBuildSlot
+    {
+        public string Id;
+        public MergedSummary? Summary;
+        public string? DbPath;
+        public bool IsCliDb;
+        public bool IsT3Db;
+        public long FileMtimeMs;
+        public TokenUsageCachedDbRecord? ParsedDb;
+    }
 
     private sealed class MergedSummary
     {
@@ -1298,29 +1434,35 @@ public sealed class TokenUsageScanner
         string RootCascadeId,
         long TtftMs = 0,
         long StreamDurationMs = 0);
-
-    internal readonly record struct DbFingerprint(
-        long DbSize,
-        long DbMtimeMs,
-        long WalSize,
-        long WalMtimeMs);
-
-    private sealed class CachedDbRecord
-    {
-        public DbFingerprint Fingerprint { get; set; }
-        public int DbSourceCode { get; set; }
-        public int StepCount { get; set; }
-        public long CreatedAtMs { get; set; }
-        public long MaxStepTsMs { get; set; }
-        public string? WorkspaceUri { get; set; }
-        public string? RootCascadeId { get; set; }
-        public string? TrajectorySource { get; set; }
-        public List<GenerationTurnBucket> Buckets { get; set; } = new();
-    }
-
-    private sealed class CacheDocument
-    {
-        public int SchemaVersion { get; set; } = CurrentCacheSchemaVersion;
-        public Dictionary<string, CachedDbRecord> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    }
 }
+
+internal readonly record struct TokenUsageDbFingerprint(
+    long DbSize,
+    long DbMtimeMs,
+    long WalSize,
+    long WalMtimeMs);
+
+internal sealed class TokenUsageCachedDbRecord
+{
+    public TokenUsageDbFingerprint Fingerprint { get; set; }
+    public int DbSourceCode { get; set; }
+    public int StepCount { get; set; }
+    public long CreatedAtMs { get; set; }
+    public long MaxStepTsMs { get; set; }
+    public string? WorkspaceUri { get; set; }
+    public string? RootCascadeId { get; set; }
+    public string? TrajectorySource { get; set; }
+    public List<GenerationTurnBucket> Buckets { get; set; } = new();
+}
+
+internal sealed class TokenUsageCacheDocument
+{
+    public int SchemaVersion { get; set; } = TokenUsageScanner.CurrentCacheSchemaVersion;
+    public Dictionary<string, TokenUsageCachedDbRecord> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(TokenUsageCacheDocument))]
+internal sealed partial class TokenUsageCacheJsonContext : JsonSerializerContext;

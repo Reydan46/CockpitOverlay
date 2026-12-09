@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace CockpitOverlay.Native;
@@ -16,6 +17,7 @@ public static class Win32
     public const int GWL_EXSTYLE = -20;
 
     public const uint WM_NULL = 0x0000;
+    public const uint WM_ERASEBKGND = 0x0014;
     public const uint WM_APP = 0x8000;
     public const uint WM_LBUTTONDOWN = 0x201;
     public const uint WM_LBUTTONUP = 0x202;
@@ -207,6 +209,8 @@ public static class Win32
     [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string? name);
     [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? name);
     [DllImport("user32")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+    [DllImport("user32")] public static extern bool GetClientRect(IntPtr hwnd, out RECT lpRect);
+    [DllImport("user32")] public static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
     [DllImport("user32")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT p);
     [DllImport("user32")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
@@ -338,6 +342,7 @@ public static class Win32
     [DllImport("gdi32")]
     public static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER bi, uint usage, out IntPtr bits, IntPtr section, uint offset);
 
+    [DllImport("gdi32")] public static extern IntPtr CreateSolidBrush(uint crColor);
     [DllImport("gdi32")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32")] public static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
@@ -361,11 +366,40 @@ public static class Win32
         public int cyBottomHeight;
     }
 
+    public const int DWMWA_CLOAK = 13;
+
+    private static readonly ConcurrentDictionary<uint, IntPtr> SolidBrushCache = new();
+
     [DllImport("dwmapi.dll", PreserveSig = true)]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     [DllImport("dwmapi.dll", PreserveSig = true)]
     private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
+
+    /// <summary>
+    /// Cloaks or uncloaks a top-level DWM window so it stays hidden from the compositor until its first frame is painted.
+    /// </summary>
+    public static bool SetWindowCloaked(IntPtr hwnd, bool cloaked)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        int value = cloaked ? 1 : 0;
+        return DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref value, sizeof(int)) == 0;
+    }
+
+    /// <summary>
+    /// Paints the window client area with a solid RGB color during WM_ERASEBKGND to prevent white flash before WPF renders.
+    /// </summary>
+    public static bool PaintClientBackground(IntPtr hwnd, IntPtr hdc, byte r, byte g, byte b)
+    {
+        if (hwnd == IntPtr.Zero || hdc == IntPtr.Zero) return false;
+        if (!GetClientRect(hwnd, out var rc)) return false;
+
+        uint colorRef = (uint)(r | (g << 8) | (b << 16));
+        var hBrush = SolidBrushCache.GetOrAdd(colorRef, static cr => CreateSolidBrush(cr));
+        if (hBrush == IntPtr.Zero) return false;
+
+        return FillRect(hdc, ref rc, hBrush) != 0;
+    }
 
     /// <summary>
     /// Enables Windows 10/11 dark titlebar chrome on a standard top-level window.

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace CockpitOverlay.Core;
 
@@ -67,7 +68,9 @@ public sealed record GenerationTurnBucket(
     int TimedCallCount = 0,
     long TimedGeneratedTokens = 0)
 {
+    [JsonIgnore]
     public long TotalCacheTokens => CacheReadTokens + CacheWriteTokens;
+    [JsonIgnore]
     public long TotalTokens => InputTokens + ThinkingTokens + OutputTokens + CacheReadTokens + CacheWriteTokens;
 }
 

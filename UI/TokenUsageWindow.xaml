@@ -43,6 +43,8 @@
         <SolidColorBrush x:Key="CacheColorBrush" Color="#FF34D399" />
         <SolidColorBrush x:Key="SpeedColorBrush" Color="#FF38BDF8" />
         <SolidColorBrush x:Key="CostColorBrush" Color="#FFFBBF24" />
+        <SolidColorBrush x:Key="SkeletonPulseBrush" Color="#1894A3B8" />
+        <SolidColorBrush x:Key="SkeletonTrackBrush" Color="#0EFFFFFF" />
 
         <!-- Minimal ScrollBar -->
         <Style TargetType="ScrollBar">
@@ -538,6 +540,269 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- Lazy-instantiated Expandable Session Detail Drawer -->
+        <DataTemplate x:Key="SessionExpandedDetailTemplate">
+            <Border Background="{StaticResource SurfaceElevatedBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="1"
+                    CornerRadius="9"
+                    Margin="16,4,4,8"
+                    Padding="14,12">
+                <StackPanel>
+                    <!-- Meta + Actions -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding DetailMetaLine1}" FontSize="12.5" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding DetailMetaLine2}" FontSize="11.5" FontFamily="Consolas" Foreground="{StaticResource DimBrush}" Margin="0,3,0,0" TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="14,0,0,0">
+                            <Button Style="{StaticResource SmallBtnStyle}"
+                                    Tag="{Binding ConversationId}"
+                                    Margin="0,0,6,0"
+                                    ToolTip="Копировать ID сессии"
+                                    Click="CopySessionId_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 4 4 L 10 4 L 10 11 L 4 11 Z M 2 8 L 2 2 L 8 2"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.2"
+                                          Width="11"
+                                          Height="11"
+                                          Stretch="Uniform"
+                                          Margin="0,0,5,0" />
+                                    <TextBlock Text="ID" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource SmallBtnStyle}"
+                                    Visibility="{Binding WorkspaceActionsVisibility}"
+                                    Tag="{Binding WorkspacePath}"
+                                    Margin="0,0,6,0"
+                                    ToolTip="Копировать путь к папке"
+                                    Click="CopyWorkspacePath_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 4 4 L 10 4 L 10 11 L 4 11 Z M 2 8 L 2 2 L 8 2"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.2"
+                                          Width="11"
+                                          Height="11"
+                                          Stretch="Uniform"
+                                          Margin="0,0,5,0" />
+                                    <TextBlock Text="Путь" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource SmallBtnStyle}"
+                                    Visibility="{Binding OpenFolderVisibility}"
+                                    Tag="{Binding WorkspacePath}"
+                                    ToolTip="Открыть рабочую папку в Проводнике"
+                                    Click="OpenWorkspaceFolder_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 1 3 L 5 3 L 6.5 4.5 L 12 4.5 L 12 10.5 L 1 10.5 Z"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.2"
+                                          StrokeLineJoin="Round"
+                                          Width="12"
+                                          Height="11"
+                                          Stretch="Uniform"
+                                          Margin="0,0,5,0" />
+                                    <TextBlock Text="Папка" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Token composition bar + legend inside session -->
+                    <StackPanel Margin="0,0,0,10">
+                        <Border CornerRadius="2.5" ClipToBounds="True" Height="5" Background="#0EFFFFFF">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="{Binding MixCacheCol}" />
+                                    <ColumnDefinition Width="{Binding MixInputCol}" />
+                                    <ColumnDefinition Width="{Binding MixOutputCol}" />
+                                    <ColumnDefinition Width="{Binding MixThinkCol}" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Background="{StaticResource CacheColorBrush}" />
+                                <Border Grid.Column="1" Background="{StaticResource InputColorBrush}" />
+                                <Border Grid.Column="2" Background="{StaticResource OutputColorBrush}" />
+                                <Border Grid.Column="3" Background="{StaticResource ThinkingColorBrush}" />
+                            </Grid>
+                        </Border>
+                        <WrapPanel Margin="0,7,0,0">
+                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
+                                <Ellipse Width="6" Height="6" Fill="{StaticResource CacheColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding DetailCacheText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
+                                <Ellipse Width="6" Height="6" Fill="{StaticResource InputColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding DetailInputText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
+                                <Ellipse Width="6" Height="6" Fill="{StaticResource OutputColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding DetailOutputText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
+                                <Ellipse Width="6" Height="6" Fill="{StaticResource ThinkingColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding DetailThinkingText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
+                            </StackPanel>
+                        </WrapPanel>
+                    </StackPanel>
+
+                    <!-- Per-model breakdown inside session -->
+                    <Grid Visibility="{Binding ModelBreakdownsHeaderVisibility}" Margin="0,2,0,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2.4*" />
+                            <ColumnDefinition Width="56" />
+                            <ColumnDefinition Width="74" />
+                            <ColumnDefinition Width="74" />
+                            <ColumnDefinition Width="74" />
+                            <ColumnDefinition Width="76" />
+                            <ColumnDefinition Width="72" />
+                            <ColumnDefinition Width="80" />
+                            <ColumnDefinition Width="78" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Модель" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" />
+                        <TextBlock Grid.Column="1" Text="Ходы" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="2" Text="Вход" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="3" Text="Мысли" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="4" Text="Выход" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="5" Text="Кэш" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="6" Text="tok/s" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="7" Text="Всего" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="8" Text="API $" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                        <TextBlock Grid.Column="9" Text="Доля" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
+                    </Grid>
+                    <ItemsControl ItemsSource="{Binding ModelBreakdowns}" Focusable="False">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,6">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2.4*" />
+                                            <ColumnDefinition Width="56" />
+                                            <ColumnDefinition Width="74" />
+                                            <ColumnDefinition Width="74" />
+                                            <ColumnDefinition Width="74" />
+                                            <ColumnDefinition Width="76" />
+                                            <ColumnDefinition Width="72" />
+                                            <ColumnDefinition Width="80" />
+                                            <ColumnDefinition Width="78" />
+                                            <ColumnDefinition Width="54" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding ModelName}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1" Text="{Binding TurnsText}" FontSize="12" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="2" Text="{Binding InputText}" FontSize="12" Foreground="{StaticResource InputColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="3" Text="{Binding ThinkingText}" FontSize="12" Foreground="{StaticResource ThinkingColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="4" Text="{Binding OutputText}" FontSize="12" Foreground="{StaticResource OutputColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="5" Text="{Binding CacheText}" FontSize="12" Foreground="{StaticResource CacheColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="6" Text="{Binding SpeedText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource SpeedColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="7" Text="{Binding TotalText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="8" Text="{Binding CostText}" FontSize="12" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                        <TextBlock Grid.Column="9" Text="{Binding ShareText}" FontSize="12" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <!-- Grouped Child Subagents / Swarm Workers -->
+                    <StackPanel Visibility="{Binding ChildrenSectionVisibility}" Margin="0,10,0,0">
+                        <TextBlock Text="{Binding ChildrenHeaderText}"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="#FFC4B5FD"
+                                   Margin="0,0,0,5" />
+                        <ItemsControl ItemsSource="{Binding ChildDetails}" Focusable="False">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="2.5*" />
+                                                <ColumnDefinition Width="94" />
+                                                <ColumnDefinition Width="1.5*" />
+                                                <ColumnDefinition Width="68" />
+                                                <ColumnDefinition Width="86" />
+                                                <ColumnDefinition Width="82" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Title}"
+                                                           FontSize="12"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{StaticResource TextBrush}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding Subtitle}"
+                                                           FontSize="11"
+                                                           Foreground="{StaticResource DimBrush}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Ellipse Width="6" Height="6" Fill="{Binding DotBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                <TextBlock Text="{Binding SurfaceLabel}"
+                                                           FontSize="11.5"
+                                                           FontWeight="Medium"
+                                                           Foreground="{StaticResource SubtleBrush}"
+                                                           VerticalAlignment="Center" />
+                                            </StackPanel>
+                                            <TextBlock Grid.Column="2"
+                                                       Text="{Binding ModelLabel}"
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource SubtleBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <TextBlock Grid.Column="3"
+                                                       Text="{Binding TurnsText}"
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource SubtleBrush}"
+                                                       Typography.NumeralAlignment="Tabular"
+                                                       HorizontalAlignment="Right"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="4"
+                                                       Text="{Binding TotalText}"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource TextBrush}"
+                                                       Typography.NumeralAlignment="Tabular"
+                                                       HorizontalAlignment="Right"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="5"
+                                                       Text="{Binding CostText}"
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource SubtleBrush}"
+                                                       Typography.NumeralAlignment="Tabular"
+                                                       HorizontalAlignment="Right"
+                                                       VerticalAlignment="Center" />
+                                            <Button Grid.Column="6"
+                                                    Style="{StaticResource SmallBtnStyle}"
+                                                    Height="24"
+                                                    Padding="7,2"
+                                                    Margin="10,0,0,0"
+                                                    Tag="{Binding ConversationId}"
+                                                    ToolTip="Копировать ID дочерней сессии"
+                                                    Click="CopySessionId_Click">
+                                                <Path Data="M 4 4 L 10 4 L 10 11 L 4 11 Z M 2 8 L 2 2 L 8 2"
+                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      StrokeThickness="1.2"
+                                                      Width="10.5"
+                                                      Height="10.5"
+                                                      Stretch="Uniform" />
+                                            </Button>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
     </Window.Resources>
 
     <Grid>
@@ -890,20 +1155,41 @@
                                       Stretch="Uniform"
                                       Margin="0,0,9,0"
                                       VerticalAlignment="Center" />
-                                <TextBlock x:Name="HeroTotalCompactText"
-                                           Text="0"
-                                           FontSize="26"
-                                           FontWeight="SemiBold"
-                                           Foreground="{StaticResource TextBrush}"
-                                           Typography.NumeralAlignment="Tabular"
-                                           VerticalAlignment="Center" />
+                                <Grid VerticalAlignment="Center">
+                                    <TextBlock x:Name="HeroTotalCompactText"
+                                               Text="0"
+                                               FontSize="26"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               VerticalAlignment="Center"
+                                               Visibility="Hidden" />
+                                    <Border x:Name="KpiValueSkeleton1"
+                                            Width="96"
+                                            Height="24"
+                                            CornerRadius="6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{StaticResource SkeletonPulseBrush}" />
+                                </Grid>
                             </StackPanel>
-                            <TextBlock x:Name="KpiTokensSubText"
-                                       Text="0 сесс. · 0 ход."
-                                       FontSize="12"
-                                       Foreground="{StaticResource DimBrush}"
-                                       TextTrimming="CharacterEllipsis"
-                                       Typography.NumeralAlignment="Tabular" />
+                            <Grid>
+                                <TextBlock x:Name="KpiTokensSubText"
+                                           Text="0 сесс. · 0 ход."
+                                           FontSize="12"
+                                           Foreground="{StaticResource DimBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Typography.NumeralAlignment="Tabular"
+                                           Visibility="Hidden" />
+                                <Border x:Name="KpiSubSkeleton1"
+                                        Width="142"
+                                        Height="12"
+                                        CornerRadius="4"
+                                        Opacity="0.68"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center"
+                                        Background="{StaticResource SkeletonPulseBrush}" />
+                            </Grid>
                         </StackPanel>
                     </Border>
 
@@ -928,20 +1214,41 @@
                                       Stretch="Uniform"
                                       Margin="0,0,9,0"
                                       VerticalAlignment="Center" />
-                                <TextBlock x:Name="CardCacheHitValueText"
-                                           Text="0.0%"
-                                           FontSize="26"
-                                           FontWeight="SemiBold"
-                                           Foreground="{StaticResource CacheColorBrush}"
-                                           Typography.NumeralAlignment="Tabular"
-                                           VerticalAlignment="Center" />
+                                <Grid VerticalAlignment="Center">
+                                    <TextBlock x:Name="CardCacheHitValueText"
+                                               Text="0.0%"
+                                               FontSize="26"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource CacheColorBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               VerticalAlignment="Center"
+                                               Visibility="Hidden" />
+                                    <Border x:Name="KpiValueSkeleton2"
+                                            Width="78"
+                                            Height="24"
+                                            CornerRadius="6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{StaticResource SkeletonPulseBrush}" />
+                                </Grid>
                             </StackPanel>
-                            <TextBlock x:Name="KpiCacheSubText"
-                                       Text="нет данных кэша"
-                                       FontSize="12"
-                                       Foreground="{StaticResource DimBrush}"
-                                       TextTrimming="CharacterEllipsis"
-                                       Typography.NumeralAlignment="Tabular" />
+                            <Grid>
+                                <TextBlock x:Name="KpiCacheSubText"
+                                           Text="нет данных кэша"
+                                           FontSize="12"
+                                           Foreground="{StaticResource DimBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Typography.NumeralAlignment="Tabular"
+                                           Visibility="Hidden" />
+                                <Border x:Name="KpiSubSkeleton2"
+                                        Width="128"
+                                        Height="12"
+                                        CornerRadius="4"
+                                        Opacity="0.68"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center"
+                                        Background="{StaticResource SkeletonPulseBrush}" />
+                            </Grid>
                         </StackPanel>
                     </Border>
 
@@ -967,20 +1274,41 @@
                                       Stretch="Uniform"
                                       Margin="0,0,9,0"
                                       VerticalAlignment="Center" />
-                                <TextBlock x:Name="KpiSpeedValueText"
-                                           Text="—"
-                                           FontSize="26"
-                                           FontWeight="SemiBold"
-                                           Foreground="{StaticResource SpeedColorBrush}"
-                                           Typography.NumeralAlignment="Tabular"
-                                           VerticalAlignment="Center" />
+                                <Grid VerticalAlignment="Center">
+                                    <TextBlock x:Name="KpiSpeedValueText"
+                                               Text="—"
+                                               FontSize="26"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource SpeedColorBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               VerticalAlignment="Center"
+                                               Visibility="Hidden" />
+                                    <Border x:Name="KpiValueSkeleton3"
+                                            Width="88"
+                                            Height="24"
+                                            CornerRadius="6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{StaticResource SkeletonPulseBrush}" />
+                                </Grid>
                             </StackPanel>
-                            <TextBlock x:Name="KpiSpeedSubText"
-                                       Text="нет данных тайминга"
-                                       FontSize="12"
-                                       Foreground="{StaticResource DimBrush}"
-                                       TextTrimming="CharacterEllipsis"
-                                       Typography.NumeralAlignment="Tabular" />
+                            <Grid>
+                                <TextBlock x:Name="KpiSpeedSubText"
+                                           Text="нет данных тайминга"
+                                           FontSize="12"
+                                           Foreground="{StaticResource DimBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Typography.NumeralAlignment="Tabular"
+                                           Visibility="Hidden" />
+                                <Border x:Name="KpiSubSkeleton3"
+                                        Width="136"
+                                        Height="12"
+                                        CornerRadius="4"
+                                        Opacity="0.68"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center"
+                                        Background="{StaticResource SkeletonPulseBrush}" />
+                            </Grid>
                         </StackPanel>
                     </Border>
 
@@ -1005,20 +1333,41 @@
                                       Stretch="Uniform"
                                       Margin="0,0,9,0"
                                       VerticalAlignment="Center" />
-                                <TextBlock x:Name="KpiCostText"
-                                           Text="≈ $0.00"
-                                           FontSize="26"
-                                           FontWeight="SemiBold"
-                                           Foreground="{StaticResource TextBrush}"
-                                           Typography.NumeralAlignment="Tabular"
-                                           VerticalAlignment="Center" />
+                                <Grid VerticalAlignment="Center">
+                                    <TextBlock x:Name="KpiCostText"
+                                               Text="≈ $0.00"
+                                               FontSize="26"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               VerticalAlignment="Center"
+                                               Visibility="Hidden" />
+                                    <Border x:Name="KpiValueSkeleton4"
+                                            Width="104"
+                                            Height="24"
+                                            CornerRadius="6"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Background="{StaticResource SkeletonPulseBrush}" />
+                                </Grid>
                             </StackPanel>
-                            <TextBlock x:Name="KpiCacheSavingsText"
-                                       Text="по тарифам API"
-                                       FontSize="12"
-                                       Foreground="{StaticResource CacheColorBrush}"
-                                       TextTrimming="CharacterEllipsis"
-                                       Typography.NumeralAlignment="Tabular" />
+                            <Grid>
+                                <TextBlock x:Name="KpiCacheSavingsText"
+                                           Text="по тарифам API"
+                                           FontSize="12"
+                                           Foreground="{StaticResource CacheColorBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Typography.NumeralAlignment="Tabular"
+                                           Visibility="Hidden" />
+                                <Border x:Name="KpiSubSkeleton4"
+                                        Width="148"
+                                        Height="12"
+                                        CornerRadius="4"
+                                        Opacity="0.68"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center"
+                                        Background="{StaticResource SkeletonPulseBrush}" />
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </Grid>
@@ -1033,19 +1382,24 @@
                     <StackPanel>
                         <Border CornerRadius="3" ClipToBounds="True" Height="6" Background="#0EFFFFFF">
                             <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition x:Name="MixCacheCol" Width="1*" />
-                                    <ColumnDefinition x:Name="MixGap1Col" Width="2" />
-                                    <ColumnDefinition x:Name="MixInputCol" Width="0*" />
-                                    <ColumnDefinition x:Name="MixGap2Col" Width="0" />
-                                    <ColumnDefinition x:Name="MixOutputCol" Width="0*" />
-                                    <ColumnDefinition x:Name="MixGap3Col" Width="0" />
-                                    <ColumnDefinition x:Name="MixThinkCol" Width="0*" />
-                                </Grid.ColumnDefinitions>
-                                <Border Grid.Column="0" Background="{StaticResource CacheColorBrush}" />
-                                <Border Grid.Column="2" Background="{StaticResource InputColorBrush}" />
-                                <Border Grid.Column="4" Background="{StaticResource OutputColorBrush}" />
-                                <Border Grid.Column="6" Background="{StaticResource ThinkingColorBrush}" />
+                                <Grid x:Name="MixBarRealGrid" Visibility="Hidden">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition x:Name="MixCacheCol" Width="1*" />
+                                        <ColumnDefinition x:Name="MixGap1Col" Width="2" />
+                                        <ColumnDefinition x:Name="MixInputCol" Width="0*" />
+                                        <ColumnDefinition x:Name="MixGap2Col" Width="0" />
+                                        <ColumnDefinition x:Name="MixOutputCol" Width="0*" />
+                                        <ColumnDefinition x:Name="MixGap3Col" Width="0" />
+                                        <ColumnDefinition x:Name="MixThinkCol" Width="0*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="0" Background="{StaticResource CacheColorBrush}" />
+                                    <Border Grid.Column="2" Background="{StaticResource InputColorBrush}" />
+                                    <Border Grid.Column="4" Background="{StaticResource OutputColorBrush}" />
+                                    <Border Grid.Column="6" Background="{StaticResource ThinkingColorBrush}" />
+                                </Grid>
+                                <Border x:Name="MixBarSkeleton"
+                                        CornerRadius="3"
+                                        Background="{StaticResource SkeletonPulseBrush}" />
                             </Grid>
                         </Border>
 
@@ -1057,8 +1411,13 @@
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse Width="7" Height="7" Fill="{StaticResource CacheColorBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
                                     <TextBlock Text="Кэш" FontSize="12" Foreground="{StaticResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixCacheValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixCachePctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                    <Grid VerticalAlignment="Center">
+                                        <StackPanel x:Name="MixCacheValuesPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Hidden">
+                                            <TextBlock x:Name="MixCacheValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="MixCachePctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <Border x:Name="MixLegendSkeleton1" Width="72" Height="13" CornerRadius="4" Opacity="0.85" HorizontalAlignment="Left" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                    </Grid>
                                 </StackPanel>
                             </Button>
 
@@ -1069,8 +1428,13 @@
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse Width="7" Height="7" Fill="{StaticResource InputColorBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
                                     <TextBlock Text="Входные" FontSize="12" Foreground="{StaticResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixInputValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixInputPctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                    <Grid VerticalAlignment="Center">
+                                        <StackPanel x:Name="MixInputValuesPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Hidden">
+                                            <TextBlock x:Name="MixInputValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="MixInputPctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <Border x:Name="MixLegendSkeleton2" Width="72" Height="13" CornerRadius="4" Opacity="0.85" HorizontalAlignment="Left" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                    </Grid>
                                 </StackPanel>
                             </Button>
 
@@ -1081,8 +1445,13 @@
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse Width="7" Height="7" Fill="{StaticResource OutputColorBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
                                     <TextBlock Text="Выходные" FontSize="12" Foreground="{StaticResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixOutputValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixOutputPctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                    <Grid VerticalAlignment="Center">
+                                        <StackPanel x:Name="MixOutputValuesPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Hidden">
+                                            <TextBlock x:Name="MixOutputValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="MixOutputPctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <Border x:Name="MixLegendSkeleton3" Width="72" Height="13" CornerRadius="4" Opacity="0.85" HorizontalAlignment="Left" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                    </Grid>
                                 </StackPanel>
                             </Button>
 
@@ -1093,8 +1462,13 @@
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse Width="7" Height="7" Fill="{StaticResource ThinkingColorBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
                                     <TextBlock Text="Размышления" FontSize="12" Foreground="{StaticResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixThinkValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="MixThinkPctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                    <Grid VerticalAlignment="Center">
+                                        <StackPanel x:Name="MixThinkValuesPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Hidden">
+                                            <TextBlock x:Name="MixThinkValueText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="MixThinkPctText" Text="0.0%" FontSize="11.5" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <Border x:Name="MixLegendSkeleton4" Width="72" Height="13" CornerRadius="4" Opacity="0.85" HorizontalAlignment="Left" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                    </Grid>
                                 </StackPanel>
                             </Button>
                         </UniformGrid>
@@ -1130,13 +1504,23 @@
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextBrush}"
                                                VerticalAlignment="Center" />
-                                    <TextBlock x:Name="ChartHeadlineValueText"
-                                               FontSize="14.5"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource AccentBrush}"
-                                               Typography.NumeralAlignment="Tabular"
-                                               Margin="10,0,8,0"
-                                               VerticalAlignment="Center" />
+                                    <Grid Margin="10,0,8,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="ChartHeadlineValueText"
+                                                   Text="0"
+                                                   FontSize="14.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource AccentBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center"
+                                                   Visibility="Hidden" />
+                                        <Border x:Name="ChartHeadlineSkeleton"
+                                                Width="70"
+                                                Height="15"
+                                                CornerRadius="4"
+                                                HorizontalAlignment="Left"
+                                                VerticalAlignment="Center"
+                                                Background="{StaticResource SkeletonPulseBrush}" />
+                                    </Grid>
                                 </StackPanel>
 
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -1232,6 +1616,62 @@
                                   MouseLeave="ChartHost_MouseLeave">
                                 <Canvas x:Name="TrendChartCanvas" ClipToBounds="True" SizeChanged="TrendChartCanvas_SizeChanged" />
                                 <Canvas x:Name="TrendOverlayCanvas" IsHitTestVisible="False" ClipToBounds="True" />
+                                <Grid x:Name="ChartSkeletonGrid" IsHitTestVisible="False">
+                                    <Grid Margin="6,18,0,20" Width="40" HorizontalAlignment="Left">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="*" />
+                                        </Grid.RowDefinitions>
+                                        <Border Grid.Row="0" Width="32" Height="10" CornerRadius="3" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Top" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Grid.Row="0" Width="28" Height="10" CornerRadius="3" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,0,-5" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Grid.Row="1" Width="20" Height="10" CornerRadius="3" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Bottom" Background="{StaticResource SkeletonPulseBrush}" />
+                                    </Grid>
+                                    <Grid Margin="54,24,18,26">
+                                        <Border Height="1" VerticalAlignment="Bottom" Background="{StaticResource DividerBrush}" />
+                                        <Border Height="1" VerticalAlignment="Center" Background="{StaticResource DividerBrush}" Opacity="0.65" />
+                                        <Border Height="1" VerticalAlignment="Top" Background="{StaticResource DividerBrush}" Opacity="0.65" />
+                                        <Grid Margin="8,4,8,1">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" /><ColumnDefinition Width="6" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid Grid.Column="0"><Grid.RowDefinitions><RowDefinition Height="72*" /><RowDefinition Height="28*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.75" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="2"><Grid.RowDefinitions><RowDefinition Height="56*" /><RowDefinition Height="44*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.80" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="4"><Grid.RowDefinitions><RowDefinition Height="64*" /><RowDefinition Height="36*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.75" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="6"><Grid.RowDefinitions><RowDefinition Height="38*" /><RowDefinition Height="62*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.88" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="8"><Grid.RowDefinitions><RowDefinition Height="50*" /><RowDefinition Height="50*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.82" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="10"><Grid.RowDefinitions><RowDefinition Height="22*" /><RowDefinition Height="78*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.95" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="12"><Grid.RowDefinitions><RowDefinition Height="36*" /><RowDefinition Height="64*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.88" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="14"><Grid.RowDefinitions><RowDefinition Height="60*" /><RowDefinition Height="40*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.78" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="16"><Grid.RowDefinitions><RowDefinition Height="44*" /><RowDefinition Height="56*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.85" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="18"><Grid.RowDefinitions><RowDefinition Height="18*" /><RowDefinition Height="82*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.95" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="20"><Grid.RowDefinitions><RowDefinition Height="32*" /><RowDefinition Height="68*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.90" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="22"><Grid.RowDefinitions><RowDefinition Height="54*" /><RowDefinition Height="46*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.80" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="24"><Grid.RowDefinitions><RowDefinition Height="42*" /><RowDefinition Height="58*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.85" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                            <Grid Grid.Column="26"><Grid.RowDefinitions><RowDefinition Height="28*" /><RowDefinition Height="72*" /></Grid.RowDefinitions><Border Grid.Row="1" MaxWidth="22" CornerRadius="4,4,1,1" Opacity="0.92" Background="{StaticResource SkeletonPulseBrush}" /></Grid>
+                                        </Grid>
+                                    </Grid>
+                                    <UniformGrid Columns="6" Margin="54,0,18,6" Height="12" VerticalAlignment="Bottom">
+                                        <Border Width="34" Height="10" CornerRadius="3" Opacity="0.65" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Width="34" Height="10" CornerRadius="3" Opacity="0.65" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Width="34" Height="10" CornerRadius="3" Opacity="0.65" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Width="34" Height="10" CornerRadius="3" Opacity="0.65" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Width="34" Height="10" CornerRadius="3" Opacity="0.65" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                        <Border Width="34" Height="10" CornerRadius="3" Opacity="0.65" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource SkeletonPulseBrush}" />
+                                    </UniformGrid>
+                                </Grid>
                             </Grid>
                         </DockPanel>
                     </Border>
@@ -1256,12 +1696,23 @@
                                 <DockPanel Margin="0,0,0,8">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="Активность" FontSize="14.5" FontWeight="SemiBold" Margin="0,0,10,0" />
-                                        <TextBlock x:Name="HeatmapSubtitleText"
-                                                   Text="0 акт. дн."
-                                                   FontSize="12"
-                                                   Foreground="{StaticResource SubtleBrush}"
-                                                   Typography.NumeralAlignment="Tabular"
-                                                   VerticalAlignment="Center" />
+                                        <Grid VerticalAlignment="Center">
+                                            <TextBlock x:Name="HeatmapSubtitleText"
+                                                       Text="0 акт. дн."
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource SubtleBrush}"
+                                                       Typography.NumeralAlignment="Tabular"
+                                                       VerticalAlignment="Center"
+                                                       Visibility="Hidden" />
+                                            <Border x:Name="HeatmapSubtitleSkeleton"
+                                                    Width="112"
+                                                    Height="12"
+                                                    CornerRadius="4"
+                                                    Opacity="0.75"
+                                                    HorizontalAlignment="Left"
+                                                    VerticalAlignment="Center"
+                                                    Background="{StaticResource SkeletonPulseBrush}" />
+                                        </Grid>
                                     </StackPanel>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                                         <Border Background="#0BFFFFFF"
@@ -1299,6 +1750,7 @@
 
                                 <Grid x:Name="HeatmapHostGrid"
                                       MinHeight="92"
+                                      Height="142"
                                       Background="Transparent"
                                       MouseMove="HeatmapHost_MouseMove"
                                       MouseLeave="HeatmapHost_MouseLeave"
@@ -1312,6 +1764,7 @@
                         <!-- Compact Sources Breakdown -->
                         <Border x:Name="SurfacesCardBorder"
                                 Grid.Row="2"
+                                MinHeight="178"
                                 Background="{StaticResource SurfaceBgBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
                                 BorderThickness="1"
@@ -1327,7 +1780,9 @@
                                     <TextBlock Text="Источники" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" />
                                 </DockPanel>
 
-                                <ItemsControl x:Name="SurfacesItemsControl" Focusable="False">
+                                <StackPanel x:Name="SurfacesSkeletonPanel" />
+
+                                <ItemsControl x:Name="SurfacesItemsControl" Focusable="False" Visibility="Collapsed">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Button Style="{StaticResource ClickableRowBtnStyle}"
@@ -1416,20 +1871,20 @@
                                     <RadioButton x:Name="SessionsTabRadio"
                                                  GroupName="DetailTabGroup"
                                                  Style="{StaticResource DetailTabRadioStyle}"
-                                                 Content="Сессии (0)"
+                                                 Content="Сессии"
                                                  Tag="Sessions"
                                                  IsChecked="True"
                                                  Checked="DetailTab_Checked" />
                                     <RadioButton x:Name="ModelsTabRadio"
                                                  GroupName="DetailTabGroup"
                                                  Style="{StaticResource DetailTabRadioStyle}"
-                                                 Content="Модели (0)"
+                                                 Content="Модели"
                                                  Tag="Models"
                                                  Checked="DetailTab_Checked" />
                                     <RadioButton x:Name="WorkspacesTabRadio"
                                                  GroupName="DetailTabGroup"
                                                  Style="{StaticResource DetailTabRadioStyle}"
-                                                 Content="Папки (0)"
+                                                 Content="Папки"
                                                  Tag="Workspaces"
                                                  Checked="DetailTab_Checked" />
                                 </StackPanel>
@@ -1522,7 +1977,9 @@
                                 <Button Grid.Column="8" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Updated" Content="Обновлено ↓" Click="SessionsSort_Click" />
                             </Grid>
 
-                            <ItemsControl x:Name="SessionsItemsControl" Focusable="False">
+                            <StackPanel x:Name="SessionsSkeletonPanel" />
+
+                            <ItemsControl x:Name="SessionsItemsControl" Focusable="False" Visibility="Collapsed">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <StackPanel>
@@ -1613,267 +2070,20 @@
                                                 </Grid>
                                             </Button>
 
-                                            <!-- Clean Expandable Session Detail Drawer -->
-                                            <Border Visibility="{Binding DetailVisibility}"
-                                                    Background="{StaticResource SurfaceElevatedBrush}"
-                                                    BorderBrush="{StaticResource BorderSubtleBrush}"
-                                                    BorderThickness="1"
-                                                    CornerRadius="9"
-                                                    Margin="16,4,4,8"
-                                                    Padding="14,12">
-                                                <StackPanel>
-                                                    <!-- Meta + Actions -->
-                                                    <Grid Margin="0,0,0,10">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
-
-                                                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding DetailMetaLine1}" FontSize="12.5" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" TextWrapping="Wrap" />
-                                                            <TextBlock Text="{Binding DetailMetaLine2}" FontSize="11.5" FontFamily="Consolas" Foreground="{StaticResource DimBrush}" Margin="0,3,0,0" TextWrapping="Wrap" />
-                                                        </StackPanel>
-
-                                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="14,0,0,0">
-                                                            <Button Style="{StaticResource SmallBtnStyle}"
-                                                                    Tag="{Binding ConversationId}"
-                                                                    Margin="0,0,6,0"
-                                                                    ToolTip="Копировать ID сессии"
-                                                                    Click="CopySessionId_Click">
-                                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                                    <Path Data="M 4 4 L 10 4 L 10 11 L 4 11 Z M 2 8 L 2 2 L 8 2"
-                                                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                                          StrokeThickness="1.2"
-                                                                          Width="11"
-                                                                          Height="11"
-                                                                          Stretch="Uniform"
-                                                                          Margin="0,0,5,0" />
-                                                                    <TextBlock Text="ID" />
-                                                                </StackPanel>
-                                                            </Button>
-                                                            <Button Style="{StaticResource SmallBtnStyle}"
-                                                                    Visibility="{Binding WorkspaceActionsVisibility}"
-                                                                    Tag="{Binding WorkspacePath}"
-                                                                    Margin="0,0,6,0"
-                                                                    ToolTip="Копировать путь к папке"
-                                                                    Click="CopyWorkspacePath_Click">
-                                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                                    <Path Data="M 4 4 L 10 4 L 10 11 L 4 11 Z M 2 8 L 2 2 L 8 2"
-                                                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                                          StrokeThickness="1.2"
-                                                                          Width="11"
-                                                                          Height="11"
-                                                                          Stretch="Uniform"
-                                                                          Margin="0,0,5,0" />
-                                                                    <TextBlock Text="Путь" />
-                                                                </StackPanel>
-                                                            </Button>
-                                                            <Button Style="{StaticResource SmallBtnStyle}"
-                                                                    Visibility="{Binding OpenFolderVisibility}"
-                                                                    Tag="{Binding WorkspacePath}"
-                                                                    ToolTip="Открыть рабочую папку в Проводнике"
-                                                                    Click="OpenWorkspaceFolder_Click">
-                                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                                    <Path Data="M 1 3 L 5 3 L 6.5 4.5 L 12 4.5 L 12 10.5 L 1 10.5 Z"
-                                                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                                          StrokeThickness="1.2"
-                                                                          StrokeLineJoin="Round"
-                                                                          Width="12"
-                                                                          Height="11"
-                                                                          Stretch="Uniform"
-                                                                          Margin="0,0,5,0" />
-                                                                    <TextBlock Text="Папка" />
-                                                                </StackPanel>
-                                                            </Button>
-                                                        </StackPanel>
-                                                    </Grid>
-
-                                                    <!-- Token composition bar + legend inside session -->
-                                                    <StackPanel Margin="0,0,0,10">
-                                                        <Border CornerRadius="2.5" ClipToBounds="True" Height="5" Background="#0EFFFFFF">
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="{Binding MixCacheCol}" />
-                                                                    <ColumnDefinition Width="{Binding MixInputCol}" />
-                                                                    <ColumnDefinition Width="{Binding MixOutputCol}" />
-                                                                    <ColumnDefinition Width="{Binding MixThinkCol}" />
-                                                                </Grid.ColumnDefinitions>
-                                                                <Border Grid.Column="0" Background="{StaticResource CacheColorBrush}" />
-                                                                <Border Grid.Column="1" Background="{StaticResource InputColorBrush}" />
-                                                                <Border Grid.Column="2" Background="{StaticResource OutputColorBrush}" />
-                                                                <Border Grid.Column="3" Background="{StaticResource ThinkingColorBrush}" />
-                                                            </Grid>
-                                                        </Border>
-                                                        <WrapPanel Margin="0,7,0,0">
-                                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
-                                                                <Ellipse Width="6" Height="6" Fill="{StaticResource CacheColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                                                <TextBlock Text="{Binding DetailCacheText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
-                                                            </StackPanel>
-                                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
-                                                                <Ellipse Width="6" Height="6" Fill="{StaticResource InputColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                                                <TextBlock Text="{Binding DetailInputText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
-                                                            </StackPanel>
-                                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
-                                                                <Ellipse Width="6" Height="6" Fill="{StaticResource OutputColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                                                <TextBlock Text="{Binding DetailOutputText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
-                                                            </StackPanel>
-                                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,2">
-                                                                <Ellipse Width="6" Height="6" Fill="{StaticResource ThinkingColorBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                                                <TextBlock Text="{Binding DetailThinkingText}" FontSize="11.5" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" />
-                                                            </StackPanel>
-                                                        </WrapPanel>
-                                                    </StackPanel>
-
-                                                    <!-- Per-model breakdown inside session -->
-                                                    <Grid Visibility="{Binding ModelBreakdownsHeaderVisibility}" Margin="0,2,0,4">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="2.4*" />
-                                                            <ColumnDefinition Width="56" />
-                                                            <ColumnDefinition Width="74" />
-                                                            <ColumnDefinition Width="74" />
-                                                            <ColumnDefinition Width="74" />
-                                                            <ColumnDefinition Width="76" />
-                                                            <ColumnDefinition Width="72" />
-                                                            <ColumnDefinition Width="80" />
-                                                            <ColumnDefinition Width="78" />
-                                                            <ColumnDefinition Width="54" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <TextBlock Grid.Column="0" Text="Модель" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" />
-                                                        <TextBlock Grid.Column="1" Text="Ходы" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="2" Text="Вход" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="3" Text="Мысли" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="4" Text="Выход" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="5" Text="Кэш" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="6" Text="tok/s" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="7" Text="Всего" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="8" Text="API $" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                        <TextBlock Grid.Column="9" Text="Доля" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" HorizontalAlignment="Right" />
-                                                    </Grid>
-                                                    <ItemsControl ItemsSource="{Binding ModelBreakdowns}" Focusable="False">
-                                                        <ItemsControl.ItemTemplate>
-                                                            <DataTemplate>
-                                                                <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,6">
-                                                                    <Grid>
-                                                                        <Grid.ColumnDefinitions>
-                                                                            <ColumnDefinition Width="2.4*" />
-                                                                            <ColumnDefinition Width="56" />
-                                                                            <ColumnDefinition Width="74" />
-                                                                            <ColumnDefinition Width="74" />
-                                                                            <ColumnDefinition Width="74" />
-                                                                            <ColumnDefinition Width="76" />
-                                                                            <ColumnDefinition Width="72" />
-                                                                            <ColumnDefinition Width="80" />
-                                                                            <ColumnDefinition Width="78" />
-                                                                            <ColumnDefinition Width="54" />
-                                                                        </Grid.ColumnDefinitions>
-                                                                        <TextBlock Grid.Column="0" Text="{Binding ModelName}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
-                                                                        <TextBlock Grid.Column="1" Text="{Binding TurnsText}" FontSize="12" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="2" Text="{Binding InputText}" FontSize="12" Foreground="{StaticResource InputColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="3" Text="{Binding ThinkingText}" FontSize="12" Foreground="{StaticResource ThinkingColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="4" Text="{Binding OutputText}" FontSize="12" Foreground="{StaticResource OutputColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="5" Text="{Binding CacheText}" FontSize="12" Foreground="{StaticResource CacheColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="6" Text="{Binding SpeedText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource SpeedColorBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="7" Text="{Binding TotalText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="8" Text="{Binding CostText}" FontSize="12" Foreground="{StaticResource SubtleBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                        <TextBlock Grid.Column="9" Text="{Binding ShareText}" FontSize="12" Foreground="{StaticResource DimBrush}" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
-                                                                    </Grid>
-                                                                </Border>
-                                                            </DataTemplate>
-                                                        </ItemsControl.ItemTemplate>
-                                                    </ItemsControl>
-
-                                                    <!-- Grouped Child Subagents / Swarm Workers -->
-                                                    <StackPanel Visibility="{Binding ChildrenSectionVisibility}" Margin="0,10,0,0">
-                                                        <TextBlock Text="{Binding ChildrenHeaderText}"
-                                                                   FontSize="12"
-                                                                   FontWeight="SemiBold"
-                                                                   Foreground="#FFC4B5FD"
-                                                                   Margin="0,0,0,5" />
-                                                        <ItemsControl ItemsSource="{Binding ChildDetails}" Focusable="False">
-                                                            <ItemsControl.ItemTemplate>
-                                                                <DataTemplate>
-                                                                    <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,6">
-                                                                        <Grid>
-                                                                            <Grid.ColumnDefinitions>
-                                                                                <ColumnDefinition Width="2.5*" />
-                                                                                <ColumnDefinition Width="94" />
-                                                                                <ColumnDefinition Width="1.5*" />
-                                                                                <ColumnDefinition Width="68" />
-                                                                                <ColumnDefinition Width="86" />
-                                                                                <ColumnDefinition Width="82" />
-                                                                                <ColumnDefinition Width="Auto" />
-                                                                            </Grid.ColumnDefinitions>
-                                                                            <StackPanel Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center">
-                                                                                <TextBlock Text="{Binding Title}"
-                                                                                           FontSize="12"
-                                                                                           FontWeight="SemiBold"
-                                                                                           Foreground="{StaticResource TextBrush}"
-                                                                                           TextTrimming="CharacterEllipsis" />
-                                                                                <TextBlock Text="{Binding Subtitle}"
-                                                                                           FontSize="11"
-                                                                                           Foreground="{StaticResource DimBrush}"
-                                                                                           TextTrimming="CharacterEllipsis" />
-                                                                            </StackPanel>
-                                                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                                                <Ellipse Width="6" Height="6" Fill="{Binding DotBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                                                                <TextBlock Text="{Binding SurfaceLabel}"
-                                                                                           FontSize="11.5"
-                                                                                           FontWeight="Medium"
-                                                                                           Foreground="{StaticResource SubtleBrush}"
-                                                                                           VerticalAlignment="Center" />
-                                                                            </StackPanel>
-                                                                            <TextBlock Grid.Column="2"
-                                                                                       Text="{Binding ModelLabel}"
-                                                                                       FontSize="12"
-                                                                                       Foreground="{StaticResource SubtleBrush}"
-                                                                                       TextTrimming="CharacterEllipsis"
-                                                                                       VerticalAlignment="Center"
-                                                                                       Margin="0,0,8,0" />
-                                                                            <TextBlock Grid.Column="3"
-                                                                                       Text="{Binding TurnsText}"
-                                                                                       FontSize="12"
-                                                                                       Foreground="{StaticResource SubtleBrush}"
-                                                                                       Typography.NumeralAlignment="Tabular"
-                                                                                       HorizontalAlignment="Right"
-                                                                                       VerticalAlignment="Center" />
-                                                                            <TextBlock Grid.Column="4"
-                                                                                       Text="{Binding TotalText}"
-                                                                                       FontSize="12"
-                                                                                       FontWeight="SemiBold"
-                                                                                       Foreground="{StaticResource TextBrush}"
-                                                                                       Typography.NumeralAlignment="Tabular"
-                                                                                       HorizontalAlignment="Right"
-                                                                                       VerticalAlignment="Center" />
-                                                                            <TextBlock Grid.Column="5"
-                                                                                       Text="{Binding CostText}"
-                                                                                       FontSize="12"
-                                                                                       Foreground="{StaticResource SubtleBrush}"
-                                                                                       Typography.NumeralAlignment="Tabular"
-                                                                                       HorizontalAlignment="Right"
-                                                                                       VerticalAlignment="Center" />
-                                                                            <Button Grid.Column="6"
-                                                                                    Style="{StaticResource SmallBtnStyle}"
-                                                                                    Height="24"
-                                                                                    Padding="7,2"
-                                                                                    Margin="10,0,0,0"
-                                                                                    Tag="{Binding ConversationId}"
-                                                                                    ToolTip="Копировать ID дочерней сессии"
-                                                                                    Click="CopySessionId_Click">
-                                                                                <Path Data="M 4 4 L 10 4 L 10 11 L 4 11 Z M 2 8 L 2 2 L 8 2"
-                                                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                                                      StrokeThickness="1.2"
-                                                                                      Width="10.5"
-                                                                                      Height="10.5"
-                                                                                      Stretch="Uniform" />
-                                                                            </Button>
-                                                                        </Grid>
-                                                                    </Border>
-                                                                </DataTemplate>
-                                                            </ItemsControl.ItemTemplate>
-                                                        </ItemsControl>
-                                                    </StackPanel>
-                                                </StackPanel>
-                                            </Border>
+                                            <!-- Lazy Expandable Session Detail Drawer -->
+                                            <ContentControl Content="{Binding ExpandedDetail}" Focusable="False">
+                                                <ContentControl.Style>
+                                                    <Style TargetType="ContentControl">
+                                                        <Setter Property="ContentTemplate" Value="{StaticResource SessionExpandedDetailTemplate}" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding ExpandedDetail}" Value="{x:Null}">
+                                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                                <Setter Property="ContentTemplate" Value="{x:Null}" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </ContentControl.Style>
+                                            </ContentControl>
                                         </StackPanel>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
@@ -1930,7 +2140,9 @@
                                 <Button Grid.Column="9" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Share" Content="Доля" Click="ModelsSort_Click" />
                             </Grid>
 
-                            <ItemsControl x:Name="ModelsItemsControl" Focusable="False">
+                            <StackPanel x:Name="ModelsSkeletonPanel" />
+
+                            <ItemsControl x:Name="ModelsItemsControl" Focusable="False" Visibility="Collapsed">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Button Style="{StaticResource ClickableRowBtnStyle}"
@@ -2055,7 +2267,9 @@
                                 <Button Grid.Column="6" Style="{StaticResource ColHeaderBtnStyle}" HorizontalContentAlignment="Right" Tag="Share" Content="Доля" Click="WorkspacesSort_Click" />
                             </Grid>
 
-                            <ItemsControl x:Name="WorkspacesItemsControl" Focusable="False">
+                            <StackPanel x:Name="WorkspacesSkeletonPanel" />
+
+                            <ItemsControl x:Name="WorkspacesItemsControl" Focusable="False" Visibility="Collapsed">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Button x:Name="WorkspaceRowBtn"

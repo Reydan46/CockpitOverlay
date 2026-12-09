@@ -95,14 +95,14 @@ internal static class WinSqlite3
             this.handle = handle;
         }
 
-        public static Database? TryOpenReadOnly(string path, int busyTimeoutMs = 1500)
+        public static Database? TryOpenReadOnly(string path, int busyTimeoutMs = 1500, bool? hasWal = null)
         {
             // If no -wal file is present on disk, open with immutable=1 URI so SQLite never creates temporary -shm/-wal files
-            bool hasWal = System.IO.File.Exists(path + "-wal");
+            bool walPresent = hasWal ?? System.IO.File.Exists(path + "-wal");
             byte[] utf8;
             int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX;
 
-            if (!hasWal)
+            if (!walPresent)
             {
                 var normalized = System.IO.Path.GetFullPath(path)
                     .Replace('\\', '/')
@@ -119,7 +119,7 @@ internal static class WinSqlite3
             }
 
             int rc = sqlite3_open_v2(utf8, out var db, flags, IntPtr.Zero);
-            if ((rc != SQLITE_OK || db == IntPtr.Zero) && !hasWal)
+            if ((rc != SQLITE_OK || db == IntPtr.Zero) && !walPresent)
             {
                 if (db != IntPtr.Zero) sqlite3_close_v2(db);
                 rc = sqlite3_open_v2(ToNullTerminatedUtf8(path), out db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, IntPtr.Zero);

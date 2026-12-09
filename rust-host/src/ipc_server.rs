@@ -171,7 +171,7 @@ impl UiHostBridge {
         }
 
         if let Ok(mut p) = self.pending_show.lock() {
-            *p = Some(show_msg);
+            *p = pending_show_for_cold_spawn(mode, show_msg);
         }
         self.spawn_ui_helper(mode, anchor)
     }
@@ -299,6 +299,13 @@ fn extract_embedded_ui_exe() -> Option<PathBuf> {
     }
 
     Some(target)
+}
+
+fn pending_show_for_cold_spawn(mode: UiMode, show_msg: HostToUiMessage) -> Option<HostToUiMessage> {
+    match mode {
+        UiMode::Popup => Some(show_msg),
+        UiMode::Dashboard | UiMode::Appearance => None,
+    }
 }
 
 fn pipe_server_loop(
@@ -617,5 +624,30 @@ mod tests {
             CloseHandle(client_handle);
         }
         bridge.shutdown();
+    }
+
+    #[test]
+    fn cold_spawn_skips_redundant_pending_show_for_dashboard_and_appearance() {
+        assert!(pending_show_for_cold_spawn(
+            UiMode::Popup,
+            HostToUiMessage::ShowPopup {
+                anchor: None,
+                snapshot: None,
+                is_refreshing: None,
+                switching_account_id: None,
+                last_error_message: None,
+                color_levels: None,
+                show_context_bar: None,
+                session_context: None,
+            }
+        )
+        .is_some());
+
+        assert!(pending_show_for_cold_spawn(UiMode::Dashboard, HostToUiMessage::ShowDashboard).is_none());
+        assert!(pending_show_for_cold_spawn(
+            UiMode::Appearance,
+            HostToUiMessage::ShowAppearance { anchor: None }
+        )
+        .is_none());
     }
 }

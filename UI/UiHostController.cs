@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -16,7 +17,7 @@ public sealed class UiHostController : IDisposable
 {
     private readonly Application app;
     private readonly UiHostOptions options;
-    private readonly TokenUsageScanner tokenScanner = new();
+    private readonly TokenUsageScanner tokenScanner = new(ResolveStableTokenCachePath());
     private readonly DispatcherTimer idleExitTimer;
     private readonly DispatcherTimer configSaveTimer;
     private readonly CancellationTokenSource cts = new();
@@ -43,6 +44,7 @@ public sealed class UiHostController : IDisposable
     private ActiveSessionContext? cachedSessionContext;
 
     private bool configDirty;
+    private long lastDashboardOpenedTick;
     private int shutdownStarted;
     private int disposed;
 
@@ -87,7 +89,7 @@ public sealed class UiHostController : IDisposable
         switch (options.Mode)
         {
             case "dashboard":
-                OpenDashboard();
+                OpenDashboard(reloadConfig: false);
                 break;
             case "appearance":
                 OpenAppearance(options.InitialAnchor);
@@ -242,7 +244,16 @@ public sealed class UiHostController : IDisposable
         CheckExitOrIdle();
     }
 
-    private void OpenDashboard()
+    private static string? ResolveStableTokenCachePath()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData))
+            return null;
+
+        return Path.Combine(localAppData, "CockpitOverlay", "token-usage-cache.json");
+    }
+
+    private void OpenDashboard(bool reloadConfig = true)
     {
         idleExitTimer.Stop();
 
@@ -251,11 +262,18 @@ public sealed class UiHostController : IDisposable
             if (tokenWindow.WindowState == WindowState.Minimized)
                 tokenWindow.WindowState = WindowState.Normal;
             BringWindowToFront(tokenWindow);
-            _ = tokenWindow.RunScanAsync(forceRescan: false);
+            if (Environment.TickCount64 - lastDashboardOpenedTick >= 1500)
+            {
+                lastDashboardOpenedTick = Environment.TickCount64;
+                _ = tokenWindow.RunScanAsync(forceRescan: false);
+            }
             return;
         }
 
-        config = OverlayConfig.Load(options.ConfigPath);
+        if (reloadConfig)
+            config = OverlayConfig.Load(options.ConfigPath);
+
+        lastDashboardOpenedTick = Environment.TickCount64;
         tokenWindow = new TokenUsageWindow(
             tokenScanner,
             () => config.AntigravityDataDir,

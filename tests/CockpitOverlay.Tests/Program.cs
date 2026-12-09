@@ -54,7 +54,9 @@ internal static class Program
         Run("TaskbarWidget: фиксированное позиционирование и конвертация offset при изменении трея", TestTaskbarWidgetFixedPosition);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("TokenUsageProviderCatalog & Aggregator: провайдеры Antigravity/Codex/Claude, фильтр и CacheSavingsUsd", TestTokenUsageProvidersAndFilter);
+        Run("TokenUsageScanner: параллельный скан 16 БД с WAL и source-gen кэшем без вычисляемых полей", TestParallelScannerWithWalAndCache);
         Run("TokenUsageWindow: XAML-инициализация в STA, вкладки, провайдеры, фильтры и зум", TestTokenUsageWindowLifecycle);
+        Run("TokenUsageWindow: скелетоны загрузки без сдвига макета и ленивые вкладки (STA)", TestTokenUsageWindowSkeletonLifecycle);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
         Run("QuotaPopupWindow: форматирование бейджей/email, XAML-инициализация в STA и аккордеон", TestQuotaPopupFormattingAndLifecycle);
@@ -822,6 +824,39 @@ internal static class Program
         double openaiSavings = TokenPricing.EstimateCacheSavingsUsd("GPT-5", "OpenAI", 2_000_000);
         Assert(Math.Abs(openaiSavings - 2.50) < 0.001, $"OpenAI 2M cache savings = $2.50, got {openaiSavings}");
         AssertEqual(TokenPricing.EstimateCacheSavingsUsd("Gemini 4 Neon", "Google", 0), 0.0, "Zero cache read -> 0 savings");
+
+        var (comboCostH, comboSavH) = TokenPricing.EstimateCostAndSavingsUsd(
+            "Gemini 4 Hydrogen (High)", "Google Gemini",
+            inputTokens: 10_784_794,
+            thinkingTokens: 110_349,
+            outputTokens: 622_381,
+            cacheReadTokens: 113_429_834);
+        double expectedSavH = TokenPricing.EstimateCacheSavingsUsd("Gemini 4 Hydrogen (High)", "Google Gemini", 113_429_834);
+        Assert(Math.Abs(comboCostH - cHydrogen) < 1e-12, "EstimateCostAndSavingsUsd CostUsd matches EstimateCostUsd (Gemini)");
+        Assert(Math.Abs(comboSavH - expectedSavH) < 1e-12, "EstimateCostAndSavingsUsd CacheSavingsUsd matches EstimateCacheSavingsUsd (Gemini)");
+
+        var (comboCostC, comboSavC) = TokenPricing.EstimateCostAndSavingsUsd(
+            "Claude Sonnet 4.5", "Anthropic",
+            inputTokens: 250_000,
+            thinkingTokens: 50_000,
+            outputTokens: 120_000,
+            cacheReadTokens: 1_000_000,
+            cacheWriteTokens: 40_000);
+        double expectedCostC = TokenPricing.EstimateCostUsd("Claude Sonnet 4.5", "Anthropic", 250_000, 50_000, 120_000, 1_000_000, 40_000);
+        Assert(Math.Abs(comboCostC - expectedCostC) < 1e-12, "EstimateCostAndSavingsUsd CostUsd matches EstimateCostUsd (Claude)");
+        Assert(Math.Abs(comboSavC - claudeSavings) < 1e-12, "EstimateCostAndSavingsUsd CacheSavingsUsd matches EstimateCacheSavingsUsd (Claude)");
+
+        var (comboCostO, comboSavO) = TokenPricing.EstimateCostAndSavingsUsd(
+            "GPT-5", "OpenAI",
+            inputTokens: 500_000,
+            thinkingTokens: 0,
+            outputTokens: 100_000,
+            cacheReadTokens: 2_000_000);
+        double expectedCostO = TokenPricing.EstimateCostUsd("GPT-5", "OpenAI", 500_000, 0, 100_000, 2_000_000);
+        Assert(Math.Abs(comboCostO - expectedCostO) < 1e-12, "EstimateCostAndSavingsUsd CostUsd matches EstimateCostUsd (OpenAI)");
+        Assert(Math.Abs(comboSavO - openaiSavings) < 1e-12, "EstimateCostAndSavingsUsd CacheSavingsUsd matches EstimateCacheSavingsUsd (OpenAI)");
+        AssertEqual(TokenPricing.FormatGroupedInt(0), "0", "FormatGroupedInt zero");
+        AssertEqual(TokenPricing.FormatGroupedInt(1_234_567), "1 234 567", "FormatGroupedInt space grouping");
     }
 
     private static void TestDualStoreScannerAndAggregator()
@@ -1943,6 +1978,271 @@ internal static class Program
 
         if (threadError is not null)
             throw new InvalidOperationException($"STA test failed: {threadError}", threadError);
+    }
+
+    private static void TestParallelScannerWithWalAndCache()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayParallelScanTest_" + Guid.NewGuid().ToString("N"));
+        var ideDir = Path.Combine(tempRoot, "antigravity");
+        var cliDir = Path.Combine(tempRoot, "antigravity-cli");
+        var convDir = Path.Combine(ideDir, "conversations");
+        var cacheFile = Path.Combine(tempRoot, "token-cache.json");
+        Directory.CreateDirectory(convDir);
+        Directory.CreateDirectory(cliDir);
+
+        var openWalHolders = new List<WinSqlite3.Database>();
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            long nowSec = now.ToUnixTimeSeconds();
+            var summaryRows = new List<(string Id, string Title, string Preview, int Steps, string ModTime, string WsUris, string Source, string Agent, string ParentId, int Depth, string GroupId)>();
+
+            long expectedTotalTokens = 0;
+            const int dbCount = 16;
+
+            for (int i = 0; i < dbCount; i++)
+            {
+                string cid = $"aaaa0000-0000-0000-0000-{i:D12}";
+                string dbPath = Path.Combine(convDir, cid + ".db");
+                long input = 1_000 + i * 100;
+                long thinking = 200 + i * 10;
+                long output = 300 + i * 20;
+                long cacheRead = 5_000 + i * 500;
+                expectedTotalTokens += input + thinking + output + cacheRead;
+
+                CreateConversationDb(
+                    dbPath,
+                    cid,
+                    sourceCode: 0,
+                    workspaceUri: $"file:///D:/Work/Repo{i}",
+                    stepSec: nowSec - 600 + i,
+                    new[] { (1532L, "Gemini 4 Neon (High)", input, thinking, output, cacheRead) });
+
+                // Leave active -wal files on disk for 4 databases while keeping committed WAL rows readable
+                if (i < 4)
+                {
+                    var holder = WinSqlite3.Database.OpenReadWriteCreate(dbPath);
+                    holder.Execute("PRAGMA journal_mode=WAL;");
+                    using (var ins = holder.Prepare("INSERT INTO steps (idx, step_type, metadata) VALUES (99, 15, ?1)"))
+                    {
+                        ins.BindBlob(1, ProtoBytes(1, ProtoVarint(1, nowSec - 10)));
+                        ins.StepDone();
+                    }
+                    openWalHolders.Add(holder);
+                    Assert(File.Exists(dbPath + "-wal"), $"Active -wal file must exist for DB {i}");
+                }
+
+                summaryRows.Add((cid, $"Session {i}", "", 2, now.ToString("yyyy-MM-dd HH:mm:ss+00:00"), $"[\"file:///D:/Work/Repo{i}\"]", "IDE", "", "", 0, ""));
+            }
+
+            CreateSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), summaryRows);
+
+            var scanner = new TokenUsageScanner(cacheFile);
+            var cold = scanner.Scan(ideDir, cliDir, forceRescan: true, customT3Dirs: Array.Empty<string>());
+
+            AssertEqual(cold.DbFilesChecked, dbCount, "Cold parallel scan checked 16 DBs");
+            AssertEqual(cold.CacheMisses, dbCount, "Cold parallel scan has 16 cache misses");
+            AssertEqual(cold.CacheHits, 0, "Cold parallel scan has 0 cache hits");
+            AssertEqual(cold.Sessions.Count, dbCount, "Cold parallel scan returns 16 sessions");
+
+            long actualTokens = cold.Sessions.Sum(s => s.Buckets.Sum(b => b.TotalTokens));
+            int actualTurns = cold.Sessions.Sum(s => s.Buckets.Sum(b => b.CallCount));
+            AssertEqual(actualTokens, expectedTotalTokens, "Parallel scan total tokens match expected");
+            AssertEqual(actualTurns, dbCount, "Parallel scan total turns match expected");
+
+            Assert(File.Exists(cacheFile), "Source-generated JSON cache file must exist");
+            string cacheJson = File.ReadAllText(cacheFile);
+            Assert(!cacheJson.Contains("\"totalTokens\"", StringComparison.Ordinal), "Computed TotalTokens must not be serialized in cache JSON");
+            Assert(!cacheJson.Contains("\"totalCacheTokens\"", StringComparison.Ordinal), "Computed TotalCacheTokens must not be serialized in cache JSON");
+
+            // Release in-memory cache and verify disk cache reload yields 16 hits
+            scanner.ReleaseMemoryCache();
+            var warm = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
+            AssertEqual(warm.DbFilesChecked, dbCount, "Warm scan checked 16 DBs");
+            AssertEqual(warm.CacheHits, dbCount, "Warm scan hits disk cache for all 16 DBs");
+            AssertEqual(warm.CacheMisses, 0, "Warm scan has 0 cache misses");
+            AssertEqual(warm.Sessions.Sum(s => s.Buckets.Sum(b => b.TotalTokens)), expectedTotalTokens, "Warm scan tokens match");
+        }
+        finally
+        {
+            foreach (var h in openWalHolders)
+            {
+                try { h.Dispose(); } catch { }
+            }
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestTokenUsageWindowSkeletonLifecycle()
+    {
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            using var gate = new ManualResetEventSlim(false);
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                long nowMs = now.ToUnixTimeMilliseconds();
+                var stubScan = new TokenScanReport(
+                    IdeDataDir: "ide",
+                    CliDataDir: "cli",
+                    IdeDirExists: true,
+                    CliDirExists: false,
+                    DbFilesChecked: 1,
+                    CacheHits: 1,
+                    CacheMisses: 0,
+                    DurationMs: 2,
+                    SyncedAt: now,
+                    Sessions: new[]
+                    {
+                        new SessionUsageEntry(
+                            ConversationId: "skel-conv-1",
+                            Title: "Skeleton Stability Check",
+                            WorkspaceName: "CockpitOverlay",
+                            WorkspacePath: @"D:\Work\CockpitOverlay",
+                            Surface: SessionSurfaceKind.VsCode,
+                            IsCliBacking: false,
+                            DataState: SessionDataState.SqliteExact,
+                            AgentName: null,
+                            ParentConversationId: null,
+                            GroupId: null,
+                            StepCount: 4,
+                            CreatedAtMs: nowMs - 60_000,
+                            LastModifiedAtMs: nowMs - 10_000,
+                            Buckets: new[]
+                            {
+                                new GenerationTurnBucket(nowMs - 10_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 2, 12_000, 400, 1_200, 80_000, 0, 1_500, 6_000, 2, 1_600),
+                                new GenerationTurnBucket(nowMs - 8_000, "Gemini 4 Carbon (Medium)", "Gemini 4 Carbon (Medium)", "Google Gemini", 1, 3_000, 100, 500, 10_000, 0, 800, 2_000, 1, 600),
+                            },
+                            Provider: TokenProviderKind.Antigravity),
+                    });
+
+                var providers = new ITokenUsageProvider[]
+                {
+                    new StubBlockedProvider(gate, stubScan),
+                    new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Codex)),
+                    new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Claude)),
+                };
+
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                var win = new TokenUsageWindow(providers, initialZoom: 1.0)
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Width = 1280,
+                    Height = 840,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+
+                win.Show();
+                win.UpdateLayout();
+
+                AssertEqual(win.IsSkeletonVisible, true, "Skeletons visible while scan is blocked");
+                Assert(win.HeatmapHostActualHeight >= 110.0, $"Skeleton heatmap height >= 110, got {win.HeatmapHostActualHeight}");
+                Assert(win.SurfacesCardActualHeight >= 150.0, $"Skeleton surfaces card height >= 150, got {win.SurfacesCardActualHeight}");
+                Assert(win.DetailCardActualHeight >= 350.0, $"Skeleton detail card height >= 350, got {win.DetailCardActualHeight}");
+
+                win.SetHeatmapHalfYear(false);
+                win.UpdateLayout();
+                win.SetHeatmapHalfYear(true);
+                win.UpdateLayout();
+
+                win.SelectDetailTab("Models");
+                win.UpdateLayout();
+                win.SelectDetailTab("Sessions");
+                win.UpdateLayout();
+
+                double hmHeightBefore = win.HeatmapHostActualHeight;
+
+                gate.Set();
+                var scanTask = win.RunScanAsync(forceRescan: false);
+                var frame = new DispatcherFrame();
+                _ = scanTask.ContinueWith(
+                    _ => win.Dispatcher.BeginInvoke(() => frame.Continue = false),
+                    TaskScheduler.Default);
+                Dispatcher.PushFrame(frame);
+                scanTask.GetAwaiter().GetResult();
+                win.UpdateLayout();
+
+                if (win.IsCloakedForInitialRender)
+                {
+                    var uncloakFrame = new DispatcherFrame();
+                    using var watchdog = new System.Threading.Timer(
+                        _ => win.Dispatcher.BeginInvoke(() => uncloakFrame.Continue = false),
+                        null,
+                        1000,
+                        Timeout.Infinite);
+                    EventHandler? onRender = null;
+                    onRender = (_, _) =>
+                    {
+                        if (!win.IsCloakedForInitialRender)
+                        {
+                            CompositionTarget.Rendering -= onRender;
+                            uncloakFrame.Continue = false;
+                        }
+                    };
+                    CompositionTarget.Rendering += onRender;
+                    Dispatcher.PushFrame(uncloakFrame);
+                    CompositionTarget.Rendering -= onRender;
+                }
+
+                AssertEqual(win.IsCloakedForInitialRender, false, "Window must uncloak automatically after initial render");
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+                Assert(hwnd != IntPtr.Zero && Win32.SetWindowCloaked(hwnd, false), "Win32.SetWindowCloaked must succeed on valid HWND");
+
+                AssertEqual(win.IsSkeletonVisible, false, "Skeletons hidden after scan completes");
+                double hmHeightAfter = win.HeatmapHostActualHeight;
+                Assert(Math.Abs(hmHeightAfter - hmHeightBefore) < 2.0, $"Heatmap height stayed stable ({hmHeightBefore} -> {hmHeightAfter})");
+
+                win.SelectDetailTab("Models");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleModelsRowCount, 2, "Lazy Models tab populates synchronously on switch");
+
+                win.SelectDetailTab("Workspaces");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleWorkspacesRowCount, 1, "Lazy Workspaces tab populates synchronously on switch");
+
+                win.Close();
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                gate.Set();
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA skeleton test failed: {threadError}", threadError);
+    }
+
+    private sealed class StubBlockedProvider : ITokenUsageProvider
+    {
+        private readonly ManualResetEventSlim gate;
+        private readonly TokenScanReport report;
+        public StubBlockedProvider(ManualResetEventSlim gate, TokenScanReport report)
+        {
+            this.gate = gate;
+            this.report = report;
+        }
+        public TokenProviderDescriptor Descriptor { get; } = TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Antigravity);
+        public TokenScanReport Scan(bool forceRescan)
+        {
+            gate.Wait();
+            return report;
+        }
+        public void ReleaseMemoryCache() { }
     }
 
     private sealed class StubReadyProvider : ITokenUsageProvider

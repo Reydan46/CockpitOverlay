@@ -11,8 +11,10 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using CockpitOverlay.Core;
 using CockpitOverlay.Native;
 
@@ -72,6 +74,8 @@ public partial class TokenUsageWindow : Window
     };
 
     private static readonly SolidColorBrush SelectedHeatmapStroke = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
+    private static readonly SolidColorBrush HeatmapOutOfRangeBrush = Freeze(Color.FromArgb(0x16, 0x1C, 0x23, 0x31));
+    private static readonly SolidColorBrush SkeletonDividerBrush = Freeze(Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF));
 
     private static readonly Geometry ChevronRightGeom = FreezeGeom("M 2 1 L 6 4.5 L 2 8");
     private static readonly Geometry ChevronDownGeom = FreezeGeom("M 1 2.5 L 4.5 6.5 L 8 2.5");
@@ -110,6 +114,24 @@ public partial class TokenUsageWindow : Window
     private bool suppressFilterEvents;
     private bool isScanning;
     private Task? activeScanTask;
+    private SolidColorBrush? skeletonPulseBrush;
+    private bool isInitialLoading = true;
+    private bool isSkeletonAnimating;
+    private bool isClosed;
+    private bool hasCompletedInitialLoad;
+    private Task<ScanPipelineResult>? prestartedScanTask;
+    private bool sessionsTabDirty;
+    private bool modelsTabDirty;
+    private bool workspacesTabDirty;
+    private bool modelsSkeletonBuilt;
+    private bool workspacesSkeletonBuilt;
+    private HwndSource? hwndSource;
+    private IntPtr windowHwnd;
+    private bool isCloakedForInitialRender;
+    private bool waitingFirstFrameUncloak;
+    private int postContentRenderFrames;
+    private DispatcherTimer? uncloakFallbackTimer;
+    private readonly Dictionary<string, bool> directoryExistsCache = new(StringComparer.OrdinalIgnoreCase);
 
     // Smooth inertial scrolling state
     private double smoothTargetOffset;
@@ -141,6 +163,11 @@ public partial class TokenUsageWindow : Window
     internal void SetSearchQuery(string query) => SearchBox.Text = query;
     internal int VisibleModelsRowCount => ModelsItemsControl.Items.Count;
     internal int VisibleWorkspacesRowCount => WorkspacesItemsControl.Items.Count;
+    internal bool IsSkeletonVisible => isInitialLoading;
+    internal double HeatmapHostActualHeight => HeatmapHostGrid.ActualHeight;
+    internal double SurfacesCardActualHeight => SurfacesCardBorder.ActualHeight;
+    internal double DetailCardActualHeight => DetailCardBorder.ActualHeight;
+    internal bool IsCloakedForInitialRender => isCloakedForInitialRender;
 
     public sealed record ComboChoice<T>(T Value, string Label)
     {
@@ -226,13 +253,32 @@ public partial class TokenUsageWindow : Window
         string TotalText,
         string CostText);
 
-    public sealed record SessionRowVM(
+    public sealed record SessionExpandedDetailVM(
         string ConversationId,
         string WorkspacePath,
+        string DetailMetaLine1,
+        string DetailMetaLine2,
+        GridLength MixCacheCol,
+        GridLength MixInputCol,
+        GridLength MixOutputCol,
+        GridLength MixThinkCol,
+        string DetailInputText,
+        string DetailThinkingText,
+        string DetailOutputText,
+        string DetailCacheText,
+        Visibility WorkspaceActionsVisibility,
+        Visibility OpenFolderVisibility,
+        Visibility ModelBreakdownsHeaderVisibility,
+        IReadOnlyList<SessionModelDetailVM> ModelBreakdowns,
+        Visibility ChildrenSectionVisibility,
+        string ChildrenHeaderText,
+        IReadOnlyList<SessionChildDetailVM> ChildDetails);
+
+    public sealed record SessionRowVM(
+        string ConversationId,
         Brush RowBackground,
         Brush RowAccentBrush,
         Geometry ChevronPath,
-        Visibility DetailVisibility,
         string Title,
         string Subtitle,
         Visibility ChildBadgeVisibility,
@@ -252,23 +298,13 @@ public partial class TokenUsageWindow : Window
         string Cost,
         string UpdatedText,
         string? UpdatedTooltip,
-        string DetailMetaLine1,
-        string DetailMetaLine2,
-        GridLength MixCacheCol,
-        GridLength MixInputCol,
-        GridLength MixOutputCol,
-        GridLength MixThinkCol,
-        string DetailInputText,
-        string DetailThinkingText,
-        string DetailOutputText,
-        string DetailCacheText,
-        Visibility WorkspaceActionsVisibility,
-        Visibility OpenFolderVisibility,
-        Visibility ModelBreakdownsHeaderVisibility,
-        IReadOnlyList<SessionModelDetailVM> ModelBreakdowns,
-        Visibility ChildrenSectionVisibility,
-        string ChildrenHeaderText,
-        IReadOnlyList<SessionChildDetailVM> ChildDetails);
+        SessionExpandedDetailVM? ExpandedDetail);
+
+    private sealed record ScanPipelineResult(
+        Dictionary<TokenProviderKind, TokenScanReport> Reports,
+        TokenScanReport MergedScan,
+        TokenDashboardFilter PrebuiltFilter,
+        TokenDashboardSnapshot? PrebuiltSnapshot);
 
     public TokenUsageWindow(
         TokenUsageScanner scanner,
@@ -293,24 +329,125 @@ public partial class TokenUsageWindow : Window
             ? null
             : providers[0].Descriptor.Kind;
 
+        var initialFilter = new TokenDashboardFilter
+        {
+            Provider = selectedProvider,
+            PeriodDays = selectedPeriodDays,
+            SpecificDayLocal = selectedSpecificDay,
+            Granularity = selectedGranularity,
+            Surface = null,
+            ModelDisplayName = null,
+            WorkspaceKey = null,
+            HideEmptySessions = true,
+            GroupSubagents = true,
+            SearchQuery = string.Empty,
+        };
+        prestartedScanTask = StartScanAndPreAggregateTask(forceRescan: false, initialFilter);
+
         InitializeComponent();
         isUiReady = true;
+
+        skeletonPulseBrush = TryFindResource("SkeletonPulseBrush") as SolidColorBrush;
+        InitSkeletonPanels();
+        SetInitialLoadingState(true);
 
         ApplyZoom(initialZoom, notify: false);
         InitProviderTabs();
         InitStaticControls();
         ApplyDetailTabVisibility();
         UpdateProviderViewState();
-        Closed += (_, _) => StopSmoothScroll();
-        Loaded += async (_, _) => await RunScanAsync(forceRescan: false);
+        Closed += (_, _) =>
+        {
+            isClosed = true;
+            UncloakAfterInitialRender();
+            hwndSource?.RemoveHook(WndProcHook);
+            hwndSource = null;
+            StopSmoothScroll();
+            StopSkeletonAnimation();
+            if (prestartedScanTask is { IsCompleted: false } pending)
+                _ = pending.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        };
+        Loaded += async (_, _) =>
+        {
+            if (!hasCompletedInitialLoad)
+                await RunScanAsync(forceRescan: false);
+        };
     }
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        var hwnd = new WindowInteropHelper(this).Handle;
-        Win32.EnableDarkTitleBar(hwnd);
-        Win32.SetTitleBarColor(hwnd, 0x0A, 0x0D, 0x12);
+        windowHwnd = new WindowInteropHelper(this).Handle;
+        Win32.EnableDarkTitleBar(windowHwnd);
+        Win32.SetTitleBarColor(windowHwnd, 0x0A, 0x0D, 0x12);
+
+        hwndSource = HwndSource.FromHwnd(windowHwnd);
+        if (hwndSource is not null)
+        {
+            if (hwndSource.CompositionTarget is not null)
+                hwndSource.CompositionTarget.BackgroundColor = Color.FromRgb(0x0A, 0x0D, 0x12);
+            hwndSource.AddHook(WndProcHook);
+        }
+
+        if (Win32.SetWindowCloaked(windowHwnd, true))
+        {
+            isCloakedForInitialRender = true;
+            uncloakFallbackTimer = new DispatcherTimer(DispatcherPriority.Render)
+            {
+                Interval = TimeSpan.FromMilliseconds(160),
+            };
+            uncloakFallbackTimer.Tick += (_, _) => UncloakAfterInitialRender();
+            uncloakFallbackTimer.Start();
+        }
+    }
+
+    protected override void OnContentRendered(EventArgs e)
+    {
+        base.OnContentRendered(e);
+        if (isCloakedForInitialRender && !waitingFirstFrameUncloak)
+        {
+            waitingFirstFrameUncloak = true;
+            postContentRenderFrames = 0;
+            CompositionTarget.Rendering += OnPostContentRenderFrame;
+        }
+    }
+
+    private void OnPostContentRenderFrame(object? sender, EventArgs e)
+    {
+        if (++postContentRenderFrames >= 2)
+            UncloakAfterInitialRender();
+    }
+
+    private void UncloakAfterInitialRender()
+    {
+        if (uncloakFallbackTimer is not null)
+        {
+            uncloakFallbackTimer.Stop();
+            uncloakFallbackTimer = null;
+        }
+
+        if (waitingFirstFrameUncloak)
+        {
+            CompositionTarget.Rendering -= OnPostContentRenderFrame;
+            waitingFirstFrameUncloak = false;
+        }
+
+        if (isCloakedForInitialRender)
+        {
+            isCloakedForInitialRender = false;
+            Win32.SetWindowCloaked(windowHwnd, false);
+        }
+    }
+
+    private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == Win32.WM_ERASEBKGND && Win32.PaintClientBackground(hwnd, wParam, 0x0A, 0x0D, 0x12))
+        {
+            handled = true;
+            return new IntPtr(1);
+        }
+
+        return IntPtr.Zero;
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -668,14 +805,17 @@ public partial class TokenUsageWindow : Window
             ? providers.FirstOrDefault(p => p.Descriptor.Kind == selectedProvider.Value)
             : null;
 
-    private bool IsActiveProviderAvailable()
+    private static bool IsProviderAvailable(IReadOnlyList<ITokenUsageProvider> providerList, TokenProviderKind? provider)
     {
-        if (!selectedProvider.HasValue)
-            return TokenUsageProviderCatalog.CountImplemented(providers) > 0;
+        if (!provider.HasValue)
+            return TokenUsageProviderCatalog.CountImplemented(providerList) > 0;
 
-        var impl = ResolveSelectedProviderImpl();
+        var impl = providerList.FirstOrDefault(p => p.Descriptor.Kind == provider.Value);
         return impl is { Descriptor.Availability: TokenProviderAvailability.Ready };
     }
+
+    private bool IsActiveProviderAvailable() =>
+        IsProviderAvailable(providers, selectedProvider);
 
     private void UpdateProviderViewState()
     {
@@ -770,9 +910,30 @@ public partial class TokenUsageWindow : Window
         return activeScanTask;
     }
 
+    private Task<ScanPipelineResult> StartScanAndPreAggregateTask(bool forceRescan, TokenDashboardFilter filter)
+    {
+        var readyProviders = providers
+            .Where(p => p.Descriptor.Availability == TokenProviderAvailability.Ready)
+            .ToList();
+
+        return Task.Run(() =>
+        {
+            var dict = new Dictionary<TokenProviderKind, TokenScanReport>();
+            foreach (var p in readyProviders)
+                dict[p.Descriptor.Kind] = p.Scan(forceRescan);
+
+            var merged = MergeReports(dict);
+            TokenDashboardSnapshot? prebuilt = null;
+            if (IsProviderAvailable(providers, filter.Provider))
+                prebuilt = TokenUsageAggregator.Build(merged, filter);
+
+            return new ScanPipelineResult(dict, merged, filter, prebuilt);
+        });
+    }
+
     private async Task RunScanCoreAsync(bool forceRescan)
     {
-        if (isScanning) return;
+        if (isScanning || isClosed) return;
         isScanning = true;
         RefreshBtn.IsEnabled = false;
         MenuRefreshBtn.IsEnabled = false;
@@ -782,32 +943,52 @@ public partial class TokenUsageWindow : Window
 
         try
         {
-            var readyProviders = providers
-                .Where(p => p.Descriptor.Availability == TokenProviderAvailability.Ready)
-                .ToList();
-
-            var reports = await Task.Run(() =>
+            var capturedFilter = CaptureCurrentFilter();
+            Task<ScanPipelineResult> pipelineTask;
+            if (!forceRescan && prestartedScanTask is not null)
             {
-                var dict = new Dictionary<TokenProviderKind, TokenScanReport>();
-                foreach (var p in readyProviders)
-                    dict[p.Descriptor.Kind] = p.Scan(forceRescan);
-                return dict;
-            });
+                pipelineTask = prestartedScanTask;
+                prestartedScanTask = null;
+            }
+            else
+            {
+                if (forceRescan)
+                    prestartedScanTask = null;
+                pipelineTask = StartScanAndPreAggregateTask(forceRescan, capturedFilter);
+            }
 
+            var result = await pipelineTask;
+            if (isClosed)
+                return;
+
+            directoryExistsCache.Clear();
             providerReports.Clear();
-            foreach (var kv in reports)
+            foreach (var kv in result.Reports)
                 providerReports[kv.Key] = kv.Value;
 
-            currentScan = MergeReports(reports);
+            currentScan = result.MergedScan;
+            hasCompletedInitialLoad = true;
+            SetInitialLoadingState(false);
+            UpdateStoreStatusText(currentScan);
+
             if (IsActiveProviderAvailable())
-                RebuildDashboard(resetPages: false);
+            {
+                var latestFilter = CaptureCurrentFilter();
+                if (result.PrebuiltSnapshot is not null && Equals(latestFilter, result.PrebuiltFilter))
+                    ApplyDashboardSnapshot(result.PrebuiltSnapshot, currentScan, resetPages: false);
+                else
+                    RebuildDashboard(resetPages: false);
+            }
         }
         finally
         {
-            isScanning = false;
-            RefreshBtn.IsEnabled = true;
-            MenuRefreshBtn.IsEnabled = true;
-            MenuRescanBtn.IsEnabled = true;
+            if (!isClosed)
+            {
+                isScanning = false;
+                RefreshBtn.IsEnabled = true;
+                MenuRefreshBtn.IsEnabled = true;
+                MenuRescanBtn.IsEnabled = true;
+            }
         }
     }
 
@@ -875,19 +1056,30 @@ public partial class TokenUsageWindow : Window
 
         var filter = CaptureCurrentFilter();
         var snap = TokenUsageAggregator.Build(currentScan, filter);
-        currentSnapshot = snap;
+        ApplyDashboardSnapshot(snap, currentScan, resetPages: false);
+    }
 
+    private void ApplyDashboardSnapshot(TokenDashboardSnapshot snap, TokenScanReport scan, bool resetPages)
+    {
+        if (resetPages)
+        {
+            modelsPageIndex = 0;
+            workspacesPageIndex = 0;
+            sessionsPageIndex = 0;
+        }
+
+        currentSnapshot = snap;
         RefreshDynamicDropdowns(snap);
 
         var updatedFilter = CaptureCurrentFilter();
-        if (!string.Equals(updatedFilter.ModelDisplayName, filter.ModelDisplayName, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(updatedFilter.WorkspaceKey, filter.WorkspaceKey, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(updatedFilter.ModelDisplayName, snap.AppliedFilter.ModelDisplayName, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(updatedFilter.WorkspaceKey, snap.AppliedFilter.WorkspaceKey, StringComparison.OrdinalIgnoreCase))
         {
-            snap = TokenUsageAggregator.Build(currentScan, updatedFilter);
+            snap = TokenUsageAggregator.Build(scan, updatedFilter);
             currentSnapshot = snap;
         }
 
-        UpdateStoreStatusText(currentScan);
+        UpdateStoreStatusText(scan);
         UpdateFilterDrawerBadge(snap.AppliedFilter);
         RenderActiveFilterChips(snap.AppliedFilter);
         BindKpiCards(snap);
@@ -899,9 +1091,12 @@ public partial class TokenUsageWindow : Window
             : "Динамика";
 
         BindSurfacesTable(snap);
-        BindSessionsTable(snap);
-        BindModelsTable(snap);
-        BindWorkspacesTable(snap);
+        UpdateDetailTabHeaders(snap);
+
+        sessionsTabDirty = true;
+        modelsTabDirty = true;
+        workspacesTabDirty = true;
+        EnsureActiveDetailTabBound();
 
         RenderChart();
         RenderHeatmap();
@@ -1158,6 +1353,89 @@ public partial class TokenUsageWindow : Window
             "Workspaces" => "Поиск рабочей папки или пути… (Ctrl+F)",
             _ => "Поиск диалога, папки, модели… (Ctrl+F)",
         };
+
+        if (isInitialLoading && skeletonPulseBrush is not null)
+        {
+            if (isModels && !modelsSkeletonBuilt)
+            {
+                InitModelsSkeleton();
+                modelsSkeletonBuilt = true;
+            }
+            else if (isWorkspaces && !workspacesSkeletonBuilt)
+            {
+                InitWorkspacesSkeleton();
+                workspacesSkeletonBuilt = true;
+            }
+        }
+
+        EnsureActiveDetailTabBound();
+    }
+
+    private void EnsureActiveDetailTabBound()
+    {
+        if (currentSnapshot is null)
+            return;
+
+        if (activeDetailTab == "Models")
+        {
+            if (modelsTabDirty)
+                BindModelsTable(currentSnapshot);
+        }
+        else if (activeDetailTab == "Workspaces")
+        {
+            if (workspacesTabDirty)
+                BindWorkspacesTable(currentSnapshot);
+        }
+        else
+        {
+            if (sessionsTabDirty)
+                BindSessionsTable(currentSnapshot);
+        }
+    }
+
+    private void UpdateDetailTabHeaders(TokenDashboardSnapshot snap)
+    {
+        int sessCount = snap.Sessions.Count;
+        SessionsTabRadio.Content = snap.TotalSessionsBeforeSearch != sessCount
+            ? $"Сессии ({sessCount}/{snap.TotalSessionsBeforeSearch})"
+            : $"Сессии ({sessCount})";
+
+        string q = SearchBox.Text?.Trim() ?? string.Empty;
+        int modelTotal = snap.Models.Count;
+        int modelCount = string.IsNullOrEmpty(q) ? modelTotal : snap.Models.Count(m => MatchesModelSearch(m, q));
+        ModelsTabRadio.Content = modelCount != modelTotal
+            ? $"Модели ({modelCount}/{modelTotal})"
+            : $"Модели ({modelCount})";
+
+        int wsTotal = snap.Workspaces.Count;
+        int wsCount = string.IsNullOrEmpty(q) ? wsTotal : snap.Workspaces.Count(w => MatchesWorkspaceSearch(w, q));
+        WorkspacesTabRadio.Content = wsCount != wsTotal
+            ? $"Папки ({wsCount}/{wsTotal})"
+            : $"Папки ({wsCount})";
+    }
+
+    private bool CachedDirectoryExists(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+        if (directoryExistsCache.TryGetValue(path, out bool exists))
+            return exists;
+        exists = Directory.Exists(path);
+        directoryExistsCache[path] = exists;
+        return exists;
+    }
+
+    private static bool MatchesModelSearch(ModelUsageRow m, string q) =>
+        m.ModelDisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+        m.ProviderName.Contains(q, StringComparison.OrdinalIgnoreCase);
+
+    private static bool MatchesWorkspaceSearch(WorkspaceUsageRow w, string q)
+    {
+        var (displayName, isWt) = TokenUsageAggregator.FormatWorkspaceDisplay(w.Name, w.FullPath);
+        return w.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || displayName.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || w.FullPath.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || (isWt && "worktree".Contains(q, StringComparison.OrdinalIgnoreCase));
     }
 
     #endregion
@@ -1237,12 +1515,11 @@ public partial class TokenUsageWindow : Window
             ["Share"] = "Доля",
         });
 
+        modelsTabDirty = false;
         string q = SearchBox.Text?.Trim() ?? string.Empty;
         IEnumerable<ModelUsageRow> filtered = string.IsNullOrEmpty(q)
             ? snap.Models
-            : snap.Models.Where(m =>
-                m.ModelDisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                m.ProviderName.Contains(q, StringComparison.OrdinalIgnoreCase));
+            : snap.Models.Where(m => MatchesModelSearch(m, q));
 
         IEnumerable<ModelUsageRow> sorted = modelsSortCol switch
         {
@@ -1381,17 +1658,11 @@ public partial class TokenUsageWindow : Window
             ["Share"] = "Доля",
         });
 
+        workspacesTabDirty = false;
         string q = SearchBox.Text?.Trim() ?? string.Empty;
         IEnumerable<WorkspaceUsageRow> filtered = string.IsNullOrEmpty(q)
             ? snap.Workspaces
-            : snap.Workspaces.Where(w =>
-            {
-                var (displayName, isWt) = TokenUsageAggregator.FormatWorkspaceDisplay(w.Name, w.FullPath);
-                return w.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    || displayName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    || w.FullPath.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    || (isWt && "worktree".Contains(q, StringComparison.OrdinalIgnoreCase));
-            });
+            : snap.Workspaces.Where(w => MatchesWorkspaceSearch(w, q));
 
         IEnumerable<WorkspaceUsageRow> sorted = workspacesSortCol switch
         {
@@ -1428,7 +1699,7 @@ public partial class TokenUsageWindow : Window
             var (displayName, isWorktree) = TokenUsageAggregator.FormatWorkspaceDisplay(w.Name, w.FullPath);
             string rawPath = w.FullPath ?? string.Empty;
             string fullPathDisplay = string.IsNullOrWhiteSpace(rawPath) ? "—" : rawPath;
-            bool folderExists = !string.IsNullOrWhiteSpace(rawPath) && Directory.Exists(rawPath);
+            bool folderExists = CachedDirectoryExists(rawPath);
             bool hasCacheDenom = (w.InputTokens + w.CacheTokens) > 0;
 
             return new WorkspaceRowVM(
@@ -1513,6 +1784,7 @@ public partial class TokenUsageWindow : Window
 
     private void BindSessionsTable(TokenDashboardSnapshot snap)
     {
+        sessionsTabDirty = false;
         UpdateSortHeaderButtons(SessionsTabContent, sessionsSortCol, sessionsSortDesc, new Dictionary<string, string>
         {
             ["Title"] = "Диалог",
@@ -1560,90 +1832,113 @@ public partial class TokenUsageWindow : Window
         {
             bool hasTokens = s.TurnCount > 0;
             bool isExpanded = string.Equals(expandedSessionId, s.ConversationId, StringComparison.OrdinalIgnoreCase);
-
             var wsDisplay = string.IsNullOrWhiteSpace(s.WorkspaceName) ? "—" : s.WorkspaceName;
-            bool hasPath = !string.IsNullOrWhiteSpace(s.WorkspacePath);
-            bool folderExists = hasPath && Directory.Exists(s.WorkspacePath);
-
             bool hasSpeed = s.TokensPerSecond > 0;
-            var metaParts = new List<string>
-            {
-                $"Шагов: {s.StepCount}",
-                $"Кэш-хит: {TokenPricing.FormatPercent(s.CacheHitPercent)}",
-            };
-            if (hasSpeed)
-            {
-                metaParts.Add($"Стриминг: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
-                metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
-            }
-            if (s.CreatedAtMs > 0)
-                metaParts.Add($"Создана: {FormatUpdatedAt(s.CreatedAtMs)}");
-            if (!string.IsNullOrWhiteSpace(s.AgentName))
-                metaParts.Add($"Агент: {s.AgentName}");
-            if (!string.IsNullOrWhiteSpace(s.ParentConversationId))
-                metaParts.Add($"Родитель: #{TokenUsageScanner.ShortConversationId(s.ParentConversationId!)}");
-
-            var detailLine2 = hasPath
-                ? $"ID: {s.ConversationId}   ·   Папка: {s.WorkspacePath}"
-                : $"ID: {s.ConversationId}";
-
-            var breakdownVms = s.ModelBreakdowns.Select(mb =>
-            {
-                bool mbHasSpd = mb.TokensPerSecond > 0;
-                return new SessionModelDetailVM(
-                    ModelName: mb.ModelDisplayName,
-                    TurnsText: TokenPricing.FormatGroupedInt(mb.TurnCount),
-                    InputText: TokenPricing.FormatCompactTokens(mb.InputTokens),
-                    ThinkingText: TokenPricing.FormatCompactTokens(mb.ThinkingTokens),
-                    OutputText: TokenPricing.FormatCompactTokens(mb.OutputTokens),
-                    CacheText: TokenPricing.FormatCompactTokens(mb.CacheTokens),
-                    SpeedText: mbHasSpd ? FormatSpeedCompact(mb.TokensPerSecond) : "—",
-                    TotalText: TokenPricing.FormatCompactTokens(mb.TotalTokens),
-                    CostText: TokenPricing.FormatApproxUsd(mb.CostUsd),
-                    ShareText: TokenPricing.FormatPercent(mb.SharePercent));
-            }).ToList();
-
             var children = s.ChildSessions;
             bool hasChildren = children.Count > 0;
-            var childVms = hasChildren
-                ? children.Select(ch =>
+
+            SessionExpandedDetailVM? expandedDetail = null;
+            if (isExpanded)
+            {
+                bool hasPath = !string.IsNullOrWhiteSpace(s.WorkspacePath);
+                bool folderExists = CachedDirectoryExists(s.WorkspacePath);
+
+                var metaParts = new List<string>
                 {
-                    var subParts = new List<string> { $"#{ch.ShortId}" };
-                    if (!string.IsNullOrWhiteSpace(ch.AgentName))
-                        subParts.Add($"агент: {ch.AgentName}");
-                    subParts.Add($"Кэш: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
-                    if (ch.TokensPerSecond > 0)
-                        subParts.Add($"{FormatSpeedCompact(ch.TokensPerSecond)} · TTFT {FormatTtftCompact(ch.AvgTtftSeconds)}");
-                    return new SessionChildDetailVM(
-                        ConversationId: ch.ConversationId,
-                        Title: ch.Title,
-                        Subtitle: string.Join(" · ", subParts),
-                        SurfaceLabel: ch.SurfaceLabel,
-                        DotBrush: GetSurfaceDotBrush(ch.Surface),
-                        ModelLabel: ch.PrimaryModelLabel,
-                        TurnsText: $"{ch.TurnCount} ход.",
-                        TotalText: TokenPricing.FormatCompactTokens(ch.TotalTokens),
-                        CostText: TokenPricing.FormatApproxUsd(ch.CostUsd));
-                }).ToList()
-                : new List<SessionChildDetailVM>();
+                    $"Шагов: {s.StepCount}",
+                    $"Кэш-хит: {TokenPricing.FormatPercent(s.CacheHitPercent)}",
+                };
+                if (hasSpeed)
+                {
+                    metaParts.Add($"Стриминг: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
+                    metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
+                }
+                if (s.CreatedAtMs > 0)
+                    metaParts.Add($"Создана: {FormatUpdatedAt(s.CreatedAtMs)}");
+                if (!string.IsNullOrWhiteSpace(s.AgentName))
+                    metaParts.Add($"Агент: {s.AgentName}");
+                if (!string.IsNullOrWhiteSpace(s.ParentConversationId))
+                    metaParts.Add($"Родитель: #{TokenUsageScanner.ShortConversationId(s.ParentConversationId!)}");
 
-            string childHeader = hasChildren
-                ? $"Вложенные субагенты ({children.Count})   ·   Основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)} ({s.OwnTurnCount} ход., {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
-                : string.Empty;
+                var detailLine2 = hasPath
+                    ? $"ID: {s.ConversationId}   ·   Папка: {s.WorkspacePath}"
+                    : $"ID: {s.ConversationId}";
 
-            bool hasSessionTokens = s.TotalTokens > 0;
-            GridLength mixCache = hasSessionTokens ? new GridLength(Math.Max(0, s.CacheTokens), GridUnitType.Star) : new GridLength(1, GridUnitType.Star);
-            GridLength mixInput = hasSessionTokens ? new GridLength(Math.Max(0, s.InputTokens), GridUnitType.Star) : new GridLength(0);
-            GridLength mixOutput = hasSessionTokens ? new GridLength(Math.Max(0, s.OutputTokens), GridUnitType.Star) : new GridLength(0);
-            GridLength mixThink = hasSessionTokens ? new GridLength(Math.Max(0, s.ThinkingTokens), GridUnitType.Star) : new GridLength(0);
+                var breakdownVms = s.ModelBreakdowns.Select(mb =>
+                {
+                    bool mbHasSpd = mb.TokensPerSecond > 0;
+                    return new SessionModelDetailVM(
+                        ModelName: mb.ModelDisplayName,
+                        TurnsText: TokenPricing.FormatGroupedInt(mb.TurnCount),
+                        InputText: TokenPricing.FormatCompactTokens(mb.InputTokens),
+                        ThinkingText: TokenPricing.FormatCompactTokens(mb.ThinkingTokens),
+                        OutputText: TokenPricing.FormatCompactTokens(mb.OutputTokens),
+                        CacheText: TokenPricing.FormatCompactTokens(mb.CacheTokens),
+                        SpeedText: mbHasSpd ? FormatSpeedCompact(mb.TokensPerSecond) : "—",
+                        TotalText: TokenPricing.FormatCompactTokens(mb.TotalTokens),
+                        CostText: TokenPricing.FormatApproxUsd(mb.CostUsd),
+                        ShareText: TokenPricing.FormatPercent(mb.SharePercent));
+                }).ToList();
+
+                var childVms = hasChildren
+                    ? children.Select(ch =>
+                    {
+                        var subParts = new List<string> { $"#{ch.ShortId}" };
+                        if (!string.IsNullOrWhiteSpace(ch.AgentName))
+                            subParts.Add($"агент: {ch.AgentName}");
+                        subParts.Add($"Кэш: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
+                        if (ch.TokensPerSecond > 0)
+                            subParts.Add($"{FormatSpeedCompact(ch.TokensPerSecond)} · TTFT {FormatTtftCompact(ch.AvgTtftSeconds)}");
+                        return new SessionChildDetailVM(
+                            ConversationId: ch.ConversationId,
+                            Title: ch.Title,
+                            Subtitle: string.Join(" · ", subParts),
+                            SurfaceLabel: ch.SurfaceLabel,
+                            DotBrush: GetSurfaceDotBrush(ch.Surface),
+                            ModelLabel: ch.PrimaryModelLabel,
+                            TurnsText: $"{ch.TurnCount} ход.",
+                            TotalText: TokenPricing.FormatCompactTokens(ch.TotalTokens),
+                            CostText: TokenPricing.FormatApproxUsd(ch.CostUsd));
+                    }).ToList()
+                    : new List<SessionChildDetailVM>();
+
+                string childHeader = hasChildren
+                    ? $"Вложенные субагенты ({children.Count})   ·   Основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)} ({s.OwnTurnCount} ход., {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
+                    : string.Empty;
+
+                bool hasSessionTokens = s.TotalTokens > 0;
+                GridLength mixCache = hasSessionTokens ? new GridLength(Math.Max(0, s.CacheTokens), GridUnitType.Star) : new GridLength(1, GridUnitType.Star);
+                GridLength mixInput = hasSessionTokens ? new GridLength(Math.Max(0, s.InputTokens), GridUnitType.Star) : new GridLength(0);
+                GridLength mixOutput = hasSessionTokens ? new GridLength(Math.Max(0, s.OutputTokens), GridUnitType.Star) : new GridLength(0);
+                GridLength mixThink = hasSessionTokens ? new GridLength(Math.Max(0, s.ThinkingTokens), GridUnitType.Star) : new GridLength(0);
+
+                expandedDetail = new SessionExpandedDetailVM(
+                    ConversationId: s.ConversationId,
+                    WorkspacePath: s.WorkspacePath,
+                    DetailMetaLine1: string.Join("   ·   ", metaParts),
+                    DetailMetaLine2: detailLine2,
+                    MixCacheCol: mixCache,
+                    MixInputCol: mixInput,
+                    MixOutputCol: mixOutput,
+                    MixThinkCol: mixThink,
+                    DetailInputText: $"Входные: {TokenPricing.FormatCompactTokens(s.InputTokens)}",
+                    DetailThinkingText: $"Размышления: {TokenPricing.FormatCompactTokens(s.ThinkingTokens)}",
+                    DetailOutputText: $"Выходные: {TokenPricing.FormatCompactTokens(s.OutputTokens)}",
+                    DetailCacheText: $"Кэш: {TokenPricing.FormatCompactTokens(s.CacheTokens)}",
+                    WorkspaceActionsVisibility: hasPath ? Visibility.Visible : Visibility.Collapsed,
+                    OpenFolderVisibility: folderExists ? Visibility.Visible : Visibility.Collapsed,
+                    ModelBreakdownsHeaderVisibility: breakdownVms.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
+                    ModelBreakdowns: breakdownVms,
+                    ChildrenSectionVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
+                    ChildrenHeaderText: childHeader,
+                    ChildDetails: childVms);
+            }
 
             return new SessionRowVM(
                 ConversationId: s.ConversationId,
-                WorkspacePath: s.WorkspacePath,
                 RowBackground: isExpanded ? SelectedRowBrush : TransparentRowBrush,
                 RowAccentBrush: isExpanded ? RowAccentActiveBrush : TransparentRowBrush,
                 ChevronPath: isExpanded ? ChevronDownGeom : ChevronRightGeom,
-                DetailVisibility: isExpanded ? Visibility.Visible : Visibility.Collapsed,
                 Title: s.Title,
                 Subtitle: $"{wsDisplay} · #{s.ShortId}",
                 ChildBadgeVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
@@ -1671,23 +1966,7 @@ public partial class TokenUsageWindow : Window
                 Cost: TokenPricing.FormatApproxUsd(s.CostUsd),
                 UpdatedText: FormatRelativeUpdatedAt(s.UpdatedAtMs),
                 UpdatedTooltip: FormatUpdatedAt(s.UpdatedAtMs),
-                DetailMetaLine1: string.Join("   ·   ", metaParts),
-                DetailMetaLine2: detailLine2,
-                MixCacheCol: mixCache,
-                MixInputCol: mixInput,
-                MixOutputCol: mixOutput,
-                MixThinkCol: mixThink,
-                DetailInputText: $"Входные: {TokenPricing.FormatCompactTokens(s.InputTokens)}",
-                DetailThinkingText: $"Размышления: {TokenPricing.FormatCompactTokens(s.ThinkingTokens)}",
-                DetailOutputText: $"Выходные: {TokenPricing.FormatCompactTokens(s.OutputTokens)}",
-                DetailCacheText: $"Кэш: {TokenPricing.FormatCompactTokens(s.CacheTokens)}",
-                WorkspaceActionsVisibility: hasPath ? Visibility.Visible : Visibility.Collapsed,
-                OpenFolderVisibility: folderExists ? Visibility.Visible : Visibility.Collapsed,
-                ModelBreakdownsHeaderVisibility: breakdownVms.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
-                ModelBreakdowns: breakdownVms,
-                ChildrenSectionVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
-                ChildrenHeaderText: childHeader,
-                ChildDetails: childVms);
+                ExpandedDetail: expandedDetail);
         }).ToList();
     }
 
@@ -1847,6 +2126,11 @@ public partial class TokenUsageWindow : Window
             double slotW = plotW / pts.Count;
             double barW = Math.Clamp(slotW * 0.64, 3.0, 26.0);
 
+            var cacheGroup = new GeometryGroup();
+            var inputGroup = new GeometryGroup();
+            var outputGroup = new GeometryGroup();
+            var thinkGroup = new GeometryGroup();
+
             for (int i = 0; i < pts.Count; i++)
             {
                 double cx = padLeft + (i + 0.5) * slotW;
@@ -1858,11 +2142,16 @@ public partial class TokenUsageWindow : Window
                     continue;
 
                 double curBottom = baselineY;
-                DrawStackSegment(cx, barW, pts[i].CacheTokens, yCeiling, plotH, ref curBottom, StackCacheBrush);
-                DrawStackSegment(cx, barW, pts[i].InputTokens, yCeiling, plotH, ref curBottom, StackInputBrush);
-                DrawStackSegment(cx, barW, pts[i].OutputTokens, yCeiling, plotH, ref curBottom, StackOutputBrush);
-                DrawStackSegment(cx, barW, pts[i].ThinkingTokens, yCeiling, plotH, ref curBottom, StackThinkBrush);
+                AddStackSegmentGeometry(cacheGroup, cx, barW, pts[i].CacheTokens, yCeiling, plotH, ref curBottom);
+                AddStackSegmentGeometry(inputGroup, cx, barW, pts[i].InputTokens, yCeiling, plotH, ref curBottom);
+                AddStackSegmentGeometry(outputGroup, cx, barW, pts[i].OutputTokens, yCeiling, plotH, ref curBottom);
+                AddStackSegmentGeometry(thinkGroup, cx, barW, pts[i].ThinkingTokens, yCeiling, plotH, ref curBottom);
             }
+
+            AddBatchedGeometryPath(TrendChartCanvas, cacheGroup, StackCacheBrush);
+            AddBatchedGeometryPath(TrendChartCanvas, inputGroup, StackInputBrush);
+            AddBatchedGeometryPath(TrendChartCanvas, outputGroup, StackOutputBrush);
+            AddBatchedGeometryPath(TrendChartCanvas, thinkGroup, StackThinkBrush);
         }
         else
         {
@@ -1958,14 +2247,14 @@ public partial class TokenUsageWindow : Window
         }
     }
 
-    private void DrawStackSegment(
+    private static void AddStackSegmentGeometry(
+        GeometryGroup group,
         double centerX,
         double barWidth,
         long tokens,
         double yCeiling,
         double plotH,
-        ref double curBottomY,
-        Brush fill)
+        ref double curBottomY)
     {
         if (tokens <= 0) return;
         double segH = Math.Max(1.2, (tokens / yCeiling) * plotH);
@@ -1973,18 +2262,23 @@ public partial class TokenUsageWindow : Window
         double actualH = Math.Max(0, curBottomY - topY);
         if (actualH <= 0) return;
 
-        var rect = new Rectangle
-        {
-            Width = barWidth,
-            Height = actualH,
-            Fill = fill,
-            RadiusX = 2,
-            RadiusY = 2,
-        };
-        Canvas.SetLeft(rect, centerX - barWidth / 2);
-        Canvas.SetTop(rect, topY);
-        TrendChartCanvas.Children.Add(rect);
+        group.Children.Add(new RectangleGeometry(
+            new Rect(centerX - barWidth / 2, topY, barWidth, actualH),
+            2.0,
+            2.0));
         curBottomY = topY;
+    }
+
+    private static void AddBatchedGeometryPath(Canvas canvas, GeometryGroup group, Brush fill)
+    {
+        if (group.Children.Count == 0)
+            return;
+        group.Freeze();
+        canvas.Children.Add(new System.Windows.Shapes.Path
+        {
+            Data = group,
+            Fill = fill,
+        });
     }
 
     private void DrawXAxisTick(string text, double centerX, double topY)
@@ -2365,7 +2659,10 @@ public partial class TokenUsageWindow : Window
 
             if (currentSnapshot is not null)
                 UpdateHeatmapSubtitle(GetDisplayHeatmap(currentSnapshot));
-            RenderHeatmap();
+            if (isInitialLoading && currentSnapshot is null)
+                RenderHeatmapSkeleton();
+            else
+                RenderHeatmap();
         }
     }
 
@@ -2377,7 +2674,10 @@ public partial class TokenUsageWindow : Window
         isHeatmapHalfYear = ReferenceEquals(rb, HeatmapHalfYearRadio);
         if (currentSnapshot is not null)
             UpdateHeatmapSubtitle(GetDisplayHeatmap(currentSnapshot));
-        RenderHeatmap();
+        if (isInitialLoading && currentSnapshot is null)
+            RenderHeatmapSkeleton();
+        else
+            RenderHeatmap();
     }
 
     internal static (double CellSize, double Gap, double HostHeight) ComputeHeatmapLayout(double canvasWidth, int totalWeeks)
@@ -2464,43 +2764,57 @@ public partial class TokenUsageWindow : Window
             }
         }
 
+        GeometryGroup? outOfRangeGroup = null;
+        var levelGroups = new GeometryGroup?[5];
+        Rect? selectedRect = null;
+
         foreach (var cell in hm.Cells)
         {
             double x = padLeft + cell.WeekIndex * step;
             double y = topOffset + cell.DayOfWeekIndex * step;
+            var rect = new Rect(x, y, cellSize, cellSize);
+            var geom = new RectangleGeometry(rect, corner, corner);
 
             if (cell.IsOutOfRange)
             {
-                var ghost = new Border
-                {
-                    Width = cellSize,
-                    Height = cellSize,
-                    CornerRadius = new CornerRadius(corner),
-                    Background = Freeze(Color.FromArgb(0x16, 0x1C, 0x23, 0x31)),
-                };
-                Canvas.SetLeft(ghost, x);
-                Canvas.SetTop(ghost, y);
-                HeatmapCanvas.Children.Add(ghost);
+                outOfRangeGroup ??= new GeometryGroup();
+                outOfRangeGroup.Children.Add(geom);
                 continue;
             }
 
             int lvl = Math.Clamp(cell.IntensityLevel, 0, 4);
-            bool isSelected = selectedSpecificDay.HasValue && selectedSpecificDay.Value.Date == cell.DateLocal.Date;
+            var grp = levelGroups[lvl] ??= new GeometryGroup();
+            grp.Children.Add(geom);
 
-            var box = new Border
+            if (selectedSpecificDay.HasValue && selectedSpecificDay.Value.Date == cell.DateLocal.Date)
+                selectedRect = rect;
+
+            heatmapHitRects.Add((rect, cell));
+        }
+
+        if (outOfRangeGroup is not null)
+            AddBatchedGeometryPath(HeatmapCanvas, outOfRangeGroup, HeatmapOutOfRangeBrush);
+
+        for (int lvl = 0; lvl < levelGroups.Length; lvl++)
+        {
+            if (levelGroups[lvl] is { } grp)
+                AddBatchedGeometryPath(HeatmapCanvas, grp, HeatmapFillBrushes[lvl]);
+        }
+
+        if (selectedRect is { } sel)
+        {
+            var selBox = new Border
             {
-                Width = cellSize,
-                Height = cellSize,
+                Width = sel.Width,
+                Height = sel.Height,
                 CornerRadius = new CornerRadius(corner),
-                Background = HeatmapFillBrushes[lvl],
-                BorderBrush = isSelected ? SelectedHeatmapStroke : null,
-                BorderThickness = isSelected ? new Thickness(1.6) : new Thickness(0),
+                BorderBrush = SelectedHeatmapStroke,
+                BorderThickness = new Thickness(1.6),
+                IsHitTestVisible = false,
             };
-            Canvas.SetLeft(box, x);
-            Canvas.SetTop(box, y);
-            HeatmapCanvas.Children.Add(box);
-
-            heatmapHitRects.Add((new Rect(x, y, cellSize, cellSize), cell));
+            Canvas.SetLeft(selBox, sel.X);
+            Canvas.SetTop(selBox, sel.Y);
+            HeatmapCanvas.Children.Add(selBox);
         }
     }
 
@@ -2672,8 +2986,473 @@ public partial class TokenUsageWindow : Window
         RebuildDashboard(resetPages: true);
     }
 
-    private void HeatmapCanvas_SizeChanged(object sender, SizeChangedEventArgs e) =>
-        RenderHeatmap();
+    private void HeatmapCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (isInitialLoading && currentSnapshot is null)
+            RenderHeatmapSkeleton();
+        else
+            RenderHeatmap();
+    }
+
+    #endregion
+
+    #region Skeleton Loading Placeholders
+
+    private void SetInitialLoadingState(bool loading)
+    {
+        isInitialLoading = loading;
+        var realTextVis = loading ? Visibility.Hidden : Visibility.Visible;
+        var realCtrlVis = loading ? Visibility.Collapsed : Visibility.Visible;
+        var skelVis = loading ? Visibility.Visible : Visibility.Collapsed;
+
+        HeroTotalCompactText.Visibility = realTextVis;
+        CardCacheHitValueText.Visibility = realTextVis;
+        KpiSpeedValueText.Visibility = realTextVis;
+        KpiCostText.Visibility = realTextVis;
+        KpiTokensSubText.Visibility = realTextVis;
+        KpiCacheSubText.Visibility = realTextVis;
+        KpiSpeedSubText.Visibility = realTextVis;
+        KpiCacheSavingsText.Visibility = realTextVis;
+
+        KpiValueSkeleton1.Visibility = skelVis;
+        KpiValueSkeleton2.Visibility = skelVis;
+        KpiValueSkeleton3.Visibility = skelVis;
+        KpiValueSkeleton4.Visibility = skelVis;
+        KpiSubSkeleton1.Visibility = skelVis;
+        KpiSubSkeleton2.Visibility = skelVis;
+        KpiSubSkeleton3.Visibility = skelVis;
+        KpiSubSkeleton4.Visibility = skelVis;
+
+        MixBarRealGrid.Visibility = realTextVis;
+        MixBarSkeleton.Visibility = skelVis;
+        MixCacheValuesPanel.Visibility = realTextVis;
+        MixInputValuesPanel.Visibility = realTextVis;
+        MixOutputValuesPanel.Visibility = realTextVis;
+        MixThinkValuesPanel.Visibility = realTextVis;
+        MixLegendSkeleton1.Visibility = skelVis;
+        MixLegendSkeleton2.Visibility = skelVis;
+        MixLegendSkeleton3.Visibility = skelVis;
+        MixLegendSkeleton4.Visibility = skelVis;
+
+        ChartHeadlineValueText.Visibility = realTextVis;
+        ChartHeadlineSkeleton.Visibility = skelVis;
+        ChartSkeletonGrid.Visibility = skelVis;
+
+        HeatmapSubtitleText.Visibility = realTextVis;
+        HeatmapSubtitleSkeleton.Visibility = skelVis;
+
+        SurfacesSkeletonPanel.Visibility = skelVis;
+        SurfacesItemsControl.Visibility = realCtrlVis;
+
+        SessionsSkeletonPanel.Visibility = skelVis;
+        SessionsItemsControl.Visibility = realCtrlVis;
+        ModelsSkeletonPanel.Visibility = skelVis;
+        ModelsItemsControl.Visibility = realCtrlVis;
+        WorkspacesSkeletonPanel.Visibility = skelVis;
+        WorkspacesItemsControl.Visibility = realCtrlVis;
+
+        if (loading)
+        {
+            StartSkeletonAnimation();
+            RenderHeatmapSkeleton();
+        }
+        else
+        {
+            StopSkeletonAnimation();
+        }
+    }
+
+    private void StartSkeletonAnimation()
+    {
+        if (skeletonPulseBrush is null || skeletonPulseBrush.IsFrozen || isSkeletonAnimating)
+            return;
+
+        var anim = new ColorAnimation
+        {
+            From = Color.FromArgb(0x16, 0x94, 0xA3, 0xB8),
+            To = Color.FromArgb(0x32, 0xB0, 0xC0, 0xD8),
+            Duration = TimeSpan.FromMilliseconds(950),
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+        };
+        Timeline.SetDesiredFrameRate(anim, 24);
+        skeletonPulseBrush.BeginAnimation(SolidColorBrush.ColorProperty, anim);
+        isSkeletonAnimating = true;
+    }
+
+    private void StopSkeletonAnimation()
+    {
+        if (skeletonPulseBrush is null || !isSkeletonAnimating)
+            return;
+
+        if (!skeletonPulseBrush.IsFrozen)
+            skeletonPulseBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
+        isSkeletonAnimating = false;
+    }
+
+    private void RenderHeatmapSkeleton()
+    {
+        HeatmapCanvas.Children.Clear();
+        HeatmapOverlayCanvas.Children.Clear();
+        heatmapHitRects.Clear();
+
+        if (skeletonPulseBrush is null)
+            return;
+
+        int totalWeeks = isHeatmapHalfYear ? 26 : 53;
+        double w = HeatmapCanvas.ActualWidth;
+        if (w < 80)
+            w = HeatmapHostGrid.ActualWidth;
+        if (w < 80)
+            return;
+
+        const double padLeft = 22.0;
+        const double padTop = 18.0;
+        var (cellSize, gap, desiredHostHeight) = ComputeHeatmapLayout(w, totalWeeks);
+        if (double.IsNaN(HeatmapHostGrid.Height) || Math.Abs(HeatmapHostGrid.Height - desiredHostHeight) > 0.5)
+            HeatmapHostGrid.Height = desiredHostHeight;
+
+        double step = cellSize + gap;
+        double gridH = 7.0 * cellSize + 6.0 * gap;
+        double topOffset = padTop + Math.Max(0.0, (desiredHostHeight - padTop - 4.0 - gridH) / 2.0);
+        double corner = Math.Clamp(cellSize * 0.22, 1.8, 3.6);
+
+        foreach (int row in new[] { 0, 2, 4 })
+        {
+            var pill = new Border
+            {
+                Width = 14,
+                Height = 8,
+                CornerRadius = new CornerRadius(2.5),
+                Background = skeletonPulseBrush,
+                Opacity = 0.65,
+            };
+            Canvas.SetLeft(pill, 0);
+            Canvas.SetTop(pill, topOffset + row * step + (cellSize - 8) / 2.0);
+            HeatmapCanvas.Children.Add(pill);
+        }
+
+        int monthPillCount = isHeatmapHalfYear ? 6 : 11;
+        int monthStep = Math.Max(1, totalWeeks / monthPillCount);
+        for (int wk = 0; wk < totalWeeks; wk += monthStep)
+        {
+            double x = padLeft + wk * step;
+            if (x + 22 > w)
+                break;
+            var mPill = new Border
+            {
+                Width = 20,
+                Height = 9,
+                CornerRadius = new CornerRadius(3),
+                Background = skeletonPulseBrush,
+                Opacity = 0.65,
+            };
+            Canvas.SetLeft(mPill, x);
+            Canvas.SetTop(mPill, 2);
+            HeatmapCanvas.Children.Add(mPill);
+        }
+
+        var group = new GeometryGroup();
+        for (int wk = 0; wk < totalWeeks; wk++)
+        {
+            double x = padLeft + wk * step;
+            for (int row = 0; row < 7; row++)
+            {
+                double y = topOffset + row * step;
+                group.Children.Add(new RectangleGeometry(new Rect(x, y, cellSize, cellSize), corner, corner));
+            }
+        }
+        group.Freeze();
+
+        HeatmapCanvas.Children.Add(new System.Windows.Shapes.Path
+        {
+            Data = group,
+            Fill = skeletonPulseBrush,
+        });
+    }
+
+    private void InitSkeletonPanels()
+    {
+        if (skeletonPulseBrush is null)
+            return;
+
+        InitSurfacesSkeleton();
+        InitSessionsSkeleton();
+    }
+
+    private void InitSurfacesSkeleton()
+    {
+        SurfacesSkeletonPanel.Children.Clear();
+        double[] labelWidths = { 64, 58, 56, 68 };
+        for (int i = 0; i < labelWidths.Length; i++)
+        {
+            var grid = CreateColumnGrid(
+                new GridLength(108),
+                new GridLength(1, GridUnitType.Star),
+                new GridLength(68),
+                new GridLength(48));
+
+            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(CreateSkeletonPill(7, 7, 3.5, 0.85, HorizontalAlignment.Left, new Thickness(0, 0, 8, 0)));
+            left.Children.Add(CreateSkeletonPill(labelWidths[i], 12, 4, 0.9, HorizontalAlignment.Left));
+            Grid.SetColumn(left, 0);
+            grid.Children.Add(left);
+
+            var bar = CreateSkeletonPill(double.NaN, 4, 2, 0.75, HorizontalAlignment.Stretch, new Thickness(6, 0, 10, 0));
+            Grid.SetColumn(bar, 1);
+            grid.Children.Add(bar);
+
+            var total = CreateSkeletonPill(42, 12, 4, 0.9, HorizontalAlignment.Right);
+            Grid.SetColumn(total, 2);
+            grid.Children.Add(total);
+
+            var share = CreateSkeletonPill(32, 11, 4, 0.72, HorizontalAlignment.Right);
+            Grid.SetColumn(share, 3);
+            grid.Children.Add(share);
+
+            SurfacesSkeletonPanel.Children.Add(CreateSkeletonRowBorder(grid, new Thickness(6, 6, 6, 6)));
+        }
+    }
+
+    private void InitSessionsSkeleton()
+    {
+        SessionsSkeletonPanel.Children.Clear();
+        double[] titleWidths = { 210, 185, 232, 174, 220, 196, 240, 180, 205, 190, 225, 178 };
+        double[] subWidths = { 142, 124, 158, 118, 150, 134, 162, 122, 146, 130, 152, 120 };
+        double[] modelWidths = { 118, 104, 126, 98, 112, 120, 108, 116, 102, 122, 110, 106 };
+
+        for (int i = 0; i < TablePageSize; i++)
+        {
+            var grid = CreateColumnGrid(
+                new GridLength(2.5, GridUnitType.Star),
+                new GridLength(96),
+                new GridLength(1.45, GridUnitType.Star),
+                new GridLength(58),
+                new GridLength(86),
+                new GridLength(72),
+                new GridLength(76),
+                new GridLength(82),
+                new GridLength(102));
+
+            var titleCol = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            var titleTop = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            titleTop.Children.Add(CreateSkeletonPill(8, 8, 2, 0.65, HorizontalAlignment.Left, new Thickness(0, 0, 8, 0)));
+            titleTop.Children.Add(CreateSkeletonPill(titleWidths[i], 13, 4, 0.95, HorizontalAlignment.Left));
+            titleCol.Children.Add(titleTop);
+            titleCol.Children.Add(CreateSkeletonPill(subWidths[i], 10, 3.5, 0.65, HorizontalAlignment.Left, new Thickness(16, 5, 0, 0)));
+            Grid.SetColumn(titleCol, 0);
+            grid.Children.Add(titleCol);
+
+            var surf = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            surf.Children.Add(CreateSkeletonPill(6.5, 6.5, 3.25, 0.85, HorizontalAlignment.Left, new Thickness(0, 0, 6, 0)));
+            surf.Children.Add(CreateSkeletonPill(58, 12, 4, 0.85, HorizontalAlignment.Left));
+            Grid.SetColumn(surf, 1);
+            grid.Children.Add(surf);
+
+            AddGridSkeletonPill(grid, 2, modelWidths[i], 12, 0.85, HorizontalAlignment.Left);
+            AddGridSkeletonPill(grid, 3, 28, 12, 0.78, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 4, 52, 13, 0.95, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 5, 42, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 6, 48, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 7, 48, 12, 0.78, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 8, 46, 12, 0.72, HorizontalAlignment.Right);
+
+            SessionsSkeletonPanel.Children.Add(CreateSkeletonRowBorder(grid, new Thickness(10, 9, 10, 9)));
+        }
+
+        SessionsSkeletonPanel.Children.Add(CreateSkeletonFooter());
+    }
+
+    private void InitModelsSkeleton()
+    {
+        ModelsSkeletonPanel.Children.Clear();
+        double[] nameWidths = { 164, 152, 178, 146, 170, 140, 158, 148 };
+        double[] subWidths = { 112, 106, 118, 98, 110, 102, 114, 96 };
+
+        for (int i = 0; i < 8; i++)
+        {
+            var grid = CreateColumnGrid(
+                new GridLength(2.2, GridUnitType.Star),
+                new GridLength(64),
+                new GridLength(84),
+                new GridLength(86),
+                new GridLength(74),
+                new GridLength(78),
+                new GridLength(70),
+                new GridLength(90),
+                new GridLength(84),
+                new GridLength(114));
+
+            var nameCol = CreateColumnGrid(new GridLength(1, GridUnitType.Auto), new GridLength(1, GridUnitType.Star));
+            nameCol.Margin = new Thickness(0, 0, 10, 0);
+            var icon = CreateSkeletonPill(16, 16, 8, 0.9, HorizontalAlignment.Left, new Thickness(0, 0, 10, 0));
+            Grid.SetColumn(icon, 0);
+            nameCol.Children.Add(icon);
+
+            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            textStack.Children.Add(CreateSkeletonPill(nameWidths[i], 13, 4, 0.95, HorizontalAlignment.Left));
+            textStack.Children.Add(CreateSkeletonPill(subWidths[i], 10.5, 3.5, 0.65, HorizontalAlignment.Left, new Thickness(0, 4, 0, 0)));
+            Grid.SetColumn(textStack, 1);
+            nameCol.Children.Add(textStack);
+            Grid.SetColumn(nameCol, 0);
+            grid.Children.Add(nameCol);
+
+            AddGridSkeletonPill(grid, 1, 34, 12, 0.78, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 2, 48, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 3, 46, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 4, 42, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 5, 48, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 6, 36, 12, 0.78, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 7, 54, 13, 0.95, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 8, 48, 12, 0.78, HorizontalAlignment.Right);
+
+            var shareGrid = CreateColumnGrid(new GridLength(1, GridUnitType.Star), new GridLength(46));
+            shareGrid.Margin = new Thickness(10, 0, 0, 0);
+            shareGrid.VerticalAlignment = VerticalAlignment.Center;
+            var bar = CreateSkeletonPill(double.NaN, 5, 2.5, 0.78, HorizontalAlignment.Stretch, new Thickness(0, 0, 6, 0));
+            Grid.SetColumn(bar, 0);
+            shareGrid.Children.Add(bar);
+            var pct = CreateSkeletonPill(34, 12, 4, 0.78, HorizontalAlignment.Right);
+            Grid.SetColumn(pct, 1);
+            shareGrid.Children.Add(pct);
+            Grid.SetColumn(shareGrid, 9);
+            grid.Children.Add(shareGrid);
+
+            ModelsSkeletonPanel.Children.Add(CreateSkeletonRowBorder(grid, new Thickness(10, 9, 10, 9)));
+        }
+
+        ModelsSkeletonPanel.Children.Add(CreateSkeletonFooter());
+    }
+
+    private void InitWorkspacesSkeleton()
+    {
+        WorkspacesSkeletonPanel.Children.Clear();
+        double[] nameWidths = { 138, 162, 124, 150, 132, 174, 142, 128 };
+        double[] pathWidths = { 210, 245, 190, 228, 198, 252, 218, 194 };
+
+        for (int i = 0; i < 8; i++)
+        {
+            var grid = CreateColumnGrid(
+                new GridLength(2.8, GridUnitType.Star),
+                new GridLength(68),
+                new GridLength(68),
+                new GridLength(94),
+                new GridLength(82),
+                new GridLength(88),
+                new GridLength(122));
+
+            var nameCol = CreateColumnGrid(new GridLength(1, GridUnitType.Auto), new GridLength(1, GridUnitType.Star));
+            nameCol.Margin = new Thickness(0, 0, 10, 0);
+            var folderIcon = CreateSkeletonPill(15, 13, 3, 0.8, HorizontalAlignment.Left, new Thickness(0, 0, 10, 0));
+            Grid.SetColumn(folderIcon, 0);
+            nameCol.Children.Add(folderIcon);
+
+            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            textStack.Children.Add(CreateSkeletonPill(nameWidths[i], 13, 4, 0.95, HorizontalAlignment.Left));
+            textStack.Children.Add(CreateSkeletonPill(pathWidths[i], 10.5, 3.5, 0.65, HorizontalAlignment.Left, new Thickness(0, 4, 0, 0)));
+            Grid.SetColumn(textStack, 1);
+            nameCol.Children.Add(textStack);
+            Grid.SetColumn(nameCol, 0);
+            grid.Children.Add(nameCol);
+
+            AddGridSkeletonPill(grid, 1, 28, 12, 0.78, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 2, 36, 12, 0.78, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 3, 54, 13, 0.95, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 4, 42, 12, 0.85, HorizontalAlignment.Right);
+            AddGridSkeletonPill(grid, 5, 48, 12, 0.78, HorizontalAlignment.Right);
+
+            var shareGrid = CreateColumnGrid(new GridLength(1, GridUnitType.Star), new GridLength(46));
+            shareGrid.Margin = new Thickness(10, 0, 0, 0);
+            shareGrid.VerticalAlignment = VerticalAlignment.Center;
+            var bar = CreateSkeletonPill(double.NaN, 5, 2.5, 0.78, HorizontalAlignment.Stretch, new Thickness(0, 0, 6, 0));
+            Grid.SetColumn(bar, 0);
+            shareGrid.Children.Add(bar);
+            var pct = CreateSkeletonPill(34, 12, 4, 0.78, HorizontalAlignment.Right);
+            Grid.SetColumn(pct, 1);
+            shareGrid.Children.Add(pct);
+            Grid.SetColumn(shareGrid, 6);
+            grid.Children.Add(shareGrid);
+
+            WorkspacesSkeletonPanel.Children.Add(CreateSkeletonRowBorder(grid, new Thickness(10, 9, 10, 9)));
+        }
+
+        WorkspacesSkeletonPanel.Children.Add(CreateSkeletonFooter());
+    }
+
+    private static Grid CreateColumnGrid(params GridLength[] widths)
+    {
+        var grid = new Grid();
+        foreach (var w in widths)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = w });
+        return grid;
+    }
+
+    private Border CreateSkeletonPill(
+        double width,
+        double height,
+        double radius,
+        double opacity,
+        HorizontalAlignment hAlign,
+        Thickness margin = default)
+    {
+        var pill = new Border
+        {
+            Height = height,
+            CornerRadius = new CornerRadius(radius),
+            Background = skeletonPulseBrush,
+            Opacity = opacity,
+            HorizontalAlignment = hAlign,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = margin,
+        };
+        if (!double.IsNaN(width))
+            pill.Width = width;
+        return pill;
+    }
+
+    private void AddGridSkeletonPill(
+        Grid grid,
+        int column,
+        double width,
+        double height,
+        double opacity,
+        HorizontalAlignment hAlign)
+    {
+        var pill = CreateSkeletonPill(width, height, 4, opacity, hAlign);
+        Grid.SetColumn(pill, column);
+        grid.Children.Add(pill);
+    }
+
+    private static Border CreateSkeletonRowBorder(UIElement child, Thickness padding) =>
+        new()
+        {
+            BorderBrush = SkeletonDividerBrush,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            CornerRadius = new CornerRadius(6),
+            Padding = padding,
+            Child = child,
+        };
+
+    private DockPanel CreateSkeletonFooter()
+    {
+        var footer = new DockPanel { Margin = new Thickness(4, 10, 4, 0), Height = 26 };
+        var left = CreateSkeletonPill(88, 12, 4, 0.7, HorizontalAlignment.Left);
+        DockPanel.SetDock(left, Dock.Left);
+        footer.Children.Add(left);
+
+        var right = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        right.Children.Add(CreateSkeletonPill(28, 24, 6, 0.65, HorizontalAlignment.Center));
+        right.Children.Add(CreateSkeletonPill(36, 12, 4, 0.72, HorizontalAlignment.Center, new Thickness(10, 0, 10, 0)));
+        right.Children.Add(CreateSkeletonPill(28, 24, 6, 0.65, HorizontalAlignment.Center));
+        footer.Children.Add(right);
+        return footer;
+    }
 
     #endregion
 

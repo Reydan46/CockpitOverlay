@@ -22,28 +22,44 @@ public static class TokenPricing
     private static readonly ModelRate ClaudeHaikuRate = new(1.00, 5.00, 0.10, 1.25);
     private static readonly ModelRate OpenAiDefaultRate = new(2.50, 10.00, 1.25, 2.50);
     private static readonly ModelRate OpenAiMiniRate = new(0.15, 0.60, 0.075, 0.15);
+    private static readonly NumberFormatInfo SpaceGroupNumberFormat = CreateSpaceGroupNumberFormat();
+
+    private static NumberFormatInfo CreateSpaceGroupNumberFormat()
+    {
+        var nfi = (NumberFormatInfo)CultureInfo.InvariantCulture.NumberFormat.Clone();
+        nfi.NumberGroupSeparator = " ";
+        return NumberFormatInfo.ReadOnly(nfi);
+    }
+
+    private static bool ContainsIgnoreCase(string? a, string? b, string needle) =>
+        (a is not null && a.Contains(needle, StringComparison.OrdinalIgnoreCase)) ||
+        (b is not null && b.Contains(needle, StringComparison.OrdinalIgnoreCase));
 
     public static ModelRate GetRate(string? modelDisplayName, string? providerName = null)
     {
-        var probe = $"{modelDisplayName} {providerName}".ToLowerInvariant();
-
-        if (probe.Contains("claude") || probe.Contains("anthropic"))
+        if (ContainsIgnoreCase(modelDisplayName, providerName, "claude")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "anthropic"))
         {
-            if (probe.Contains("opus"))
+            if (ContainsIgnoreCase(modelDisplayName, providerName, "opus"))
                 return ClaudeOpusRate;
-            if (probe.Contains("haiku"))
+            if (ContainsIgnoreCase(modelDisplayName, providerName, "haiku"))
                 return ClaudeHaikuRate;
             return ClaudeSonnetRate;
         }
 
-        if (probe.Contains("gpt") || probe.Contains("openai") || probe.Contains("o1") || probe.Contains("o3"))
+        if (ContainsIgnoreCase(modelDisplayName, providerName, "gpt")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "openai")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o1")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o3"))
         {
-            if (probe.Contains("mini") || probe.Contains("nano"))
+            if (ContainsIgnoreCase(modelDisplayName, providerName, "mini")
+                || ContainsIgnoreCase(modelDisplayName, providerName, "nano"))
                 return OpenAiMiniRate;
             return OpenAiDefaultRate;
         }
 
-        if (probe.Contains("gemini") && probe.Contains("pro"))
+        if (ContainsIgnoreCase(modelDisplayName, providerName, "gemini")
+            && ContainsIgnoreCase(modelDisplayName, providerName, "pro"))
             return GeminiProRate;
 
         return GeminiDefaultRate;
@@ -55,12 +71,14 @@ public static class TokenPricing
 
     public static long GetContextWindowTokens(string? modelDisplayName, string? providerName = null)
     {
-        var probe = $"{modelDisplayName} {providerName}".ToLowerInvariant();
-
-        if (probe.Contains("claude") || probe.Contains("anthropic"))
+        if (ContainsIgnoreCase(modelDisplayName, providerName, "claude")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "anthropic"))
             return ClaudeContextWindowTokens;
 
-        if (probe.Contains("gpt") || probe.Contains("openai") || probe.Contains("o1") || probe.Contains("o3"))
+        if (ContainsIgnoreCase(modelDisplayName, providerName, "gpt")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "openai")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o1")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o3"))
             return OpenAiContextWindowTokens;
 
         return GeminiContextWindowTokens;
@@ -97,6 +115,27 @@ public static class TokenPricing
         return cacheReadTokens * deltaPerMillion / 1_000_000.0;
     }
 
+    public static (double CostUsd, double CacheSavingsUsd) EstimateCostAndSavingsUsd(
+        string? modelDisplayName,
+        string? providerName,
+        long inputTokens,
+        long thinkingTokens,
+        long outputTokens,
+        long cacheReadTokens,
+        long cacheWriteTokens = 0)
+    {
+        var rate = GetRate(modelDisplayName, providerName);
+        double cost =
+            inputTokens * rate.InputPerMillion +
+            (thinkingTokens + outputTokens) * rate.OutputPerMillion +
+            cacheReadTokens * rate.CacheReadPerMillion +
+            cacheWriteTokens * rate.CacheWritePerMillion;
+        double savings = cacheReadTokens > 0
+            ? cacheReadTokens * Math.Max(0.0, rate.InputPerMillion - rate.CacheReadPerMillion) / 1_000_000.0
+            : 0.0;
+        return (cost / 1_000_000.0, savings);
+    }
+
     public static string FormatCompactTokens(long value)
     {
         if (value <= 0) return "0";
@@ -119,9 +158,7 @@ public static class TokenPricing
     public static string FormatGroupedInt(long value)
     {
         if (value == 0) return "0";
-        var nfi = (NumberFormatInfo)CultureInfo.InvariantCulture.NumberFormat.Clone();
-        nfi.NumberGroupSeparator = " ";
-        return value.ToString("N0", nfi);
+        return value.ToString("N0", SpaceGroupNumberFormat);
     }
 
     public static string FormatApproxUsd(double usd)
