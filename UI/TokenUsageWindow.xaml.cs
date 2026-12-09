@@ -205,11 +205,13 @@ public partial class TokenUsageWindow : Window
     internal const double SmoothScrollStopEpsilon = 0.35;
 
     private double smoothTargetOffset;
+    private double smoothCurrentOffset;
+    private double pendingSmoothOffset;
+    private bool hasPendingSmoothOffset;
     private bool isSmoothScrolling;
     private readonly Stopwatch smoothClock = new();
     private double lastFrameSeconds;
     private TimeSpan lastSmoothRenderingTime = TimeSpan.MinValue;
-    private bool isApplyingSmoothScrollOffset;
     private bool highResTimerActive;
 
     // Sort & Pagination states
@@ -271,6 +273,10 @@ public partial class TokenUsageWindow : Window
     internal double SurfacesCardActualHeight => SurfacesCardBorder.ActualHeight;
     internal double DetailCardActualHeight => DetailCardBorder.ActualHeight;
     internal bool IsCloakedForInitialRender => isCloakedForInitialRender;
+    internal bool IsSmoothScrolling => isSmoothScrolling;
+    internal double CurrentVerticalOffset => MainScroller.VerticalOffset;
+    internal double ScrollableHeight => MainScroller.ScrollableHeight;
+    internal void ScrollExternallyForTest(double offset) => MainScroller.ScrollToVerticalOffset(offset);
 
     public sealed record ComboChoice<T>(T Value, string Label)
     {
@@ -842,6 +848,9 @@ public partial class TokenUsageWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (isSmoothScrolling && e.Key is Key.PageUp or Key.PageDown or Key.Home or Key.End or Key.Up or Key.Down)
+            StopSmoothScroll();
+
         if (e.Key == Key.F5)
         {
             _ = RunScanAsync(forceRescan: false);
@@ -980,28 +989,27 @@ public partial class TokenUsageWindow : Window
         return (next, false);
     }
 
-    internal static bool ShouldCancelSmoothScrollOnExternalChange(
+    internal static bool ShouldCancelSmoothScrollOnScrollChanged(
         bool smoothScrollingActive,
-        bool applyingSmoothOffset,
-        double verticalChange) =>
-        smoothScrollingActive && !applyingSmoothOffset && Math.Abs(verticalChange) > 0.001;
-
-    private void MainScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        bool hasPendingSmoothOffset,
+        double expectedSmoothOffset,
+        double actualVerticalOffset,
+        double verticalChange)
     {
-        if (Keyboard.Modifiers != ModifierKeys.None)
-            return;
+        if (!smoothScrollingActive || Math.Abs(verticalChange) <= 0.001)
+            return false;
 
-        if (SurfaceCombo.IsDropDownOpen || ModelCombo.IsDropDownOpen ||
-            WorkspaceCombo.IsDropDownOpen || MetricCombo.IsDropDownOpen || MoreMenuPopup.IsOpen)
-        {
-            return;
-        }
+        if (hasPendingSmoothOffset && Math.Abs(actualVerticalOffset - expectedSmoothOffset) <= 0.75)
+            return false;
 
-        e.Handled = true;
+        return true;
+    }
 
-        double currentOffset = MainScroller.VerticalOffset;
+    internal void HandleWheelScrollDelta(int wheelDelta)
+    {
+        double currentOffset = isSmoothScrolling ? smoothCurrentOffset : MainScroller.VerticalOffset;
         double maxOffset = Math.Max(0, MainScroller.ScrollableHeight);
-        double nextTarget = ComputeSmoothScrollTarget(currentOffset, smoothTargetOffset, isSmoothScrolling, e.Delta, maxOffset);
+        double nextTarget = ComputeSmoothScrollTarget(currentOffset, smoothTargetOffset, isSmoothScrolling, wheelDelta, maxOffset);
 
         if (Math.Abs(nextTarget - currentOffset) <= SmoothScrollStopEpsilon)
         {
@@ -1019,6 +1027,9 @@ public partial class TokenUsageWindow : Window
 
         if (!isSmoothScrolling)
         {
+            smoothCurrentOffset = currentOffset;
+            pendingSmoothOffset = currentOffset;
+            hasPendingSmoothOffset = false;
             isSmoothScrolling = true;
             smoothClock.Restart();
             lastFrameSeconds = 0;
@@ -1026,6 +1037,41 @@ public partial class TokenUsageWindow : Window
             highResTimerActive = Win32.TryBeginHighResolutionTimer(1);
             CompositionTarget.Rendering += OnSmoothScrollFrame;
         }
+    }
+
+    private void MainScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.None)
+            return;
+
+        if (SurfaceCombo.IsDropDownOpen || ModelCombo.IsDropDownOpen ||
+            WorkspaceCombo.IsDropDownOpen || MetricCombo.IsDropDownOpen || MoreMenuPopup.IsOpen)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        HandleWheelScrollDelta(e.Delta);
+    }
+
+    internal void ApplySmoothScrollStep(double dtSeconds)
+    {
+        if (!isSmoothScrolling)
+            return;
+
+        var (nextOffset, finished) = ComputeSmoothScrollStep(
+            smoothCurrentOffset,
+            smoothTargetOffset,
+            MainScroller.ScrollableHeight,
+            dtSeconds);
+
+        smoothCurrentOffset = nextOffset;
+        pendingSmoothOffset = nextOffset;
+        hasPendingSmoothOffset = true;
+        MainScroller.ScrollToVerticalOffset(nextOffset);
+
+        if (finished)
+            StopSmoothScroll();
     }
 
     private void OnSmoothScrollFrame(object? sender, EventArgs e)
@@ -1041,30 +1087,48 @@ public partial class TokenUsageWindow : Window
         double dt = nowSec - lastFrameSeconds;
         lastFrameSeconds = nowSec;
 
-        var (nextOffset, finished) = ComputeSmoothScrollStep(
-            MainScroller.VerticalOffset,
-            smoothTargetOffset,
-            MainScroller.ScrollableHeight,
-            dt);
+        ApplySmoothScrollStep(dt);
+    }
 
-        isApplyingSmoothScrollOffset = true;
-        try
-        {
-            MainScroller.ScrollToVerticalOffset(nextOffset);
-        }
-        finally
-        {
-            isApplyingSmoothScrollOffset = false;
-        }
-
-        if (finished)
+    private void MainScroller_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (isSmoothScrolling && IsInsideScrollBar(e.OriginalSource as DependencyObject))
             StopSmoothScroll();
+    }
+
+    private static bool IsInsideScrollBar(DependencyObject? source)
+    {
+        var current = source;
+        while (current is not null)
+        {
+            if (current is System.Windows.Controls.Primitives.ScrollBar or System.Windows.Controls.Primitives.Thumb)
+                return true;
+
+            current = current is Visual visual
+                ? VisualTreeHelper.GetParent(visual)
+                : LogicalTreeHelper.GetParent(current);
+        }
+
+        return false;
     }
 
     private void MainScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (ShouldCancelSmoothScrollOnExternalChange(isSmoothScrolling, isApplyingSmoothScrollOffset, e.VerticalChange))
+        if (!isSmoothScrolling || Math.Abs(e.VerticalChange) <= 0.001)
+            return;
+
+        if (ShouldCancelSmoothScrollOnScrollChanged(
+                isSmoothScrolling,
+                hasPendingSmoothOffset,
+                pendingSmoothOffset,
+                e.VerticalOffset,
+                e.VerticalChange))
+        {
             StopSmoothScroll();
+            return;
+        }
+
+        hasPendingSmoothOffset = false;
     }
 
     private void StopSmoothScroll()
@@ -1074,6 +1138,7 @@ public partial class TokenUsageWindow : Window
             CompositionTarget.Rendering -= OnSmoothScrollFrame;
             smoothClock.Stop();
             lastSmoothRenderingTime = TimeSpan.MinValue;
+            hasPendingSmoothOffset = false;
             isSmoothScrolling = false;
         }
 

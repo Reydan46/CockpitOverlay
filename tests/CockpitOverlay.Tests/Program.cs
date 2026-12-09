@@ -3733,10 +3733,98 @@ internal static class Program
         Assert(sim144.TotalSeconds >= 0.25 && sim144.TotalSeconds <= 0.45, $"Длительность плавного скролла на 144 Hz должна укладываться в 0.25..0.45 с, получено {sim144.TotalSeconds:F3} с за {sim144.Frames} кадров");
         Assert(sim144.Frames > sim60.Frames * 2, $"На 144 Hz должно быть пропорционально больше кадров анимации: 144Hz={sim144.Frames}, 60Hz={sim60.Frames}");
 
-        Assert(TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(true, false, 24.0), "Внешний сдвиг ползунком или клавишами должен останавливать инерционный скролл");
-        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(true, true, 24.0), "Собственный шаг ScrollToVerticalOffset не должен сбрасывать скролл");
-        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(true, false, 0.0), "Изменение без вертикального сдвига не должно сбрасывать скролл");
-        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(false, false, 24.0), "Неактивный скролл нечего сбрасывать");
+        Assert(TokenUsageWindow.ShouldCancelSmoothScrollOnScrollChanged(true, false, 12.0, 40.0, 28.0), "Внешний сдвиг без ожидаемого шага должен останавливать инерционный скролл");
+        Assert(TokenUsageWindow.ShouldCancelSmoothScrollOnScrollChanged(true, true, 12.0, 200.0, 188.0), "Внешний сдвиг в другое место во время ожидаемого шага должен останавливать скролл");
+        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnScrollChanged(true, true, 12.0, 12.0, 12.0), "Отложенный ScrollChanged от собственного шага не должен сбрасывать скролл");
+        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnScrollChanged(true, false, 12.0, 12.0, 0.0), "Изменение без вертикального сдвига не должно сбрасывать скролл");
+        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnScrollChanged(false, false, 0.0, 50.0, 50.0), "Неактивный скролл нечего сбрасывать");
+
+        Exception? staError = null;
+        var staThread = new Thread(() =>
+        {
+            TokenUsageWindow? win = null;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                var stubReport = new TokenScanReport(
+                    IdeDataDir: "ide",
+                    CliDataDir: "cli",
+                    IdeDirExists: true,
+                    CliDirExists: false,
+                    DbFilesChecked: 0,
+                    CacheHits: 0,
+                    CacheMisses: 0,
+                    DurationMs: 1,
+                    SyncedAt: DateTimeOffset.UtcNow,
+                    Sessions: Array.Empty<SessionUsageEntry>());
+
+                var providers = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(stubReport),
+                };
+
+                win = new TokenUsageWindow(providers, initialZoom: 1.0)
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Width = 1280,
+                    Height = 640,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+
+                win.Show();
+                win.UpdateLayout();
+
+                Assert(win.ScrollableHeight > 300.0, $"Ожидалась прокручиваемая высота > 300 DIP, получено {win.ScrollableHeight:F1}");
+
+                win.HandleWheelScrollDelta(-120);
+                Assert(win.IsSmoothScrolling, "После HandleWheelScrollDelta скролл должен стать активным");
+
+                win.ApplySmoothScrollStep(1.0 / 144.0);
+                win.UpdateLayout();
+                Assert(win.IsSmoothScrolling, "Отложенный ScrollChanged от первого кадра не должен обрывать плавную прокрутку");
+                Assert(win.CurrentVerticalOffset > 5.0 && win.CurrentVerticalOffset < 30.0, $"Первый шаг 144 Гц должен сдвинуть на 5..30 DIP, получено {win.CurrentVerticalOffset:F2}");
+
+                for (int i = 0; i < 100 && win.IsSmoothScrolling; i++)
+                {
+                    win.ApplySmoothScrollStep(1.0 / 144.0);
+                    win.UpdateLayout();
+                }
+
+                Assert(!win.IsSmoothScrolling, "Плавная прокрутка должна корректно завершиться в пределах 100 кадров");
+                Assert(Math.Abs(win.CurrentVerticalOffset - 114.0) < 1.0, $"После прокрутки на 1 щелчок смещение должно быть ~114 DIP, получено {win.CurrentVerticalOffset:F2}");
+
+                win.HandleWheelScrollDelta(-120);
+                Assert(win.IsSmoothScrolling, "Повторный щелчок должен запускать прокрутку");
+                win.ApplySmoothScrollStep(1.0 / 144.0);
+                win.UpdateLayout();
+                Assert(win.IsSmoothScrolling, "Плавная прокрутка должна продолжаться до внешнего вмешательства");
+
+                win.ScrollExternallyForTest(Math.Min(win.ScrollableHeight, win.CurrentVerticalOffset + 150.0));
+                win.UpdateLayout();
+                Assert(!win.IsSmoothScrolling, "Внешний сдвиг ScrollViewer должен останавливать инерционную прокрутку");
+            }
+            catch (Exception ex)
+            {
+                staError = ex;
+            }
+            finally
+            {
+                try { win?.Close(); } catch { }
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+
+        if (staError is not null)
+            throw new InvalidOperationException($"STA smooth scroll test failed: {staError}", staError);
     }
 
     private static void RunLocalSmoke()

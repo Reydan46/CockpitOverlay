@@ -1126,6 +1126,7 @@
                       Grid.Row="1"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled"
+                      PreviewMouseDown="MainScroller_PreviewMouseDown"
                       PreviewMouseWheel="MainScroller_PreviewMouseWheel"
                       ScrollChanged="MainScroller_ScrollChanged">
             <StackPanel MaxWidth="1480" HorizontalAlignment="Stretch" Margin="20,16,20,24">
