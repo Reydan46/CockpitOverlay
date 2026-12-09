@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -19,69 +20,61 @@ namespace CockpitOverlay.UI;
 
 public partial class TokenUsageWindow : Window
 {
-    private const int TablePageSize = 10;
+    private const int TablePageSize = 12;
 
-    private static readonly SolidColorBrush GoodDotBrush = Freeze(Color.FromRgb(0x4A, 0xDE, 0x80));
-    private static readonly SolidColorBrush WarnDotBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
-    private static readonly SolidColorBrush TextPrimaryBrush = Freeze(Color.FromRgb(0xEC, 0xF0, 0xF6));
-    private static readonly SolidColorBrush TextSubtleBrush = Freeze(Color.FromRgb(0xA6, 0xB0, 0xC3));
-    private static readonly SolidColorBrush TextDimBrush = Freeze(Color.FromRgb(0x78, 0x83, 0x9B));
-    private static readonly SolidColorBrush HighCacheHitBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
+    private static readonly SolidColorBrush GoodBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
+    private static readonly SolidColorBrush WarnBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
+    private static readonly SolidColorBrush TextPrimaryBrush = Freeze(Color.FromRgb(0xEC, 0xEF, 0xF4));
+    private static readonly SolidColorBrush TextSubtleBrush = Freeze(Color.FromRgb(0xB0, 0xBC, 0xD0));
+    private static readonly SolidColorBrush TextDimBrush = Freeze(Color.FromRgb(0x84, 0x92, 0xAA));
     private static readonly SolidColorBrush FastSpeedBrush = Freeze(Color.FromRgb(0x38, 0xBD, 0xF8));
     private static readonly SolidColorBrush SlowSpeedBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
     private static readonly SolidColorBrush AccentTextBrush = Freeze(Color.FromRgb(0x8E, 0xA6, 0xFF));
-    private static readonly SolidColorBrush GridLineBrush = Freeze(Color.FromArgb(0x55, 0x2A, 0x34, 0x48));
-    private static readonly SolidColorBrush AxisLabelBrush = Freeze(Color.FromRgb(0x8A, 0x96, 0xB0));
-    private static readonly SolidColorBrush SelectedRowBrush = Freeze(Color.FromArgb(0x32, 0x6E, 0x8B, 0xFF));
+    private static readonly SolidColorBrush RowAccentActiveBrush = Freeze(Color.FromRgb(0x6E, 0x8B, 0xFF));
+    private static readonly SolidColorBrush GridLineBrush = Freeze(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush AxisLabelBrush = Freeze(Color.FromRgb(0x85, 0x93, 0xAA));
+    private static readonly SolidColorBrush HeatmapLabelBrush = Freeze(Color.FromRgb(0x85, 0x93, 0xAA));
+    private static readonly SolidColorBrush SelectedRowBrush = Freeze(Color.FromArgb(0x22, 0x6E, 0x8B, 0xFF));
     private static readonly SolidColorBrush TransparentRowBrush = Brushes.Transparent;
 
-    // Stacked bar brushes
-    private static readonly SolidColorBrush StackCacheBrush = Freeze(Color.FromRgb(0x4A, 0xDE, 0x80));
+    // Model brand icons
+    private static readonly Geometry GeminiStarGeom = FreezeGeom(
+        "M 12 0 C 12 6.627 6.627 12 0 12 C 6.627 12 12 17.373 12 24 C 12 17.373 17.373 12 24 12 C 17.373 12 12 6.627 12 0 Z");
+    private static readonly Brush GeminiStarBrush = CreateGeminiGradientBrush();
+    private static readonly Geometry ClaudeSparkGeom = FreezeGeom(
+        "M 12 2 L 12 22 M 3.34 7 L 20.66 17 M 20.66 7 L 3.34 17");
+    private static readonly SolidColorBrush ClaudeBrandBrush = Freeze(Color.FromRgb(0xE0, 0x8B, 0x5A));
+    private static readonly Geometry OpenAiHexGeom = FreezeGeom(
+        "M 12 2 L 20.66 7 L 20.66 17 L 12 22 L 3.34 17 L 3.34 7 Z M 12 8 L 15.46 10 L 15.46 14 L 12 16 L 8.54 14 L 8.54 10 Z");
+    private static readonly SolidColorBrush OpenAiBrandBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
+
+    // Token category brushes
+    private static readonly SolidColorBrush StackCacheBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
     private static readonly SolidColorBrush StackInputBrush = Freeze(Color.FromRgb(0x60, 0xA5, 0xFA));
     private static readonly SolidColorBrush StackOutputBrush = Freeze(Color.FromRgb(0xA7, 0x8B, 0xFA));
     private static readonly SolidColorBrush StackThinkBrush = Freeze(Color.FromRgb(0x2D, 0xD4, 0xBF));
 
-    // Heatmap intensity brushes (0..4)
+    // Surface dot brushes
+    private static readonly SolidColorBrush VsCodeDotBrush = Freeze(Color.FromRgb(0x6E, 0x8B, 0xFF));
+    private static readonly SolidColorBrush CliDotBrush = Freeze(Color.FromRgb(0x38, 0xBD, 0xF8));
+    private static readonly SolidColorBrush T3DotBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
+    private static readonly SolidColorBrush SubagentDotBrush = Freeze(Color.FromRgb(0xA7, 0x8B, 0xFA));
+    private static readonly SolidColorBrush SwarmDotBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
+
+    // Heatmap intensity brushes (0..4) — calm minimal palette
     private static readonly SolidColorBrush[] HeatmapFillBrushes =
     {
-        Freeze(Color.FromRgb(0x1C, 0x23, 0x31)),
-        Freeze(Color.FromRgb(0x21, 0x36, 0x5E)),
-        Freeze(Color.FromRgb(0x2E, 0x52, 0x96)),
-        Freeze(Color.FromRgb(0x49, 0x76, 0xD6)),
+        Freeze(Color.FromRgb(0x1A, 0x21, 0x30)),
+        Freeze(Color.FromRgb(0x21, 0x3A, 0x69)),
+        Freeze(Color.FromRgb(0x31, 0x5B, 0xA8)),
+        Freeze(Color.FromRgb(0x4D, 0x7E, 0xE3)),
         Freeze(Color.FromRgb(0x6E, 0x8B, 0xFF)),
-    };
-
-    private static readonly SolidColorBrush[] HeatmapBorderBrushes =
-    {
-        Freeze(Color.FromRgb(0x28, 0x32, 0x45)),
-        Freeze(Color.FromRgb(0x2E, 0x4B, 0x82)),
-        Freeze(Color.FromRgb(0x3F, 0x6C, 0xC2)),
-        Freeze(Color.FromRgb(0x62, 0x8F, 0xF0)),
-        Freeze(Color.FromRgb(0x95, 0xAB, 0xFF)),
     };
 
     private static readonly SolidColorBrush SelectedHeatmapStroke = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
 
-    // Surface badge brushes
-    private static readonly SolidColorBrush VsCodeBg = Freeze(Color.FromArgb(0x28, 0x6E, 0x8B, 0xFF));
-    private static readonly SolidColorBrush VsCodeBorder = Freeze(Color.FromArgb(0x55, 0x6E, 0x8B, 0xFF));
-    private static readonly SolidColorBrush VsCodeFg = Freeze(Color.FromRgb(0x8E, 0xA6, 0xFF));
-
-    private static readonly SolidColorBrush CliBg = Freeze(Color.FromArgb(0x28, 0x38, 0xBD, 0xF8));
-    private static readonly SolidColorBrush CliBorder = Freeze(Color.FromArgb(0x55, 0x38, 0xBD, 0xF8));
-    private static readonly SolidColorBrush CliFg = Freeze(Color.FromRgb(0x56, 0xCC, 0xFC));
-
-    private static readonly SolidColorBrush T3Bg = Freeze(Color.FromArgb(0x28, 0xF5, 0x9E, 0x0B));
-    private static readonly SolidColorBrush T3Border = Freeze(Color.FromArgb(0x55, 0xF5, 0x9E, 0x0B));
-    private static readonly SolidColorBrush T3Fg = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
-
-    private static readonly SolidColorBrush SubagentBg = Freeze(Color.FromArgb(0x28, 0xA7, 0x8B, 0xFA));
-    private static readonly SolidColorBrush SubagentBorder = Freeze(Color.FromArgb(0x55, 0xA7, 0x8B, 0xFA));
-    private static readonly SolidColorBrush SubagentFg = Freeze(Color.FromRgb(0xC0, 0xAA, 0xFF));
-
-    private static readonly SolidColorBrush SwarmBg = Freeze(Color.FromArgb(0x28, 0x34, 0xD3, 0x99));
-    private static readonly SolidColorBrush SwarmBorder = Freeze(Color.FromArgb(0x55, 0x34, 0xD3, 0x99));
-    private static readonly SolidColorBrush SwarmFg = Freeze(Color.FromRgb(0x5E, 0xEA, 0xB5));
+    private static readonly Geometry ChevronRightGeom = FreezeGeom("M 2 1 L 6 4.5 L 2 8");
+    private static readonly Geometry ChevronDownGeom = FreezeGeom("M 1 2.5 L 4.5 6.5 L 8 2.5");
 
     private static readonly string[] RuMonthsShort =
     {
@@ -93,21 +86,30 @@ public partial class TokenUsageWindow : Window
         "Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб",
     };
 
-    private readonly TokenUsageScanner scanner;
-    private readonly Func<string?> getCustomIdeDir;
-    private readonly Func<string?> getCustomCliDir;
+    private readonly IReadOnlyList<ITokenUsageProvider> providers;
+    private readonly Dictionary<TokenProviderKind, TokenScanReport> providerReports = new();
     private double currentZoom = 1.0;
 
     public event Action<double>? ZoomChanged;
 
+    private bool isUiReady;
+    private TokenProviderKind? selectedProvider = TokenProviderKind.Antigravity;
     private TokenScanReport? currentScan;
     private TokenDashboardSnapshot? currentSnapshot;
+
+    private int? selectedPeriodDays = 30;
+    private ChartGranularity selectedGranularity = ChartGranularity.ByDay;
     private ChartMetricKind selectedChartMetric = ChartMetricKind.TotalTokens;
     private bool isStackedChartMode;
+    private bool isHeatmapHalfYear = true;
     private DateTime? selectedSpecificDay;
     private string? expandedSessionId;
+    private string activeDetailTab = "Sessions";
+    private bool isFilterDrawerOpen;
+    private bool wasMoreMenuOpenBeforeClick;
     private bool suppressFilterEvents;
     private bool isScanning;
+    private Task? activeScanTask;
 
     // Smooth inertial scrolling state
     private double smoothTargetOffset;
@@ -115,7 +117,7 @@ public partial class TokenUsageWindow : Window
     private readonly Stopwatch smoothClock = new();
     private double lastFrameSeconds;
 
-    // Sort & Pagination states (10 items per page)
+    // Sort & Pagination states
     private string modelsSortCol = "Total";
     private bool modelsSortDesc = true;
     private int modelsPageIndex;
@@ -123,9 +125,6 @@ public partial class TokenUsageWindow : Window
     private string workspacesSortCol = "Total";
     private bool workspacesSortDesc = true;
     private int workspacesPageIndex;
-
-    private string surfacesSortCol = "Default";
-    private bool surfacesSortDesc = true;
 
     private string sessionsSortCol = "Updated";
     private bool sessionsSortDesc = true;
@@ -135,7 +134,20 @@ public partial class TokenUsageWindow : Window
     private readonly List<Point> chartPixelPoints = new();
     private readonly List<(Rect Bounds, HeatmapDayCell Cell)> heatmapHitRects = new();
 
+    internal TokenProviderKind? SelectedProvider => selectedProvider;
+    internal string ActiveDetailTab => activeDetailTab;
+    internal bool IsFilterBarOpen => isFilterDrawerOpen;
+    internal bool IsHeatmapHalfYear => isHeatmapHalfYear;
+    internal void SetSearchQuery(string query) => SearchBox.Text = query;
+    internal int VisibleModelsRowCount => ModelsItemsControl.Items.Count;
+    internal int VisibleWorkspacesRowCount => WorkspacesItemsControl.Items.Count;
+
     public sealed record ComboChoice<T>(T Value, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    public sealed record MetricChoice(ChartMetricKind Metric, string Label, Brush DotBrush)
     {
         public override string ToString() => Label;
     }
@@ -143,43 +155,52 @@ public partial class TokenUsageWindow : Window
     public sealed record ModelRowVM(
         string RawKey,
         Brush RowBackground,
+        Brush RowAccentBrush,
+        Geometry BrandIconData,
+        Brush? BrandIconFill,
+        Brush? BrandIconStroke,
+        double BrandIconStrokeThickness,
         string Name,
         string Subtitle,
-        string RowTooltip,
         string Turns,
         string Input,
         string GenOut,
+        string CacheHit,
+        Brush CacheHitForeground,
         string Speed,
         Brush SpeedForeground,
+        string Ttft,
         string Total,
         string Cost,
+        double SharePercentValue,
         string ShareText);
 
     public sealed record WorkspaceRowVM(
         string RawKey,
         Brush RowBackground,
+        Brush RowAccentBrush,
         string Name,
         string FullPath,
-        string RowTooltip,
+        string? PathTooltip,
+        Visibility WorktreeBadgeVisibility,
+        Visibility OpenFolderVisibility,
         string Sessions,
         string Turns,
-        string Input,
         string Total,
+        string CacheHit,
+        Brush CacheHitForeground,
         string Cost,
+        double SharePercentValue,
         string ShareText);
 
     public sealed record SurfaceRowVM(
         SessionSurfaceKind RawSurface,
         Brush RowBackground,
+        Brush RowAccentBrush,
+        Brush DotBrush,
         string Label,
-        string RowTooltip,
-        Brush BadgeBackground,
-        Brush BadgeBorder,
-        Brush BadgeForeground,
-        string Sessions,
-        string Turns,
+        double SharePercentValue,
         string Total,
-        string Cost,
         string ShareText);
 
     public sealed record SessionModelDetailVM(
@@ -190,7 +211,6 @@ public partial class TokenUsageWindow : Window
         string OutputText,
         string CacheText,
         string SpeedText,
-        string SpeedTooltip,
         string TotalText,
         string CostText,
         string ShareText);
@@ -199,11 +219,8 @@ public partial class TokenUsageWindow : Window
         string ConversationId,
         string Title,
         string Subtitle,
-        string FullTooltip,
         string SurfaceLabel,
-        Brush BadgeBackground,
-        Brush BadgeBorder,
-        Brush BadgeForeground,
+        Brush DotBrush,
         string ModelLabel,
         string TurnsText,
         string TotalText,
@@ -213,37 +230,41 @@ public partial class TokenUsageWindow : Window
         string ConversationId,
         string WorkspacePath,
         Brush RowBackground,
-        string ExpandChevron,
+        Brush RowAccentBrush,
+        Geometry ChevronPath,
         Visibility DetailVisibility,
         string Title,
         string Subtitle,
         Visibility ChildBadgeVisibility,
         string ChildBadgeText,
-        string ChildBadgeTooltip,
+        string? ChildBadgeTooltip,
         string SurfaceLabel,
-        Brush BadgeBackground,
-        Brush BadgeBorder,
-        Brush BadgeForeground,
+        Brush SurfaceDotBrush,
         string ModelLabel,
         Brush ModelForeground,
-        string ModelTooltip,
+        string? ModelTooltip,
         string Turns,
-        string Input,
-        string Thinking,
-        string Output,
-        string Cache,
+        string Total,
         string CacheHit,
         Brush CacheHitForeground,
         string Speed,
         Brush SpeedForeground,
-        string SpeedTooltip,
-        string Total,
         string Cost,
         string UpdatedText,
+        string? UpdatedTooltip,
         string DetailMetaLine1,
         string DetailMetaLine2,
+        GridLength MixCacheCol,
+        GridLength MixInputCol,
+        GridLength MixOutputCol,
+        GridLength MixThinkCol,
+        string DetailInputText,
+        string DetailThinkingText,
+        string DetailOutputText,
+        string DetailCacheText,
         Visibility WorkspaceActionsVisibility,
         Visibility OpenFolderVisibility,
+        Visibility ModelBreakdownsHeaderVisibility,
         IReadOnlyList<SessionModelDetailVM> ModelBreakdowns,
         Visibility ChildrenSectionVisibility,
         string ChildrenHeaderText,
@@ -254,15 +275,32 @@ public partial class TokenUsageWindow : Window
         Func<string?> getCustomIdeDir,
         Func<string?> getCustomCliDir,
         double initialZoom = 1.0)
+        : this(
+            TokenUsageProviderCatalog.CreateDefaultProviders(scanner, getCustomIdeDir, getCustomCliDir),
+            initialZoom)
     {
-        this.scanner = scanner;
-        this.getCustomIdeDir = getCustomIdeDir;
-        this.getCustomCliDir = getCustomCliDir;
+    }
+
+    public TokenUsageWindow(
+        IReadOnlyList<ITokenUsageProvider> providers,
+        double initialZoom = 1.0)
+    {
+        if (providers is null || providers.Count == 0)
+            throw new ArgumentException("At least one token usage provider is required.", nameof(providers));
+
+        this.providers = providers;
+        selectedProvider = TokenUsageProviderCatalog.CountImplemented(providers) >= 2
+            ? null
+            : providers[0].Descriptor.Kind;
 
         InitializeComponent();
-        Title = $"Antigravity — Расход токенов · CockpitOverlay v{AppVersion.DisplayVersion}";
+        isUiReady = true;
+
         ApplyZoom(initialZoom, notify: false);
-        InitStaticFilterCombos();
+        InitProviderTabs();
+        InitStaticControls();
+        ApplyDetailTabVisibility();
+        UpdateProviderViewState();
         Closed += (_, _) => StopSmoothScroll();
         Loaded += async (_, _) => await RunScanAsync(forceRescan: false);
     }
@@ -272,14 +310,59 @@ public partial class TokenUsageWindow : Window
         base.OnSourceInitialized(e);
         var hwnd = new WindowInteropHelper(this).Handle;
         Win32.EnableDarkTitleBar(hwnd);
+        Win32.SetTitleBarColor(hwnd, 0x0A, 0x0D, 0x12);
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.F5)
+        {
+            _ = RunScanAsync(forceRescan: false);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Escape)
+        {
+            if (MoreMenuPopup.IsOpen)
+            {
+                MoreMenuPopup.IsOpen = false;
+                e.Handled = true;
+                return;
+            }
+            if (isFilterDrawerOpen)
+            {
+                SetFilterDrawerOpen(false);
+                e.Handled = true;
+                return;
+            }
+            if (expandedSessionId is not null && currentSnapshot is not null)
+            {
+                expandedSessionId = null;
+                BindSessionsTable(currentSnapshot);
+                e.Handled = true;
+                return;
+            }
+        }
+
         if ((Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control)
             return;
 
-        if (e.Key is Key.OemPlus or Key.Add)
+        if (e.Key == Key.F)
+        {
+            if (IsActiveProviderAvailable())
+            {
+                SearchBox.Focus();
+                SearchBox.SelectAll();
+            }
+            e.Handled = true;
+        }
+        else if (e.Key == Key.R && (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            _ = RunScanAsync(forceRescan: true);
+            e.Handled = true;
+        }
+        else if (e.Key is Key.OemPlus or Key.Add)
         {
             ApplyZoom(currentZoom + 0.10, notify: true);
             e.Handled = true;
@@ -309,7 +392,7 @@ public partial class TokenUsageWindow : Window
     private void ZoomResetBtn_Click(object sender, RoutedEventArgs e) =>
         ApplyZoom(1.0, notify: true);
 
-    private void ApplyZoom(double zoom, bool notify)
+    internal void ApplyZoom(double zoom, bool notify)
     {
         double clamped = Math.Round(Math.Clamp(zoom, OverlayConfig.MinDashboardZoom, OverlayConfig.MaxDashboardZoom), 2);
         currentZoom = clamped;
@@ -340,8 +423,8 @@ public partial class TokenUsageWindow : Window
         if (Keyboard.Modifiers != ModifierKeys.None)
             return;
 
-        if (PeriodCombo.IsDropDownOpen || GranularityCombo.IsDropDownOpen ||
-            SurfaceCombo.IsDropDownOpen || ModelCombo.IsDropDownOpen || WorkspaceCombo.IsDropDownOpen)
+        if (SurfaceCombo.IsDropDownOpen || ModelCombo.IsDropDownOpen ||
+            WorkspaceCombo.IsDropDownOpen || MetricCombo.IsDropDownOpen || MoreMenuPopup.IsOpen)
         {
             return;
         }
@@ -382,7 +465,6 @@ public partial class TokenUsageWindow : Window
             return;
         }
 
-        // Frame-rate independent exponential smoothing (~150ms ease-out glide on 60/120/144/165Hz)
         double blend = 1.0 - Math.Pow(0.00025, dt);
         MainScroller.ScrollToVerticalOffset(current + diff * blend);
     }
@@ -399,27 +481,104 @@ public partial class TokenUsageWindow : Window
 
     #endregion
 
-    private void InitStaticFilterCombos()
+    #region Initialization & Provider Switching
+
+    private void InitProviderTabs()
+    {
+        ProviderTabsPanel.Children.Clear();
+        var segStyle = (Style)FindResource("SegmentRadioStyle");
+        bool includeAllTab = TokenUsageProviderCatalog.CountImplemented(providers) >= 2;
+
+        if (includeAllTab)
+        {
+            var allRadio = new RadioButton
+            {
+                GroupName = "ProviderGroup",
+                Style = segStyle,
+                Padding = new Thickness(11, 4, 11, 4),
+                Content = "Все",
+                Tag = "ALL",
+                IsChecked = selectedProvider is null,
+            };
+            allRadio.Checked += ProviderTabRadio_Checked;
+            ProviderTabsPanel.Children.Add(allRadio);
+        }
+
+        foreach (var provider in providers)
+        {
+            var desc = provider.Descriptor;
+            bool isComingSoon = desc.Availability != TokenProviderAvailability.Ready;
+            var dotColor = ParseColorOrDefault(desc.AccentHex, Color.FromRgb(0x6E, 0x8B, 0xFF));
+
+            var labelPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            labelPanel.Children.Add(new Ellipse
+            {
+                Width = 6.5,
+                Height = 6.5,
+                Fill = Freeze(dotColor),
+                Opacity = isComingSoon ? 0.65 : 1.0,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            labelPanel.Children.Add(new TextBlock
+            {
+                Text = desc.DisplayName,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            var radio = new RadioButton
+            {
+                GroupName = "ProviderGroup",
+                Style = segStyle,
+                Padding = new Thickness(10, 4, 10, 4),
+                Content = labelPanel,
+                Tag = desc.Kind,
+                IsChecked = selectedProvider == desc.Kind,
+                Opacity = isComingSoon ? 0.72 : 1.0,
+                ToolTip = isComingSoon ? $"{desc.DisplayName} · скоро" : desc.SummaryDescription,
+            };
+            radio.Checked += ProviderTabRadio_Checked;
+            ProviderTabsPanel.Children.Add(radio);
+        }
+
+        ApplyProviderTabVisuals();
+    }
+
+    private void ApplyProviderTabVisuals()
+    {
+        foreach (var child in ProviderTabsPanel.Children)
+        {
+            if (child is not RadioButton rb)
+                continue;
+
+            if (rb.IsChecked == true)
+            {
+                Color accent = Color.FromRgb(0x6E, 0x8B, 0xFF);
+                if (rb.Tag is TokenProviderKind pk)
+                {
+                    var desc = ResolveSelectedProviderImpl(pk)?.Descriptor
+                        ?? TokenUsageProviderCatalog.GetDescriptor(pk);
+                    accent = ParseColorOrDefault(desc.AccentHex, accent);
+                }
+
+                byte bgAlpha = rb.Tag is TokenProviderKind.Codex ? (byte)0x29 : (byte)0x2E;
+                rb.Background = Freeze(Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
+                rb.BorderBrush = Freeze(Color.FromArgb(0x73, accent.R, accent.G, accent.B));
+            }
+            else
+            {
+                rb.ClearValue(BackgroundProperty);
+                rb.ClearValue(BorderBrushProperty);
+            }
+        }
+    }
+
+    private ITokenUsageProvider? ResolveSelectedProviderImpl(TokenProviderKind kind) =>
+        providers.FirstOrDefault(p => p.Descriptor.Kind == kind);
+
+    private void InitStaticControls()
     {
         suppressFilterEvents = true;
-
-        PeriodCombo.ItemsSource = new[]
-        {
-            new ComboChoice<int?>(7, "За 7 дней"),
-            new ComboChoice<int?>(14, "За 14 дней"),
-            new ComboChoice<int?>(30, "За 30 дней"),
-            new ComboChoice<int?>(90, "За 90 дней"),
-            new ComboChoice<int?>(365, "За 365 дней"),
-            new ComboChoice<int?>(null, "За всё время"),
-        };
-        PeriodCombo.SelectedIndex = 2;
-
-        GranularityCombo.ItemsSource = new[]
-        {
-            new ComboChoice<ChartGranularity>(ChartGranularity.ByDay, "По дням"),
-            new ComboChoice<ChartGranularity>(ChartGranularity.ByHour, "По часам"),
-        };
-        GranularityCombo.SelectedIndex = 0;
 
         SurfaceCombo.ItemsSource = new[]
         {
@@ -438,49 +597,261 @@ public partial class TokenUsageWindow : Window
         WorkspaceCombo.ItemsSource = new[] { new ComboChoice<string?>(null, "Все папки") };
         WorkspaceCombo.SelectedIndex = 0;
 
+        MetricCombo.ItemsSource = new[]
+        {
+            new MetricChoice(ChartMetricKind.TotalTokens, "Всего токенов", Freeze(GetMetricColor(ChartMetricKind.TotalTokens))),
+            new MetricChoice(ChartMetricKind.CacheTokens, "Кэш", Freeze(GetMetricColor(ChartMetricKind.CacheTokens))),
+            new MetricChoice(ChartMetricKind.InputTokens, "Входные", Freeze(GetMetricColor(ChartMetricKind.InputTokens))),
+            new MetricChoice(ChartMetricKind.OutputTokens, "Выходные", Freeze(GetMetricColor(ChartMetricKind.OutputTokens))),
+            new MetricChoice(ChartMetricKind.ThinkingTokens, "Размышления", Freeze(GetMetricColor(ChartMetricKind.ThinkingTokens))),
+            new MetricChoice(ChartMetricKind.CostUsd, "Эквив. API $", Freeze(GetMetricColor(ChartMetricKind.CostUsd))),
+            new MetricChoice(ChartMetricKind.TurnCount, "Ходы", Freeze(GetMetricColor(ChartMetricKind.TurnCount))),
+            new MetricChoice(ChartMetricKind.TokensPerSecond, "Скорость (tok/s)", Freeze(GetMetricColor(ChartMetricKind.TokensPerSecond))),
+            new MetricChoice(ChartMetricKind.AvgTtftSeconds, "Средний TTFT", Freeze(GetMetricColor(ChartMetricKind.AvgTtftSeconds))),
+        };
+        MetricCombo.SelectedIndex = 0;
+
         suppressFilterEvents = false;
     }
 
-    public async Task RunScanAsync(bool forceRescan)
+    internal void SelectProvider(TokenProviderKind? kind)
+    {
+        if (selectedProvider == kind)
+            return;
+
+        selectedProvider = kind;
+        foreach (var child in ProviderTabsPanel.Children)
+        {
+            if (child is RadioButton rb)
+            {
+                bool match = kind is null
+                    ? rb.Tag is string s && s == "ALL"
+                    : rb.Tag is TokenProviderKind pk && pk == kind.Value;
+                if (match)
+                {
+                    rb.IsChecked = true;
+                    break;
+                }
+            }
+        }
+        ApplyProviderTabVisuals();
+        UpdateProviderViewState();
+        if (IsActiveProviderAvailable() && currentScan is not null)
+            RebuildDashboard(resetPages: true);
+    }
+
+    internal void SelectDetailTab(string tabTag)
+    {
+        activeDetailTab = tabTag;
+        if (tabTag == "Models" && ModelsTabRadio.IsChecked != true)
+            ModelsTabRadio.IsChecked = true;
+        else if (tabTag == "Workspaces" && WorkspacesTabRadio.IsChecked != true)
+            WorkspacesTabRadio.IsChecked = true;
+        else if (tabTag == "Sessions" && SessionsTabRadio.IsChecked != true)
+            SessionsTabRadio.IsChecked = true;
+
+        ApplyDetailTabVisibility();
+    }
+
+    internal void ToggleFilterBar() =>
+        SetFilterDrawerOpen(!isFilterDrawerOpen);
+
+    private void SetFilterDrawerOpen(bool open)
+    {
+        isFilterDrawerOpen = open;
+        if (FilterDrawerBorder is not null)
+            FilterDrawerBorder.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private ITokenUsageProvider? ResolveSelectedProviderImpl() =>
+        selectedProvider.HasValue
+            ? providers.FirstOrDefault(p => p.Descriptor.Kind == selectedProvider.Value)
+            : null;
+
+    private bool IsActiveProviderAvailable()
+    {
+        if (!selectedProvider.HasValue)
+            return TokenUsageProviderCatalog.CountImplemented(providers) > 0;
+
+        var impl = ResolveSelectedProviderImpl();
+        return impl is { Descriptor.Availability: TokenProviderAvailability.Ready };
+    }
+
+    private void UpdateProviderViewState()
+    {
+        bool available = IsActiveProviderAvailable();
+        if (available)
+        {
+            ProviderComingSoonPanel.Visibility = Visibility.Collapsed;
+            MainScroller.Visibility = Visibility.Visible;
+            FilterToggleBtn.IsEnabled = true;
+            PeriodSegmentedTrack.IsEnabled = true;
+            PeriodSegmentedTrack.Opacity = 1.0;
+            if (FilterDrawerBorder is not null)
+                FilterDrawerBorder.Visibility = isFilterDrawerOpen ? Visibility.Visible : Visibility.Collapsed;
+        }
+        else
+        {
+            var desc = ResolveSelectedProviderImpl()?.Descriptor
+                ?? TokenUsageProviderCatalog.GetDescriptor(selectedProvider ?? TokenProviderKind.Codex);
+            PopulateComingSoonPanel(desc);
+            ProviderComingSoonPanel.Visibility = Visibility.Visible;
+            MainScroller.Visibility = Visibility.Collapsed;
+            FilterToggleBtn.IsEnabled = false;
+            PeriodSegmentedTrack.IsEnabled = false;
+            PeriodSegmentedTrack.Opacity = 0.45;
+            if (FilterDrawerBorder is not null)
+                FilterDrawerBorder.Visibility = Visibility.Collapsed;
+            ActiveFilterChipsPanel.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void PopulateComingSoonPanel(TokenProviderDescriptor desc)
+    {
+        var accent = ParseColorOrDefault(desc.AccentHex, Color.FromRgb(0x34, 0xD3, 0x99));
+        ComingSoonDot.Fill = Freeze(accent);
+        ComingSoonTitleText.Text = desc.DisplayName;
+        ComingSoonDescText.Text = desc.SummaryDescription;
+        ComingSoonSourcePathText.Text = desc.ExpectedDataSourceHint;
+
+        ComingSoonCapabilitiesPanel.Children.Clear();
+        var tags = new List<string> { "Токены и сессии" };
+        if (desc.Capabilities.SupportsCacheMetrics) tags.Add("Кэш и экономия");
+        if (desc.Capabilities.SupportsThinkingTokens) tags.Add("Размышления");
+        if (desc.Capabilities.SupportsSpeedMetrics) tags.Add("Скорость (tok/s)");
+        tags.Add("Эквивалент API $");
+
+        foreach (var tag in tags)
+        {
+            ComingSoonCapabilitiesPanel.Children.Add(new Border
+            {
+                Background = Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)),
+                BorderBrush = Freeze(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(8, 3, 8, 3),
+                Margin = new Thickness(0, 0, 6, 6),
+                Child = new TextBlock
+                {
+                    Text = tag,
+                    FontSize = 11.5,
+                    Foreground = TextSubtleBrush,
+                },
+            });
+        }
+    }
+
+    private void ProviderTabRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || sender is not RadioButton rb)
+            return;
+
+        selectedProvider = rb.Tag is TokenProviderKind pk ? pk : null;
+
+        ApplyProviderTabVisuals();
+        UpdateProviderViewState();
+        if (IsActiveProviderAvailable() && currentScan is not null)
+            RebuildDashboard(resetPages: true);
+    }
+
+    private void BackToAntigravityBtn_Click(object sender, RoutedEventArgs e) =>
+        SelectProvider(TokenProviderKind.Antigravity);
+
+    #endregion
+
+    #region Scanning & Dashboard Aggregation
+
+    public Task RunScanAsync(bool forceRescan)
+    {
+        if (activeScanTask is not null && !activeScanTask.IsCompleted)
+            return activeScanTask;
+
+        activeScanTask = RunScanCoreAsync(forceRescan);
+        return activeScanTask;
+    }
+
+    private async Task RunScanCoreAsync(bool forceRescan)
     {
         if (isScanning) return;
         isScanning = true;
         RefreshBtn.IsEnabled = false;
-        RescanBtn.IsEnabled = false;
+        MenuRefreshBtn.IsEnabled = false;
+        MenuRescanBtn.IsEnabled = false;
+        StoresStatusDot.Fill = WarnBrush;
         ScanStatsText.Text = forceRescan ? "Перескан…" : "Чтение…";
 
         try
         {
-            var ideDir = getCustomIdeDir();
-            var cliDir = getCustomCliDir();
-            var report = await Task.Run(() => scanner.Scan(ideDir, cliDir, forceRescan));
-            currentScan = report;
-            RebuildDashboard(resetPages: false);
+            var readyProviders = providers
+                .Where(p => p.Descriptor.Availability == TokenProviderAvailability.Ready)
+                .ToList();
+
+            var reports = await Task.Run(() =>
+            {
+                var dict = new Dictionary<TokenProviderKind, TokenScanReport>();
+                foreach (var p in readyProviders)
+                    dict[p.Descriptor.Kind] = p.Scan(forceRescan);
+                return dict;
+            });
+
+            providerReports.Clear();
+            foreach (var kv in reports)
+                providerReports[kv.Key] = kv.Value;
+
+            currentScan = MergeReports(reports);
+            if (IsActiveProviderAvailable())
+                RebuildDashboard(resetPages: false);
         }
         finally
         {
             isScanning = false;
             RefreshBtn.IsEnabled = true;
-            RescanBtn.IsEnabled = true;
+            MenuRefreshBtn.IsEnabled = true;
+            MenuRescanBtn.IsEnabled = true;
         }
+    }
+
+    private static TokenScanReport MergeReports(IReadOnlyDictionary<TokenProviderKind, TokenScanReport> reports)
+    {
+        if (reports.TryGetValue(TokenProviderKind.Antigravity, out var agReport) && reports.Count == 1)
+            return agReport;
+
+        var allSessions = reports.Values
+            .SelectMany(r => r.Sessions)
+            .OrderByDescending(s => s.LastModifiedAtMs)
+            .ToList();
+
+        var first = reports.Values.FirstOrDefault();
+        return new TokenScanReport(
+            IdeDataDir: first?.IdeDataDir ?? string.Empty,
+            CliDataDir: first?.CliDataDir ?? string.Empty,
+            IdeDirExists: reports.Values.Any(r => r.IdeDirExists),
+            CliDirExists: reports.Values.Any(r => r.CliDirExists),
+            DbFilesChecked: reports.Values.Sum(r => r.DbFilesChecked),
+            CacheHits: reports.Values.Sum(r => r.CacheHits),
+            CacheMisses: reports.Values.Sum(r => r.CacheMisses),
+            DurationMs: reports.Values.Sum(r => r.DurationMs),
+            SyncedAt: reports.Count > 0 ? reports.Values.Max(r => r.SyncedAt) : DateTimeOffset.Now,
+            Sessions: allSessions,
+            T3DataDirs: first?.T3DataDirs,
+            T3DirExists: reports.Values.Any(r => r.T3DirExists));
     }
 
     private TokenDashboardFilter CaptureCurrentFilter()
     {
-        int? periodDays = (PeriodCombo.SelectedItem as ComboChoice<int?>)?.Value;
-        var granularity = (GranularityCombo.SelectedItem as ComboChoice<ChartGranularity>)?.Value ?? ChartGranularity.ByDay;
         var surface = (SurfaceCombo.SelectedItem as ComboChoice<SessionSurfaceKind?>)?.Value;
         var model = (ModelCombo.SelectedItem as ComboChoice<string?>)?.Value;
         var workspace = (WorkspaceCombo.SelectedItem as ComboChoice<string?>)?.Value;
         bool hideEmpty = HideEmptyCheck.IsChecked == true;
-        bool groupSubagents = GroupSubagentsCheck?.IsChecked != false;
+        bool groupSubagents = GroupSubagentsCheck.IsChecked != false;
         var query = SearchBox.Text;
 
         return new TokenDashboardFilter
         {
-            PeriodDays = periodDays,
+            Provider = selectedProvider,
+            PeriodDays = selectedPeriodDays,
             SpecificDayLocal = selectedSpecificDay,
-            Granularity = granularity,
+            Granularity = selectedGranularity,
             Surface = surface,
             ModelDisplayName = model,
             WorkspaceKey = workspace,
@@ -492,7 +863,7 @@ public partial class TokenUsageWindow : Window
 
     private void RebuildDashboard(bool resetPages)
     {
-        if (currentScan is null)
+        if (currentScan is null || !IsActiveProviderAvailable())
             return;
 
         if (resetPages)
@@ -516,48 +887,76 @@ public partial class TokenUsageWindow : Window
             currentSnapshot = snap;
         }
 
-        // Compact header status badge
-        var storeParts = new List<string>(3);
-        if (currentScan.IdeDirExists) storeParts.Add("IDE");
-        if (currentScan.CliDirExists) storeParts.Add("CLI");
-        if (currentScan.T3DirExists) storeParts.Add("T3");
-        bool anyOk = storeParts.Count > 0;
-        StoresStatusDot.Fill = anyOk ? GoodDotBrush : WarnDotBrush;
-        var storesLabel = anyOk ? string.Join("+", storeParts) : "Нет БД";
-        var t3Summary = currentScan.T3DirExists && currentScan.T3DataDirs is { Count: > 0 }
-            ? $"{string.Join(", ", currentScan.T3DataDirs)} (найдена)"
-            : "~/.t3/userdata/providers/antigravity (нет)";
-        ScanStatsText.Text = $"{storesLabel} · {currentScan.DbFilesChecked} БД · {currentScan.DurationMs} мс";
-        StoresStatusBadge.ToolTip =
-            $"IDE / VS Code: {currentScan.IdeDataDir} ({(currentScan.IdeDirExists ? "найдена" : "нет")})\n" +
-            $"CLI (agy): {currentScan.CliDataDir} ({(currentScan.CliDirExists ? "найдена" : "нет")})\n" +
-            $"T3 Code (ACP): {t3Summary}\n" +
-            $"Проверено БД: {currentScan.DbFilesChecked} (кэш: {currentScan.CacheHits}, новых: {currentScan.CacheMisses})\n" +
-            $"Синхронизировано: {currentScan.SyncedAt.ToLocalTime():dd.MM.yyyy HH:mm:ss}";
-
+        UpdateStoreStatusText(currentScan);
+        UpdateFilterDrawerBadge(snap.AppliedFilter);
         RenderActiveFilterChips(snap.AppliedFilter);
+        BindKpiCards(snap);
+        BindTokenCompositionBar(snap);
+        UpdateHeatmapSubtitle(GetDisplayHeatmap(snap));
 
-        // Compact 6-Card KPI Strip
+        ChartTitleText.Text = selectedSpecificDay.HasValue
+            ? $"Динамика · {selectedSpecificDay.Value:dd.MM}"
+            : "Динамика";
+
+        BindSurfacesTable(snap);
+        BindSessionsTable(snap);
+        BindModelsTable(snap);
+        BindWorkspacesTable(snap);
+
+        RenderChart();
+        RenderHeatmap();
+    }
+
+    private void UpdateStoreStatusText(TokenScanReport report)
+    {
+        var storeParts = new List<string>(3);
+        if (report.IdeDirExists) storeParts.Add("IDE");
+        if (report.CliDirExists) storeParts.Add("CLI");
+        if (report.T3DirExists) storeParts.Add("T3");
+        bool anyOk = storeParts.Count > 0;
+        StoresStatusDot.Fill = anyOk ? GoodBrush : WarnBrush;
+        var storesLabel = anyOk ? string.Join("+", storeParts) : "Нет БД";
+        ScanStatsText.Text = $"{storesLabel} · {report.DbFilesChecked} БД · {report.DurationMs} мс";
+        ScanSubStatsText.Text = $"Кэш: {report.CacheHits}/{report.DbFilesChecked} · {report.SyncedAt.ToLocalTime():HH:mm:ss}";
+    }
+
+    private void UpdateFilterDrawerBadge(TokenDashboardFilter f)
+    {
+        int count = 0;
+        if (f.Surface.HasValue) count++;
+        if (!string.IsNullOrWhiteSpace(f.ModelDisplayName)) count++;
+        if (!string.IsNullOrWhiteSpace(f.WorkspaceKey)) count++;
+
+        if (count > 0)
+        {
+            FilterCountText.Text = count.ToString(CultureInfo.InvariantCulture);
+            FilterCountBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            FilterCountBadge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void BindKpiCards(TokenDashboardSnapshot snap)
+    {
         HeroTotalCompactText.Text = TokenPricing.FormatCompactTokens(snap.TotalTokens);
-        HeroTotalExactText.Text = TokenPricing.FormatGroupedInt(snap.TotalTokens);
+        KpiTokensSubText.Text = snap.ActiveDaysCount > 0
+            ? $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сессий · ~{TokenPricing.FormatCompactTokens(snap.AvgTokensPerActiveDay)}/дн."
+            : $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сесс. · {TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ход.";
 
-        double totalD = snap.TotalTokens > 0 ? snap.TotalTokens : 1.0;
-        CardInputCompactText.Text = TokenPricing.FormatCompactTokens(snap.InputTokens);
-        CardInputSubText.Text = $"{TokenPricing.FormatPercent(snap.InputTokens * 100.0 / totalD)} · {TokenPricing.FormatGroupedInt(snap.InputTokens)}";
-
-        CardThinkCompactText.Text = TokenPricing.FormatCompactTokens(snap.ThinkingTokens);
-        CardThinkSubText.Text = $"{TokenPricing.FormatPercent(snap.ThinkingTokens * 100.0 / totalD)} · {TokenPricing.FormatGroupedInt(snap.ThinkingTokens)}";
-
-        CardOutputCompactText.Text = TokenPricing.FormatCompactTokens(snap.OutputTokens);
-        CardOutputSubText.Text = $"{TokenPricing.FormatPercent(snap.OutputTokens * 100.0 / totalD)} · {TokenPricing.FormatGroupedInt(snap.OutputTokens)}";
-
-        long totalCache = snap.CacheReadTokens + snap.CacheWriteTokens;
-        CardCacheCompactText.Text = TokenPricing.FormatCompactTokens(totalCache);
-        CardCacheSubText.Text = $"R: {TokenPricing.FormatCompactTokens(snap.CacheReadTokens)} · W: {TokenPricing.FormatCompactTokens(snap.CacheWriteTokens)}";
-
-        long promptTotal = snap.CacheReadTokens + snap.InputTokens + snap.CacheWriteTokens;
         CardCacheHitValueText.Text = TokenPricing.FormatPercent(snap.CacheHitPercent);
-        CardCacheHitSubText.Text = $"из {TokenPricing.FormatCompactTokens(promptTotal)} промпта";
+        CardCacheHitValueText.Foreground = snap.CacheHitPercent >= 70.0
+            ? GoodBrush
+            : snap.CacheHitPercent >= 35.0
+                ? TextPrimaryBrush
+                : TextSubtleBrush;
+        long cachePromptDenom = snap.CacheReadTokens + snap.InputTokens + snap.CacheWriteTokens;
+        KpiCacheSubText.Text = cachePromptDenom <= 0
+            ? "нет данных кэша"
+            : snap.CacheWriteTokens > 0
+                ? $"R {TokenPricing.FormatCompactTokens(snap.CacheReadTokens)} · W {TokenPricing.FormatCompactTokens(snap.CacheWriteTokens)}"
+                : $"{TokenPricing.FormatCompactTokens(snap.CacheReadTokens)} из {TokenPricing.FormatCompactTokens(cachePromptDenom)} промпта";
 
         bool hasGlobalSpeed = snap.AvgTokensPerSecond > 0;
         KpiSpeedValueText.Text = hasGlobalSpeed ? FormatSpeedCompact(snap.AvgTokensPerSecond) : "—";
@@ -565,48 +964,67 @@ public partial class TokenUsageWindow : Window
         KpiSpeedSubText.Text = hasGlobalSpeed
             ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · E2E {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}"
             : "нет данных тайминга";
-        KpiSpeedCardBorder.ToolTip = hasGlobalSpeed
-            ? FormatSpeedTooltip(snap.AvgTokensPerSecond, snap.AvgE2ETokensPerSecond, snap.AvgTtftSeconds, snap.TotalStreamDurationMs, snap.TotalTtftMs)
-            : "В выбранных сессиях нет данных о времени генерации";
 
         KpiCostText.Text = TokenPricing.FormatApproxUsd(snap.TotalCostUsd);
-        KpiAvgTurnCostText.Text = $"{TokenPricing.FormatPerTurnUsd(snap.AvgCostPerTurnUsd)}/х";
-        KpiSummarySubText.Text = $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сесс. · {TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ход.";
-
-        // Heatmap subtitle
-        if (snap.Heatmap.PeakDateLocal.HasValue && snap.Heatmap.PeakDayTokens > 0)
+        if (snap.CacheSavingsUsd >= 0.005)
         {
-            HeatmapSubtitleText.Text =
-                $"{snap.Heatmap.ActiveDaysCount} дн. · Пик {snap.Heatmap.PeakDateLocal.Value:dd.MM} ({TokenPricing.FormatCompactTokens(snap.Heatmap.PeakDayTokens)})";
+            KpiCacheSavingsText.Text = $"экономия кэша {TokenPricing.FormatApproxUsd(snap.CacheSavingsUsd)}";
+            KpiCacheSavingsText.Foreground = GoodBrush;
         }
         else
         {
-            HeatmapSubtitleText.Text = "0 акт. дн.";
+            KpiCacheSavingsText.Text = "по тарифам API";
+            KpiCacheSavingsText.Foreground = TextDimBrush;
         }
-
-        ChartTitleText.Text = selectedSpecificDay.HasValue
-            ? $"Динамика {selectedSpecificDay.Value:dd.MM}"
-            : "Динамика";
-
-        BindModelsTable(snap);
-        BindWorkspacesTable(snap);
-        BindSurfacesTable(snap);
-        BindSessionsTable(snap);
-
-        RenderChart();
-        RenderHeatmap();
     }
 
-    private void SectionMode_Checked(object sender, RoutedEventArgs e)
+    private void BindTokenCompositionBar(TokenDashboardSnapshot snap)
     {
-        if (BreakdownsRowGrid is null || SessionsCardBorder is null)
-            return;
+        long totalCache = snap.CacheReadTokens + snap.CacheWriteTokens;
+        double denom = snap.TotalTokens > 0 ? snap.TotalTokens : 1.0;
 
-        if (sender is RadioButton { Tag: string mode })
+        MixCacheValueText.Text = TokenPricing.FormatCompactTokens(totalCache);
+        MixCachePctText.Text = TokenPricing.FormatPercent(totalCache * 100.0 / denom);
+
+        MixInputValueText.Text = TokenPricing.FormatCompactTokens(snap.InputTokens);
+        MixInputPctText.Text = TokenPricing.FormatPercent(snap.InputTokens * 100.0 / denom);
+
+        MixOutputValueText.Text = TokenPricing.FormatCompactTokens(snap.OutputTokens);
+        MixOutputPctText.Text = TokenPricing.FormatPercent(snap.OutputTokens * 100.0 / denom);
+
+        MixThinkValueText.Text = TokenPricing.FormatCompactTokens(snap.ThinkingTokens);
+        MixThinkPctText.Text = TokenPricing.FormatPercent(snap.ThinkingTokens * 100.0 / denom);
+
+        if (snap.TotalTokens <= 0)
         {
-            BreakdownsRowGrid.Visibility = mode == "SessionsOnly" ? Visibility.Collapsed : Visibility.Visible;
-            SessionsCardBorder.Visibility = mode == "BreakdownsOnly" ? Visibility.Collapsed : Visibility.Visible;
+            MixCacheCol.MinWidth = 0;
+            MixInputCol.MinWidth = 0;
+            MixOutputCol.MinWidth = 0;
+            MixThinkCol.MinWidth = 0;
+
+            MixCacheCol.Width = new GridLength(1, GridUnitType.Star);
+            MixGap1Col.Width = new GridLength(0);
+            MixInputCol.Width = new GridLength(0);
+            MixGap2Col.Width = new GridLength(0);
+            MixOutputCol.Width = new GridLength(0);
+            MixGap3Col.Width = new GridLength(0);
+            MixThinkCol.Width = new GridLength(0);
+            return;
         }
+
+        MixCacheCol.MinWidth = totalCache > 0 ? 4.0 : 0.0;
+        MixInputCol.MinWidth = snap.InputTokens > 0 ? 4.0 : 0.0;
+        MixOutputCol.MinWidth = snap.OutputTokens > 0 ? 4.0 : 0.0;
+        MixThinkCol.MinWidth = snap.ThinkingTokens > 0 ? 4.0 : 0.0;
+
+        MixCacheCol.Width = new GridLength(Math.Max(0, totalCache), GridUnitType.Star);
+        MixInputCol.Width = new GridLength(Math.Max(0, snap.InputTokens), GridUnitType.Star);
+        MixOutputCol.Width = new GridLength(Math.Max(0, snap.OutputTokens), GridUnitType.Star);
+        MixThinkCol.Width = new GridLength(Math.Max(0, snap.ThinkingTokens), GridUnitType.Star);
+
+        MixGap1Col.Width = new GridLength(totalCache > 0 && (snap.InputTokens > 0 || snap.OutputTokens > 0 || snap.ThinkingTokens > 0) ? 2 : 0);
+        MixGap2Col.Width = new GridLength(snap.InputTokens > 0 && (snap.OutputTokens > 0 || snap.ThinkingTokens > 0) ? 2 : 0);
+        MixGap3Col.Width = new GridLength(snap.OutputTokens > 0 && snap.ThinkingTokens > 0 ? 2 : 0);
     }
 
     private void RenderActiveFilterChips(TokenDashboardFilter f)
@@ -618,12 +1036,12 @@ public partial class TokenUsageWindow : Window
             var btn = new Button
             {
                 Style = (Style)FindResource("SmallBtnStyle"),
-                Background = Freeze(Color.FromArgb(0x2E, 0x6E, 0x8B, 0xFF)),
-                BorderBrush = Freeze(Color.FromArgb(0x66, 0x6E, 0x8B, 0xFF)),
+                Background = Freeze(Color.FromArgb(0x22, 0x6E, 0x8B, 0xFF)),
+                BorderBrush = Freeze(Color.FromArgb(0x55, 0x6E, 0x8B, 0xFF)),
                 Foreground = TextPrimaryBrush,
                 Margin = new Thickness(0, 2, 8, 2),
-                Padding = new Thickness(10, 3, 10, 3),
-                Content = $"{text}  ✕",
+                Padding = new Thickness(10, 2, 10, 2),
+                Content = $"{text}  ×",
             };
             btn.Click += (_, _) => onClear();
             ActiveFilterChipsPanel.Children.Add(btn);
@@ -631,7 +1049,7 @@ public partial class TokenUsageWindow : Window
 
         if (f.SpecificDayLocal.HasValue)
         {
-            AddChip($"📅 День: {f.SpecificDayLocal.Value:dd.MM.yyyy}", () =>
+            AddChip($"День: {f.SpecificDayLocal.Value:dd.MM.yyyy}", () =>
             {
                 selectedSpecificDay = null;
                 RebuildDashboard(resetPages: true);
@@ -685,19 +1103,9 @@ public partial class TokenUsageWindow : Window
                 Style = (Style)FindResource("SmallBtnStyle"),
                 Content = "Сбросить все",
                 Margin = new Thickness(2, 2, 0, 2),
-                Padding = new Thickness(10, 3, 10, 3),
+                Padding = new Thickness(10, 2, 10, 2),
             };
-            resetAll.Click += (_, _) =>
-            {
-                suppressFilterEvents = true;
-                selectedSpecificDay = null;
-                SurfaceCombo.SelectedIndex = 0;
-                ModelCombo.SelectedIndex = 0;
-                WorkspaceCombo.SelectedIndex = 0;
-                SearchBox.Text = string.Empty;
-                suppressFilterEvents = false;
-                RebuildDashboard(resetPages: true);
-            };
+            resetAll.Click += ClearAllFilters_Click;
             ActiveFilterChipsPanel.Children.Add(resetAll);
         }
 
@@ -706,42 +1114,163 @@ public partial class TokenUsageWindow : Window
             : Visibility.Collapsed;
     }
 
-    #region Models Table (Sorting + 10-Row Pagination + Cross-Filter)
+    private void ClearAllFilters_Click(object sender, RoutedEventArgs e)
+    {
+        suppressFilterEvents = true;
+        selectedSpecificDay = null;
+        SurfaceCombo.SelectedIndex = 0;
+        ModelCombo.SelectedIndex = 0;
+        WorkspaceCombo.SelectedIndex = 0;
+        SearchBox.Text = string.Empty;
+        suppressFilterEvents = false;
+        RebuildDashboard(resetPages: true);
+    }
+
+    #endregion
+
+    #region Detail Tabs (Sessions | Models | Workspaces)
+
+    private void DetailTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || sender is not RadioButton { Tag: string tab })
+            return;
+
+        activeDetailTab = tab;
+        ApplyDetailTabVisibility();
+    }
+
+    private void ApplyDetailTabVisibility()
+    {
+        if (SessionsTabContent is null || ModelsTabContent is null || WorkspacesTabContent is null)
+            return;
+
+        bool isSessions = activeDetailTab == "Sessions";
+        bool isModels = activeDetailTab == "Models";
+        bool isWorkspaces = activeDetailTab == "Workspaces";
+
+        SessionsTabContent.Visibility = isSessions ? Visibility.Visible : Visibility.Collapsed;
+        ModelsTabContent.Visibility = isModels ? Visibility.Visible : Visibility.Collapsed;
+        WorkspacesTabContent.Visibility = isWorkspaces ? Visibility.Visible : Visibility.Collapsed;
+
+        SearchPlaceholderText.Text = activeDetailTab switch
+        {
+            "Models" => "Поиск модели или провайдера… (Ctrl+F)",
+            "Workspaces" => "Поиск рабочей папки или пути… (Ctrl+F)",
+            _ => "Поиск диалога, папки, модели… (Ctrl+F)",
+        };
+    }
+
+    #endregion
+
+    #region Surfaces Compact List (under Heatmap)
+
+    private void BindSurfacesTable(TokenDashboardSnapshot snap)
+    {
+        var activeSurf = snap.AppliedFilter.Surface;
+        var visibleRows = snap.Surfaces
+            .Where(s => s.TotalTokens > 0 || s.SessionCount > 0 || activeSurf == s.Surface)
+            .OrderByDescending(s => s.TotalTokens)
+            .ThenByDescending(s => s.SessionCount)
+            .ToList();
+
+        SurfacesItemsControl.ItemsSource = visibleRows.Select(s =>
+        {
+            bool isSelected = activeSurf == s.Surface;
+            var dotBrush = GetSurfaceDotBrush(s.Surface);
+            return new SurfaceRowVM(
+                RawSurface: s.Surface,
+                RowBackground: isSelected ? SelectedRowBrush : TransparentRowBrush,
+                RowAccentBrush: isSelected ? dotBrush : TransparentRowBrush,
+                DotBrush: dotBrush,
+                Label: s.Label,
+                SharePercentValue: Math.Clamp(s.SharePercent, 0.0, 100.0),
+                Total: TokenPricing.FormatCompactTokens(s.TotalTokens),
+                ShareText: TokenPricing.FormatPercent(s.SharePercent));
+        }).ToList();
+
+        SurfacesEmptyText.Visibility = visibleRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SurfaceRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: SessionSurfaceKind sk })
+            return;
+
+        suppressFilterEvents = true;
+        var current = (SurfaceCombo.SelectedItem as ComboChoice<SessionSurfaceKind?>)?.Value;
+        if (current == sk)
+        {
+            SurfaceCombo.SelectedIndex = 0;
+        }
+        else if (SurfaceCombo.ItemsSource is IList<ComboChoice<SessionSurfaceKind?>> items)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (items[i].Value == sk)
+                {
+                    SurfaceCombo.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
+        suppressFilterEvents = false;
+        RebuildDashboard(resetPages: true);
+    }
+
+    #endregion
+
+    #region Models Table (Sorting + Pagination + Cross-Filter)
 
     private void BindModelsTable(TokenDashboardSnapshot snap)
     {
-        UpdateSortHeaderButtons(ModelsCardBorder, modelsSortCol, modelsSortDesc, new Dictionary<string, string>
+        UpdateSortHeaderButtons(ModelsTabContent, modelsSortCol, modelsSortDesc, new Dictionary<string, string>
         {
             ["Name"] = "Модель",
             ["Turns"] = "Ходы",
-            ["Input"] = "Input",
+            ["Input"] = "Входные",
             ["GenOut"] = "Out+Thk",
+            ["CacheHit"] = "Кэш %",
             ["Speed"] = "tok/s",
+            ["Ttft"] = "TTFT",
             ["Total"] = "Всего",
             ["Cost"] = "API $",
-            ["Share"] = "%",
+            ["Share"] = "Доля",
         });
+
+        string q = SearchBox.Text?.Trim() ?? string.Empty;
+        IEnumerable<ModelUsageRow> filtered = string.IsNullOrEmpty(q)
+            ? snap.Models
+            : snap.Models.Where(m =>
+                m.ModelDisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                m.ProviderName.Contains(q, StringComparison.OrdinalIgnoreCase));
 
         IEnumerable<ModelUsageRow> sorted = modelsSortCol switch
         {
-            "Name" => Order(snap.Models, x => x.ModelDisplayName, modelsSortDesc),
-            "Turns" => Order(snap.Models, x => x.TurnCount, modelsSortDesc),
-            "Input" => Order(snap.Models, x => x.InputTokens, modelsSortDesc),
-            "GenOut" => Order(snap.Models, x => x.OutputTokens + x.ThinkingTokens, modelsSortDesc),
-            "Speed" => Order(snap.Models, x => x.TokensPerSecond, modelsSortDesc),
-            "Cost" => Order(snap.Models, x => x.CostUsd, modelsSortDesc),
-            "Share" => Order(snap.Models, x => x.SharePercent, modelsSortDesc),
-            _ => Order(snap.Models, x => x.TotalTokens, modelsSortDesc),
+            "Name" => Order(filtered, x => x.ModelDisplayName, modelsSortDesc),
+            "Turns" => Order(filtered, x => x.TurnCount, modelsSortDesc),
+            "Input" => Order(filtered, x => x.InputTokens, modelsSortDesc),
+            "GenOut" => Order(filtered, x => x.OutputTokens + x.ThinkingTokens, modelsSortDesc),
+            "CacheHit" => Order(filtered, x => x.CacheHitPercent, modelsSortDesc),
+            "Speed" => Order(filtered, x => x.TokensPerSecond, modelsSortDesc),
+            "Ttft" => Order(filtered, x => x.AvgTtftSeconds, modelsSortDesc),
+            "Cost" => Order(filtered, x => x.CostUsd, modelsSortDesc),
+            "Share" => Order(filtered, x => x.SharePercent, modelsSortDesc),
+            _ => Order(filtered, x => x.TotalTokens, modelsSortDesc),
         };
 
         var list = sorted.ToList();
-        ModelsHeaderText.Text = $"По моделям ({list.Count})";
+        int totalBefore = snap.Models.Count;
+        ModelsTabRadio.Content = list.Count != totalBefore
+            ? $"Модели ({list.Count}/{totalBefore})"
+            : $"Модели ({list.Count})";
+        ModelsEmptyState.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var pageSlice = Paginate(
             list,
             ref modelsPageIndex,
-            ModelsPagerBar,
-            ModelsPagerInfoText,
+            ModelsFooterBar,
+            ModelsShownText,
+            ModelsPagerControls,
             ModelsPageLabelText,
             ModelsPrevBtn,
             ModelsNextBtn);
@@ -749,28 +1278,38 @@ public partial class TokenUsageWindow : Window
         var activeModel = snap.AppliedFilter.ModelDisplayName;
         ModelsItemsControl.ItemsSource = pageSlice.Select(m =>
         {
+            bool isSelected = string.Equals(activeModel, m.ModelDisplayName, StringComparison.OrdinalIgnoreCase);
             bool hasSpd = m.TokensPerSecond > 0;
-            string sub = hasSpd
-                ? $"{m.ProviderName} · {m.SessionCount} сесс. · TTFT {FormatTtftCompact(m.AvgTtftSeconds)}"
-                : $"{m.ProviderName} · {m.SessionCount} сесс.";
-            string speedTip = hasSpd
-                ? "\n" + FormatSpeedTooltip(m.TokensPerSecond, m.E2ETokensPerSecond, m.AvgTtftSeconds, m.StreamDurationMs, m.TtftMs)
-                : string.Empty;
+            bool hasCacheDenom = (m.InputTokens + m.CacheTokens) > 0;
+            var (iconData, iconFill, iconStroke, iconStrokeThickness) = ResolveModelBrandIcon(m.ModelDisplayName, m.ProviderName);
+            string sub = $"{m.ProviderName} · {m.SessionCount} сесс.";
             return new ModelRowVM(
                 RawKey: m.ModelDisplayName,
-                RowBackground: string.Equals(activeModel, m.ModelDisplayName, StringComparison.OrdinalIgnoreCase)
-                    ? SelectedRowBrush
-                    : TransparentRowBrush,
+                RowBackground: isSelected ? SelectedRowBrush : TransparentRowBrush,
+                RowAccentBrush: isSelected ? RowAccentActiveBrush : TransparentRowBrush,
+                BrandIconData: iconData,
+                BrandIconFill: iconFill,
+                BrandIconStroke: iconStroke,
+                BrandIconStrokeThickness: iconStrokeThickness,
                 Name: m.ModelDisplayName,
                 Subtitle: sub,
-                RowTooltip: $"{m.ModelDisplayName}\nInput: {TokenPricing.FormatCompactTokens(m.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(m.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(m.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(m.CacheTokens)}{speedTip}\nНажмите для фильтра по модели",
                 Turns: TokenPricing.FormatGroupedInt(m.TurnCount),
                 Input: TokenPricing.FormatCompactTokens(m.InputTokens),
                 GenOut: TokenPricing.FormatCompactTokens(m.OutputTokens + m.ThinkingTokens),
+                CacheHit: hasCacheDenom ? TokenPricing.FormatPercent(m.CacheHitPercent) : "—",
+                CacheHitForeground: !hasCacheDenom
+                    ? TextDimBrush
+                    : m.CacheHitPercent >= 75.0
+                        ? GoodBrush
+                        : m.CacheHitPercent >= 40.0
+                            ? TextPrimaryBrush
+                            : TextSubtleBrush,
                 Speed: hasSpd ? FormatSpeedCompact(m.TokensPerSecond) : "—",
                 SpeedForeground: hasSpd ? GetSpeedBrush(m.TokensPerSecond) : TextDimBrush,
+                Ttft: m.AvgTtftSeconds > 0 ? FormatTtftCompact(m.AvgTtftSeconds) : "—",
                 Total: TokenPricing.FormatCompactTokens(m.TotalTokens),
                 Cost: TokenPricing.FormatApproxUsd(m.CostUsd),
+                SharePercentValue: Math.Clamp(m.SharePercent, 0.0, 100.0),
                 ShareText: TokenPricing.FormatPercent(m.SharePercent));
         }).ToList();
     }
@@ -779,7 +1318,7 @@ public partial class TokenUsageWindow : Window
     {
         if (sender is Button { Tag: string col } && currentSnapshot is not null)
         {
-            ToggleSort(ref modelsSortCol, ref modelsSortDesc, col, defaultDesc: col != "Name");
+            ToggleSort(ref modelsSortCol, ref modelsSortDesc, col, defaultDesc: col is not ("Name" or "Ttft"));
             modelsPageIndex = 0;
             BindModelsTable(currentSnapshot);
         }
@@ -827,59 +1366,95 @@ public partial class TokenUsageWindow : Window
 
     #endregion
 
-    #region Workspaces Table (Sorting + 10-Row Pagination + Cross-Filter)
+    #region Workspaces Table (Sorting + Pagination + Cross-Filter)
 
     private void BindWorkspacesTable(TokenDashboardSnapshot snap)
     {
-        UpdateSortHeaderButtons(WorkspacesCardBorder, workspacesSortCol, workspacesSortDesc, new Dictionary<string, string>
+        UpdateSortHeaderButtons(WorkspacesTabContent, workspacesSortCol, workspacesSortDesc, new Dictionary<string, string>
         {
             ["Name"] = "Рабочая папка",
-            ["Sessions"] = "Сесс.",
+            ["Sessions"] = "Сессии",
             ["Turns"] = "Ходы",
-            ["Input"] = "Input",
             ["Total"] = "Всего",
+            ["CacheHit"] = "Кэш %",
             ["Cost"] = "API $",
-            ["Share"] = "%",
+            ["Share"] = "Доля",
         });
+
+        string q = SearchBox.Text?.Trim() ?? string.Empty;
+        IEnumerable<WorkspaceUsageRow> filtered = string.IsNullOrEmpty(q)
+            ? snap.Workspaces
+            : snap.Workspaces.Where(w =>
+            {
+                var (displayName, isWt) = TokenUsageAggregator.FormatWorkspaceDisplay(w.Name, w.FullPath);
+                return w.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || displayName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || w.FullPath.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || (isWt && "worktree".Contains(q, StringComparison.OrdinalIgnoreCase));
+            });
 
         IEnumerable<WorkspaceUsageRow> sorted = workspacesSortCol switch
         {
-            "Name" => Order(snap.Workspaces, x => x.Name, workspacesSortDesc),
-            "Sessions" => Order(snap.Workspaces, x => x.SessionCount, workspacesSortDesc),
-            "Turns" => Order(snap.Workspaces, x => x.TurnCount, workspacesSortDesc),
-            "Input" => Order(snap.Workspaces, x => x.InputTokens, workspacesSortDesc),
-            "Cost" => Order(snap.Workspaces, x => x.CostUsd, workspacesSortDesc),
-            "Share" => Order(snap.Workspaces, x => x.SharePercent, workspacesSortDesc),
-            _ => Order(snap.Workspaces, x => x.TotalTokens, workspacesSortDesc),
+            "Name" => Order(filtered, x => TokenUsageAggregator.FormatWorkspaceDisplay(x.Name, x.FullPath).DisplayName, workspacesSortDesc),
+            "Sessions" => Order(filtered, x => x.SessionCount, workspacesSortDesc),
+            "Turns" => Order(filtered, x => x.TurnCount, workspacesSortDesc),
+            "CacheHit" => Order(filtered, x => x.CacheHitPercent, workspacesSortDesc),
+            "Cost" => Order(filtered, x => x.CostUsd, workspacesSortDesc),
+            "Share" => Order(filtered, x => x.SharePercent, workspacesSortDesc),
+            _ => Order(filtered, x => x.TotalTokens, workspacesSortDesc),
         };
 
         var list = sorted.ToList();
-        WorkspacesHeaderText.Text = $"По рабочим папкам ({list.Count})";
+        int totalBefore = snap.Workspaces.Count;
+        WorkspacesTabRadio.Content = list.Count != totalBefore
+            ? $"Папки ({list.Count}/{totalBefore})"
+            : $"Папки ({list.Count})";
+        WorkspacesEmptyState.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var pageSlice = Paginate(
             list,
             ref workspacesPageIndex,
-            WorkspacesPagerBar,
-            WorkspacesPagerInfoText,
+            WorkspacesFooterBar,
+            WorkspacesShownText,
+            WorkspacesPagerControls,
             WorkspacesPageLabelText,
             WorkspacesPrevBtn,
             WorkspacesNextBtn);
 
         var activeWs = snap.AppliedFilter.WorkspaceKey;
-        WorkspacesItemsControl.ItemsSource = pageSlice.Select(w => new WorkspaceRowVM(
-            RawKey: w.Key,
-            RowBackground: string.Equals(activeWs, w.Key, StringComparison.OrdinalIgnoreCase)
-                ? SelectedRowBrush
-                : TransparentRowBrush,
-            Name: w.Name,
-            FullPath: string.IsNullOrWhiteSpace(w.FullPath) ? "—" : w.FullPath,
-            RowTooltip: $"{(string.IsNullOrWhiteSpace(w.FullPath) ? w.Name : w.FullPath)}\nInput: {TokenPricing.FormatCompactTokens(w.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(w.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(w.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(w.CacheTokens)}\nНажмите для фильтра по папке",
-            Sessions: TokenPricing.FormatGroupedInt(w.SessionCount),
-            Turns: TokenPricing.FormatGroupedInt(w.TurnCount),
-            Input: TokenPricing.FormatCompactTokens(w.InputTokens),
-            Total: TokenPricing.FormatCompactTokens(w.TotalTokens),
-            Cost: TokenPricing.FormatApproxUsd(w.CostUsd),
-            ShareText: TokenPricing.FormatPercent(w.SharePercent))).ToList();
+        WorkspacesItemsControl.ItemsSource = pageSlice.Select(w =>
+        {
+            bool isSelected = string.Equals(activeWs, w.Key, StringComparison.OrdinalIgnoreCase);
+            var (displayName, isWorktree) = TokenUsageAggregator.FormatWorkspaceDisplay(w.Name, w.FullPath);
+            string rawPath = w.FullPath ?? string.Empty;
+            string fullPathDisplay = string.IsNullOrWhiteSpace(rawPath) ? "—" : rawPath;
+            bool folderExists = !string.IsNullOrWhiteSpace(rawPath) && Directory.Exists(rawPath);
+            bool hasCacheDenom = (w.InputTokens + w.CacheTokens) > 0;
+
+            return new WorkspaceRowVM(
+                RawKey: w.Key,
+                RowBackground: isSelected ? SelectedRowBrush : TransparentRowBrush,
+                RowAccentBrush: isSelected ? RowAccentActiveBrush : TransparentRowBrush,
+                Name: displayName,
+                FullPath: fullPathDisplay,
+                PathTooltip: fullPathDisplay.Length > 48 ? fullPathDisplay : null,
+                WorktreeBadgeVisibility: isWorktree ? Visibility.Visible : Visibility.Collapsed,
+                OpenFolderVisibility: folderExists ? Visibility.Visible : Visibility.Collapsed,
+                Sessions: TokenPricing.FormatGroupedInt(w.SessionCount),
+                Turns: TokenPricing.FormatGroupedInt(w.TurnCount),
+                Total: TokenPricing.FormatCompactTokens(w.TotalTokens),
+                CacheHit: hasCacheDenom ? TokenPricing.FormatPercent(w.CacheHitPercent) : "—",
+                CacheHitForeground: !hasCacheDenom
+                    ? TextDimBrush
+                    : w.CacheHitPercent >= 75.0
+                        ? GoodBrush
+                        : w.CacheHitPercent >= 40.0
+                            ? TextPrimaryBrush
+                            : TextSubtleBrush,
+                Cost: TokenPricing.FormatApproxUsd(w.CostUsd),
+                SharePercentValue: Math.Clamp(w.SharePercent, 0.0, 100.0),
+                ShareText: TokenPricing.FormatPercent(w.SharePercent));
+        }).ToList();
     }
 
     private void WorkspacesSort_Click(object sender, RoutedEventArgs e)
@@ -934,105 +1509,19 @@ public partial class TokenUsageWindow : Window
 
     #endregion
 
-    #region Surfaces Table (Sorting + Cross-Filter)
-
-    private void BindSurfacesTable(TokenDashboardSnapshot snap)
-    {
-        UpdateSortHeaderButtons(SurfacesCardBorder, surfacesSortCol, surfacesSortDesc, new Dictionary<string, string>
-        {
-            ["Label"] = "Источник",
-            ["Sessions"] = "Сесс.",
-            ["Turns"] = "Ходы",
-            ["Total"] = "Всего",
-            ["Cost"] = "API $",
-            ["Share"] = "%",
-        });
-
-        IEnumerable<SurfaceUsageRow> sorted = surfacesSortCol switch
-        {
-            "Label" => Order(snap.Surfaces, x => x.Label, surfacesSortDesc),
-            "Sessions" => Order(snap.Surfaces, x => x.SessionCount, surfacesSortDesc),
-            "Turns" => Order(snap.Surfaces, x => x.TurnCount, surfacesSortDesc),
-            "Total" => Order(snap.Surfaces, x => x.TotalTokens, surfacesSortDesc),
-            "Cost" => Order(snap.Surfaces, x => x.CostUsd, surfacesSortDesc),
-            "Share" => Order(snap.Surfaces, x => x.SharePercent, surfacesSortDesc),
-            _ => snap.Surfaces,
-        };
-
-        var activeSurf = snap.AppliedFilter.Surface;
-        SurfacesItemsControl.ItemsSource = sorted.Select(s =>
-        {
-            var (bg, bd, fg) = GetSurfaceBrushes(s.Surface);
-            return new SurfaceRowVM(
-                RawSurface: s.Surface,
-                RowBackground: activeSurf == s.Surface ? SelectedRowBrush : TransparentRowBrush,
-                Label: s.Label,
-                RowTooltip: $"{s.Label}: Input {TokenPricing.FormatCompactTokens(s.InputTokens)} · Thinking {TokenPricing.FormatCompactTokens(s.ThinkingTokens)} · Output {TokenPricing.FormatCompactTokens(s.OutputTokens)} · Cache {TokenPricing.FormatCompactTokens(s.CacheTokens)}\nНажмите для фильтра по источнику",
-                BadgeBackground: bg,
-                BadgeBorder: bd,
-                BadgeForeground: fg,
-                Sessions: TokenPricing.FormatGroupedInt(s.SessionCount),
-                Turns: TokenPricing.FormatGroupedInt(s.TurnCount),
-                Total: TokenPricing.FormatCompactTokens(s.TotalTokens),
-                Cost: TokenPricing.FormatApproxUsd(s.CostUsd),
-                ShareText: TokenPricing.FormatPercent(s.SharePercent));
-        }).ToList();
-    }
-
-    private void SurfacesSort_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: string col } && currentSnapshot is not null)
-        {
-            ToggleSort(ref surfacesSortCol, ref surfacesSortDesc, col, defaultDesc: col != "Label");
-            BindSurfacesTable(currentSnapshot);
-        }
-    }
-
-    private void SurfaceRow_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button { Tag: SessionSurfaceKind sk })
-            return;
-
-        suppressFilterEvents = true;
-        var current = (SurfaceCombo.SelectedItem as ComboChoice<SessionSurfaceKind?>)?.Value;
-        if (current == sk)
-        {
-            SurfaceCombo.SelectedIndex = 0;
-        }
-        else if (SurfaceCombo.ItemsSource is IList<ComboChoice<SessionSurfaceKind?>> items)
-        {
-            for (int i = 0; i < items.Count; i++)
-            {
-                if (items[i].Value == sk)
-                {
-                    SurfaceCombo.SelectedIndex = i;
-                    break;
-                }
-            }
-        }
-        suppressFilterEvents = false;
-        RebuildDashboard(resetPages: true);
-    }
-
-    #endregion
-
-    #region Sessions Table (Sorting + 10-Row Pagination + Expandable Drill-Down)
+    #region Sessions Table (9 Spacious Columns + Expandable Drill-Down)
 
     private void BindSessionsTable(TokenDashboardSnapshot snap)
     {
-        UpdateSortHeaderButtons(SessionsCardBorder, sessionsSortCol, sessionsSortDesc, new Dictionary<string, string>
+        UpdateSortHeaderButtons(SessionsTabContent, sessionsSortCol, sessionsSortDesc, new Dictionary<string, string>
         {
             ["Title"] = "Диалог",
             ["Surface"] = "Источник",
             ["Model"] = "Модель",
             ["Turns"] = "Ходы",
-            ["Input"] = "Input",
-            ["Thinking"] = "Thinking",
-            ["Output"] = "Output",
-            ["Cache"] = "Cache",
-            ["CacheHit"] = "Cache %",
-            ["Speed"] = "tok/s",
             ["Total"] = "Всего",
+            ["CacheHit"] = "Кэш %",
+            ["Speed"] = "tok/s",
             ["Cost"] = "API $",
             ["Updated"] = "Обновлено",
         });
@@ -1043,35 +1532,32 @@ public partial class TokenUsageWindow : Window
             "Surface" => Order(snap.Sessions, x => x.SurfaceLabel, sessionsSortDesc),
             "Model" => Order(snap.Sessions, x => x.PrimaryModelLabel, sessionsSortDesc),
             "Turns" => Order(snap.Sessions, x => x.TurnCount, sessionsSortDesc),
-            "Input" => Order(snap.Sessions, x => x.InputTokens, sessionsSortDesc),
-            "Thinking" => Order(snap.Sessions, x => x.ThinkingTokens, sessionsSortDesc),
-            "Output" => Order(snap.Sessions, x => x.OutputTokens, sessionsSortDesc),
-            "Cache" => Order(snap.Sessions, x => x.CacheTokens, sessionsSortDesc),
+            "Total" => Order(snap.Sessions, x => x.TotalTokens, sessionsSortDesc),
             "CacheHit" => Order(snap.Sessions, x => x.CacheHitPercent, sessionsSortDesc),
             "Speed" => Order(snap.Sessions, x => x.TokensPerSecond, sessionsSortDesc),
-            "Total" => Order(snap.Sessions, x => x.TotalTokens, sessionsSortDesc),
             "Cost" => Order(snap.Sessions, x => x.CostUsd, sessionsSortDesc),
             _ => Order(snap.Sessions, x => x.UpdatedAtMs, sessionsSortDesc),
         };
 
         var list = sorted.ToList();
         int totalCount = list.Count;
-        SessionsHeaderText.Text = snap.TotalSessionsBeforeSearch != totalCount
-            ? $"Список сессий ({totalCount} из {snap.TotalSessionsBeforeSearch})"
-            : $"Список сессий ({totalCount})";
+        SessionsTabRadio.Content = snap.TotalSessionsBeforeSearch != totalCount
+            ? $"Сессии ({totalCount}/{snap.TotalSessionsBeforeSearch})"
+            : $"Сессии ({totalCount})";
+        SessionsEmptyState.Visibility = totalCount == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var pageSlice = Paginate(
             list,
             ref sessionsPageIndex,
-            SessionsPagerBar,
-            SessionsPagerInfoText,
+            SessionsFooterBar,
+            SessionsShownText,
+            SessionsPagerControls,
             SessionsPageLabelText,
             SessionsPrevBtn,
             SessionsNextBtn);
 
         SessionsItemsControl.ItemsSource = pageSlice.Select(s =>
         {
-            var (bg, bd, fg) = GetSurfaceBrushes(s.Surface);
             bool hasTokens = s.TurnCount > 0;
             bool isExpanded = string.Equals(expandedSessionId, s.ConversationId, StringComparison.OrdinalIgnoreCase);
 
@@ -1083,11 +1569,11 @@ public partial class TokenUsageWindow : Window
             var metaParts = new List<string>
             {
                 $"Шагов: {s.StepCount}",
-                $"Cache Hit: {TokenPricing.FormatPercent(s.CacheHitPercent)}",
+                $"Кэш-хит: {TokenPricing.FormatPercent(s.CacheHitPercent)}",
             };
             if (hasSpeed)
             {
-                metaParts.Add($"Скорость: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
+                metaParts.Add($"Стриминг: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
                 metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
             }
             if (s.CreatedAtMs > 0)
@@ -1106,15 +1592,12 @@ public partial class TokenUsageWindow : Window
                 bool mbHasSpd = mb.TokensPerSecond > 0;
                 return new SessionModelDetailVM(
                     ModelName: mb.ModelDisplayName,
-                    TurnsText: $"{mb.TurnCount} ход.",
-                    InputText: $"In: {TokenPricing.FormatCompactTokens(mb.InputTokens)}",
-                    ThinkingText: $"Think: {TokenPricing.FormatCompactTokens(mb.ThinkingTokens)}",
-                    OutputText: $"Out: {TokenPricing.FormatCompactTokens(mb.OutputTokens)}",
-                    CacheText: $"Cache: {TokenPricing.FormatCompactTokens(mb.CacheTokens)}",
+                    TurnsText: TokenPricing.FormatGroupedInt(mb.TurnCount),
+                    InputText: TokenPricing.FormatCompactTokens(mb.InputTokens),
+                    ThinkingText: TokenPricing.FormatCompactTokens(mb.ThinkingTokens),
+                    OutputText: TokenPricing.FormatCompactTokens(mb.OutputTokens),
+                    CacheText: TokenPricing.FormatCompactTokens(mb.CacheTokens),
                     SpeedText: mbHasSpd ? FormatSpeedCompact(mb.TokensPerSecond) : "—",
-                    SpeedTooltip: mbHasSpd
-                        ? FormatSpeedTooltip(mb.TokensPerSecond, mb.E2ETokensPerSecond, mb.AvgTtftSeconds, mb.StreamDurationMs, mb.TtftMs)
-                        : "Нет данных тайминга",
                     TotalText: TokenPricing.FormatCompactTokens(mb.TotalTokens),
                     CostText: TokenPricing.FormatApproxUsd(mb.CostUsd),
                     ShareText: TokenPricing.FormatPercent(mb.SharePercent));
@@ -1125,25 +1608,18 @@ public partial class TokenUsageWindow : Window
             var childVms = hasChildren
                 ? children.Select(ch =>
                 {
-                    var (cbg, cbd, cfg) = GetSurfaceBrushes(ch.Surface);
                     var subParts = new List<string> { $"#{ch.ShortId}" };
                     if (!string.IsNullOrWhiteSpace(ch.AgentName))
                         subParts.Add($"агент: {ch.AgentName}");
-                    subParts.Add($"Cache Hit: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
+                    subParts.Add($"Кэш: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
                     if (ch.TokensPerSecond > 0)
                         subParts.Add($"{FormatSpeedCompact(ch.TokensPerSecond)} · TTFT {FormatTtftCompact(ch.AvgTtftSeconds)}");
-                    string chSpeedTip = ch.TokensPerSecond > 0
-                        ? "\n" + FormatSpeedTooltip(ch.TokensPerSecond, ch.E2ETokensPerSecond, ch.AvgTtftSeconds, ch.StreamDurationMs, ch.TtftMs)
-                        : string.Empty;
                     return new SessionChildDetailVM(
                         ConversationId: ch.ConversationId,
                         Title: ch.Title,
                         Subtitle: string.Join(" · ", subParts),
-                        FullTooltip: $"{ch.Title}\nID: {ch.ConversationId}\nInput: {TokenPricing.FormatCompactTokens(ch.InputTokens)} · Thinking: {TokenPricing.FormatCompactTokens(ch.ThinkingTokens)} · Output: {TokenPricing.FormatCompactTokens(ch.OutputTokens)} · Cache: {TokenPricing.FormatCompactTokens(ch.CacheTokens)}{chSpeedTip}",
                         SurfaceLabel: ch.SurfaceLabel,
-                        BadgeBackground: cbg,
-                        BadgeBorder: cbd,
-                        BadgeForeground: cfg,
+                        DotBrush: GetSurfaceDotBrush(ch.Surface),
                         ModelLabel: ch.PrimaryModelLabel,
                         TurnsText: $"{ch.TurnCount} ход.",
                         TotalText: TokenPricing.FormatCompactTokens(ch.TotalTokens),
@@ -1152,54 +1628,62 @@ public partial class TokenUsageWindow : Window
                 : new List<SessionChildDetailVM>();
 
             string childHeader = hasChildren
-                ? $"Вложенные субагенты и воркеры ({children.Count})   ·   Основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)} ({s.OwnTurnCount} ход., {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
+                ? $"Вложенные субагенты ({children.Count})   ·   Основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)} ({s.OwnTurnCount} ход., {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
                 : string.Empty;
+
+            bool hasSessionTokens = s.TotalTokens > 0;
+            GridLength mixCache = hasSessionTokens ? new GridLength(Math.Max(0, s.CacheTokens), GridUnitType.Star) : new GridLength(1, GridUnitType.Star);
+            GridLength mixInput = hasSessionTokens ? new GridLength(Math.Max(0, s.InputTokens), GridUnitType.Star) : new GridLength(0);
+            GridLength mixOutput = hasSessionTokens ? new GridLength(Math.Max(0, s.OutputTokens), GridUnitType.Star) : new GridLength(0);
+            GridLength mixThink = hasSessionTokens ? new GridLength(Math.Max(0, s.ThinkingTokens), GridUnitType.Star) : new GridLength(0);
 
             return new SessionRowVM(
                 ConversationId: s.ConversationId,
                 WorkspacePath: s.WorkspacePath,
                 RowBackground: isExpanded ? SelectedRowBrush : TransparentRowBrush,
-                ExpandChevron: isExpanded ? "▾" : "▸",
+                RowAccentBrush: isExpanded ? RowAccentActiveBrush : TransparentRowBrush,
+                ChevronPath: isExpanded ? ChevronDownGeom : ChevronRightGeom,
                 DetailVisibility: isExpanded ? Visibility.Visible : Visibility.Collapsed,
                 Title: s.Title,
                 Subtitle: $"{wsDisplay} · #{s.ShortId}",
                 ChildBadgeVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
                 ChildBadgeText: hasChildren ? $"+{children.Count}" : string.Empty,
                 ChildBadgeTooltip: hasChildren
-                    ? $"Суммарно включает {children.Count} вложенных субагентов/воркеров (основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)}, {TokenPricing.FormatApproxUsd(s.OwnCostUsd)})"
-                    : string.Empty,
+                    ? $"Включает {children.Count} субагентов (основной диалог: {TokenPricing.FormatCompactTokens(s.OwnTotalTokens)})"
+                    : null,
                 SurfaceLabel: s.SurfaceLabel,
-                BadgeBackground: bg,
-                BadgeBorder: bd,
-                BadgeForeground: fg,
+                SurfaceDotBrush: GetSurfaceDotBrush(s.Surface),
                 ModelLabel: s.PrimaryModelLabel,
                 ModelForeground: hasTokens ? TextPrimaryBrush : TextDimBrush,
-                ModelTooltip: s.ModelsTooltip,
+                ModelTooltip: s.ModelBreakdowns.Count > 1 ? s.ModelsTooltip : null,
                 Turns: TokenPricing.FormatGroupedInt(s.TurnCount),
-                Input: TokenPricing.FormatCompactTokens(s.InputTokens),
-                Thinking: TokenPricing.FormatCompactTokens(s.ThinkingTokens),
-                Output: TokenPricing.FormatCompactTokens(s.OutputTokens),
-                Cache: TokenPricing.FormatCompactTokens(s.CacheTokens),
+                Total: TokenPricing.FormatCompactTokens(s.TotalTokens),
                 CacheHit: hasTokens ? TokenPricing.FormatPercent(s.CacheHitPercent) : "—",
                 CacheHitForeground: !hasTokens
                     ? TextDimBrush
                     : s.CacheHitPercent >= 75.0
-                        ? HighCacheHitBrush
+                        ? GoodBrush
                         : s.CacheHitPercent >= 40.0
                             ? TextPrimaryBrush
                             : TextSubtleBrush,
                 Speed: hasSpeed ? FormatSpeedCompact(s.TokensPerSecond) : "—",
                 SpeedForeground: hasSpeed ? GetSpeedBrush(s.TokensPerSecond) : TextDimBrush,
-                SpeedTooltip: hasSpeed
-                    ? FormatSpeedTooltip(s.TokensPerSecond, s.E2ETokensPerSecond, s.AvgTtftSeconds, s.StreamDurationMs, s.TtftMs)
-                    : "Нет данных о времени генерации",
-                Total: TokenPricing.FormatCompactTokens(s.TotalTokens),
                 Cost: TokenPricing.FormatApproxUsd(s.CostUsd),
-                UpdatedText: FormatUpdatedAt(s.UpdatedAtMs),
+                UpdatedText: FormatRelativeUpdatedAt(s.UpdatedAtMs),
+                UpdatedTooltip: FormatUpdatedAt(s.UpdatedAtMs),
                 DetailMetaLine1: string.Join("   ·   ", metaParts),
                 DetailMetaLine2: detailLine2,
+                MixCacheCol: mixCache,
+                MixInputCol: mixInput,
+                MixOutputCol: mixOutput,
+                MixThinkCol: mixThink,
+                DetailInputText: $"Входные: {TokenPricing.FormatCompactTokens(s.InputTokens)}",
+                DetailThinkingText: $"Размышления: {TokenPricing.FormatCompactTokens(s.ThinkingTokens)}",
+                DetailOutputText: $"Выходные: {TokenPricing.FormatCompactTokens(s.OutputTokens)}",
+                DetailCacheText: $"Кэш: {TokenPricing.FormatCompactTokens(s.CacheTokens)}",
                 WorkspaceActionsVisibility: hasPath ? Visibility.Visible : Visibility.Collapsed,
                 OpenFolderVisibility: folderExists ? Visibility.Visible : Visibility.Collapsed,
+                ModelBreakdownsHeaderVisibility: breakdownVms.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
                 ModelBreakdowns: breakdownVms,
                 ChildrenSectionVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
                 ChildrenHeaderText: childHeader,
@@ -1261,6 +1745,7 @@ public partial class TokenUsageWindow : Window
 
     private void OpenWorkspaceFolder_Click(object sender, RoutedEventArgs e)
     {
+        e.Handled = true;
         if (sender is Button { Tag: string path } && !string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
         {
             try
@@ -1289,7 +1774,7 @@ public partial class TokenUsageWindow : Window
         if (currentSnapshot is null)
             return;
 
-        MetricTabsPanel.Visibility = isStackedChartMode ? Visibility.Collapsed : Visibility.Visible;
+        MetricCombo.Visibility = isStackedChartMode ? Visibility.Collapsed : Visibility.Visible;
         StackLegendPanel.Visibility = isStackedChartMode ? Visibility.Visible : Visibility.Collapsed;
 
         var pts = currentSnapshot.ChartPoints;
@@ -1305,10 +1790,10 @@ public partial class TokenUsageWindow : Window
         if (w < 80 || h < 60 || pts.Count == 0)
             return;
 
-        const double padLeft = 56;
+        const double padLeft = 54;
         const double padRight = 18;
-        const double padTop = 26;
-        const double padBottom = 28;
+        const double padTop = 24;
+        const double padBottom = 26;
 
         double plotW = Math.Max(10, w - padLeft - padRight);
         double plotH = Math.Max(10, h - padTop - padBottom);
@@ -1326,7 +1811,7 @@ public partial class TokenUsageWindow : Window
             }
         }
 
-        double yCeiling = maxVal > 0 ? maxVal * 1.13 : 1.0;
+        double yCeiling = ComputeNiceChartCeiling(maxVal, activeMetric);
 
         for (int g = 0; g <= 2; g++)
         {
@@ -1340,16 +1825,17 @@ public partial class TokenUsageWindow : Window
                 Y2 = y,
                 Stroke = GridLineBrush,
                 StrokeThickness = 1,
-                StrokeDashArray = g == 0 ? null : new DoubleCollection { 3, 3 },
+                StrokeDashArray = g == 0 ? null : new DoubleCollection { 3, 4 },
             });
 
             double labelVal = maxVal > 0 ? yCeiling * frac : 0;
             var yLbl = new TextBlock
             {
                 Text = FormatMetricAxisValue(labelVal, activeMetric),
-                FontSize = 11.5,
+                FontSize = 11,
                 Foreground = AxisLabelBrush,
             };
+            yLbl.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
             yLbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             Canvas.SetLeft(yLbl, Math.Max(0, padLeft - yLbl.DesiredSize.Width - 8));
             Canvas.SetTop(yLbl, y - yLbl.DesiredSize.Height / 2);
@@ -1359,7 +1845,7 @@ public partial class TokenUsageWindow : Window
         if (isStackedChartMode)
         {
             double slotW = plotW / pts.Count;
-            double barW = Math.Clamp(slotW * 0.66, 3.0, 30.0);
+            double barW = Math.Clamp(slotW * 0.64, 3.0, 26.0);
 
             for (int i = 0; i < pts.Count; i++)
             {
@@ -1394,8 +1880,8 @@ public partial class TokenUsageWindow : Window
             {
                 var areaGeom = BuildMonotoneCurveGeometry(chartPixelPoints, closeArea: true, baselineY: baselineY);
                 var areaFill = new LinearGradientBrush(
-                    Color.FromArgb(0x52, strokeColor.R, strokeColor.G, strokeColor.B),
-                    Color.FromArgb(0x04, strokeColor.R, strokeColor.G, strokeColor.B),
+                    Color.FromArgb(0x3E, strokeColor.R, strokeColor.G, strokeColor.B),
+                    Color.FromArgb(0x02, strokeColor.R, strokeColor.G, strokeColor.B),
                     new Point(0, 0),
                     new Point(0, 1));
                 areaFill.Freeze();
@@ -1407,20 +1893,25 @@ public partial class TokenUsageWindow : Window
                 {
                     Data = lineGeom,
                     Stroke = strokeBrush,
-                    StrokeThickness = 2.4,
+                    StrokeThickness = 2.0,
                     StrokeLineJoin = PenLineJoin.Round,
                 });
             }
 
+            bool showAllDots = chartPixelPoints.Count <= 16;
             for (int i = 0; i < chartPixelPoints.Count; i++)
             {
+                bool isPeak = i == peakIdx;
+                if (!showAllDots && !isPeak)
+                    continue;
                 if (pts[i].GetMetricValue(activeMetric) <= 0 && chartPixelPoints.Count > 1)
                     continue;
+
                 var p = chartPixelPoints[i];
                 var dot = new Ellipse
                 {
-                    Width = i == peakIdx ? 7.5 : 5,
-                    Height = i == peakIdx ? 7.5 : 5,
+                    Width = isPeak ? 6.5 : 4.5,
+                    Height = isPeak ? 6.5 : 4.5,
                     Fill = strokeBrush,
                 };
                 Canvas.SetLeft(dot, p.X - dot.Width / 2);
@@ -1434,8 +1925,8 @@ public partial class TokenUsageWindow : Window
             var pk = chartPixelPoints[peakIdx];
             var badge = new Border
             {
-                Background = Freeze(Color.FromArgb(0xE8, 0x1A, 0x22, 0x34)),
-                BorderBrush = strokeBrush,
+                Background = Freeze(Color.FromArgb(0xDD, 0x16, 0x1B, 0x26)),
+                BorderBrush = Freeze(Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(5),
                 Padding = new Thickness(6, 1, 6, 1),
@@ -1449,7 +1940,7 @@ public partial class TokenUsageWindow : Window
             };
             badge.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double bx = Math.Clamp(pk.X - badge.DesiredSize.Width / 2, padLeft, w - padRight - badge.DesiredSize.Width);
-            double by = Math.Max(2, pk.Y - badge.DesiredSize.Height - 6);
+            double by = Math.Max(1, pk.Y - badge.DesiredSize.Height - 6);
             Canvas.SetLeft(badge, bx);
             Canvas.SetTop(badge, by);
             TrendChartCanvas.Children.Add(badge);
@@ -1462,7 +1953,7 @@ public partial class TokenUsageWindow : Window
         if ((pts.Count - 1) % step != 0 && pts.Count > 1)
         {
             int last = pts.Count - 1;
-            if (chartPixelPoints[last].X - chartPixelPoints[(pts.Count - 1) / step * step].X > 42)
+            if (chartPixelPoints[last].X - chartPixelPoints[(pts.Count - 1) / step * step].X > 44)
                 DrawXAxisTick(pts[last].AxisLabel, chartPixelPoints[last].X, baselineY + 6);
         }
     }
@@ -1478,7 +1969,7 @@ public partial class TokenUsageWindow : Window
     {
         if (tokens <= 0) return;
         double segH = Math.Max(1.2, (tokens / yCeiling) * plotH);
-        double topY = Math.Max(26, curBottomY - segH);
+        double topY = Math.Max(24, curBottomY - segH);
         double actualH = Math.Max(0, curBottomY - topY);
         if (actualH <= 0) return;
 
@@ -1501,9 +1992,10 @@ public partial class TokenUsageWindow : Window
         var lbl = new TextBlock
         {
             Text = text,
-            FontSize = 11.5,
+            FontSize = 11,
             Foreground = AxisLabelBrush,
         };
+        lbl.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
         lbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         Canvas.SetLeft(lbl, centerX - lbl.DesiredSize.Width / 2);
         Canvas.SetTop(lbl, topY);
@@ -1545,23 +2037,23 @@ public partial class TokenUsageWindow : Window
         {
             X1 = pt.X,
             X2 = pt.X,
-            Y1 = 20,
-            Y2 = Math.Max(20, h - 28),
-            Stroke = Freeze(Color.FromArgb(0x88, strokeColor.R, strokeColor.G, strokeColor.B)),
+            Y1 = 18,
+            Y2 = Math.Max(18, h - 26),
+            Stroke = Freeze(Color.FromArgb(0x66, strokeColor.R, strokeColor.G, strokeColor.B)),
             StrokeThickness = 1,
             StrokeDashArray = new DoubleCollection { 3, 3 },
         });
 
         var ring = new Ellipse
         {
-            Width = 9,
-            Height = 9,
-            Fill = Freeze(Color.FromRgb(0x15, 0x1A, 0x24)),
+            Width = 8.5,
+            Height = 8.5,
+            Fill = Freeze(Color.FromRgb(0x12, 0x16, 0x1F)),
             Stroke = strokeBrush,
-            StrokeThickness = 2.3,
+            StrokeThickness = 2.0,
         };
-        Canvas.SetLeft(ring, pt.X - 4.5);
-        Canvas.SetTop(ring, pt.Y - 4.5);
+        Canvas.SetLeft(ring, pt.X - 4.25);
+        Canvas.SetTop(ring, pt.Y - 4.25);
         TrendOverlayCanvas.Children.Add(ring);
 
         var tipBox = BuildChartTooltipCard(bucket, activeMetric, strokeBrush);
@@ -1570,7 +2062,7 @@ public partial class TokenUsageWindow : Window
         double tx = pt.X + 14;
         if (tx + tipBox.DesiredSize.Width > w - 8)
             tx = Math.Max(8, pt.X - tipBox.DesiredSize.Width - 14);
-        double ty = Math.Clamp(pt.Y - tipBox.DesiredSize.Height / 2, 6, Math.Max(6, h - tipBox.DesiredSize.Height - 28));
+        double ty = Math.Clamp(pt.Y - tipBox.DesiredSize.Height / 2, 6, Math.Max(6, h - tipBox.DesiredSize.Height - 26));
 
         Canvas.SetLeft(tipBox, Math.Round(tx));
         Canvas.SetTop(tipBox, Math.Round(ty));
@@ -1579,31 +2071,29 @@ public partial class TokenUsageWindow : Window
 
     private static FrameworkElement BuildChartTooltipCard(ChartBucketPoint bucket, ChartMetricKind activeMetric, Brush accentBrush)
     {
-        var content = new StackPanel { Margin = new Thickness(12, 9, 12, 10) };
+        var content = new StackPanel { Margin = new Thickness(11, 8, 11, 9) };
 
-        // Header: Date (left) + Turns & Cost (right)
         var header = new DockPanel();
         var turnsCost = new TextBlock
         {
             Text = $"{bucket.TurnCount} ход. · {TokenPricing.FormatApproxUsd(bucket.CostUsd)}",
-            FontSize = 11.5,
+            FontSize = 11,
             Foreground = TextSubtleBrush,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(16, 0, 0, 0),
+            Margin = new Thickness(14, 0, 0, 0),
         };
         DockPanel.SetDock(turnsCost, Dock.Right);
         header.Children.Add(turnsCost);
         header.Children.Add(new TextBlock
         {
             Text = bucket.TooltipTitle,
-            FontSize = 12,
+            FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = TextPrimaryBrush,
             VerticalAlignment = VerticalAlignment.Center,
         });
         content.Children.Add(header);
 
-        // Hero value for currently selected chart metric
         var (heroVal, heroUnit) = FormatChartTooltipHero(bucket, activeMetric);
         var heroRow = new StackPanel
         {
@@ -1613,8 +2103,8 @@ public partial class TokenUsageWindow : Window
         heroRow.Children.Add(new TextBlock
         {
             Text = heroVal,
-            FontSize = 17,
-            FontWeight = FontWeights.Bold,
+            FontSize = 16,
+            FontWeight = FontWeights.SemiBold,
             Foreground = accentBrush,
             VerticalAlignment = VerticalAlignment.Bottom,
         });
@@ -1623,7 +2113,7 @@ public partial class TokenUsageWindow : Window
             heroRow.Children.Add(new TextBlock
             {
                 Text = heroUnit,
-                FontSize = 11.5,
+                FontSize = 11,
                 Foreground = TextDimBrush,
                 Margin = new Thickness(6, 0, 0, 2),
                 VerticalAlignment = VerticalAlignment.Bottom,
@@ -1631,38 +2121,35 @@ public partial class TokenUsageWindow : Window
         }
         content.Children.Add(heroRow);
 
-        // Divider
-        var dividerBrush = Freeze(Color.FromRgb(0x25, 0x2F, 0x43));
+        var dividerBrush = Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
         content.Children.Add(new Border
         {
             Height = 1,
             Background = dividerBrush,
-            Margin = new Thickness(0, 7, 0, 7),
+            Margin = new Thickness(0, 6, 0, 6),
         });
 
-        // 2x2 token breakdown grid with color dots & crisp right-aligned numbers
         var tokGrid = new Grid();
         tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+        tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
         tokGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         tokGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        tokGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(4) });
+        tokGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(3) });
         tokGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        AddTooltipMetricCell(tokGrid, 0, 0, StackInputBrush, "In", TokenPricing.FormatCompactTokens(bucket.InputTokens));
-        AddTooltipMetricCell(tokGrid, 0, 2, StackThinkBrush, "Think", TokenPricing.FormatCompactTokens(bucket.ThinkingTokens));
+        AddTooltipMetricCell(tokGrid, 0, 0, StackCacheBrush, "Кэш", TokenPricing.FormatCompactTokens(bucket.CacheTokens));
+        AddTooltipMetricCell(tokGrid, 0, 2, StackInputBrush, "In", TokenPricing.FormatCompactTokens(bucket.InputTokens));
         AddTooltipMetricCell(tokGrid, 2, 0, StackOutputBrush, "Out", TokenPricing.FormatCompactTokens(bucket.OutputTokens));
-        AddTooltipMetricCell(tokGrid, 2, 2, StackCacheBrush, "Cache", TokenPricing.FormatCompactTokens(bucket.CacheTokens));
+        AddTooltipMetricCell(tokGrid, 2, 2, StackThinkBrush, "Thk", TokenPricing.FormatCompactTokens(bucket.ThinkingTokens));
         content.Children.Add(tokGrid);
 
-        // Speed & TTFT footer strip (when timing data exists)
         if (bucket.TokensPerSecond > 0)
         {
             content.Children.Add(new Border
             {
                 Height = 1,
                 Background = dividerBrush,
-                Margin = new Thickness(0, 7, 0, 7),
+                Margin = new Thickness(0, 6, 0, 6),
             });
 
             var speedGrid = new Grid();
@@ -1676,13 +2163,13 @@ public partial class TokenUsageWindow : Window
             content.Children.Add(speedGrid);
         }
 
-        return WrapTooltipCard(content, accentBrush, minWidth: 238, shadowBlur: 18);
+        return WrapTooltipCard(content, minWidth: 224, shadowBlur: 14);
     }
 
-    private static Grid WrapTooltipCard(UIElement content, Brush? topAccentBrush, double minWidth, double shadowBlur)
+    private static Grid WrapTooltipCard(UIElement content, double minWidth, double shadowBlur)
     {
-        var bgBrush = Freeze(Color.FromRgb(0x0E, 0x13, 0x1D));
-        var borderBrush = Freeze(Color.FromRgb(0x3B, 0x4B, 0x68));
+        var bgBrush = Freeze(Color.FromArgb(0xF4, 0x11, 0x15, 0x1F));
+        var borderBrush = Freeze(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF));
 
         var root = new Grid
         {
@@ -1691,41 +2178,27 @@ public partial class TokenUsageWindow : Window
             SnapsToDevicePixels = true,
         };
 
-        // Shadow lives on a separate sibling backdrop so WPF keeps crisp ClearType text rendering on the foreground content
         root.Children.Add(new Border
         {
             Background = bgBrush,
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(8),
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
                 BlurRadius = shadowBlur,
-                ShadowDepth = 4,
+                ShadowDepth = 3,
                 Direction = 270,
-                Opacity = 0.72,
+                Opacity = 0.55,
             },
         });
-
-        var inner = new StackPanel();
-        if (topAccentBrush is not null)
-        {
-            inner.Children.Add(new Border
-            {
-                Height = 2,
-                Background = topAccentBrush,
-                Margin = new Thickness(8, 0, 8, 0),
-                CornerRadius = new CornerRadius(0, 0, 2, 2),
-            });
-        }
-        inner.Children.Add(content);
 
         root.Children.Add(new Border
         {
             Background = bgBrush,
             BorderBrush = borderBrush,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(9),
-            Child = inner,
+            CornerRadius = new CornerRadius(8),
+            Child = content,
         });
 
         return root;
@@ -1750,7 +2223,7 @@ public partial class TokenUsageWindow : Window
         var valTxt = new TextBlock
         {
             Text = value,
-            FontSize = 12,
+            FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = TextPrimaryBrush,
             VerticalAlignment = VerticalAlignment.Center,
@@ -1762,8 +2235,8 @@ public partial class TokenUsageWindow : Window
         var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new Ellipse
         {
-            Width = 6.5,
-            Height = 6.5,
+            Width = 6,
+            Height = 6,
             Fill = dotBrush,
             Margin = new Thickness(0, 0, 5, 0),
             VerticalAlignment = VerticalAlignment.Center,
@@ -1771,7 +2244,7 @@ public partial class TokenUsageWindow : Window
         left.Children.Add(new TextBlock
         {
             Text = label,
-            FontSize = 11.5,
+            FontSize = 11,
             Foreground = TextSubtleBrush,
             VerticalAlignment = VerticalAlignment.Center,
         });
@@ -1788,14 +2261,14 @@ public partial class TokenUsageWindow : Window
         sp.Children.Add(new TextBlock
         {
             Text = label,
-            FontSize = 10.5,
+            FontSize = 10,
             Foreground = TextDimBrush,
             HorizontalAlignment = align,
         });
         sp.Children.Add(new TextBlock
         {
             Text = value,
-            FontSize = 12.5,
+            FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Foreground = valueBrush,
             HorizontalAlignment = align,
@@ -1813,25 +2286,112 @@ public partial class TokenUsageWindow : Window
 
     private void ChartMode_Checked(object sender, RoutedEventArgs e)
     {
-        if (StackModeRadio is null) return;
+        if (!isUiReady || StackModeRadio is null)
+            return;
+
         isStackedChartMode = StackModeRadio.IsChecked == true;
         if (currentSnapshot is not null)
             RenderChart();
     }
 
-    private void MetricTab_Checked(object sender, RoutedEventArgs e)
+    private void MetricCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (sender is RadioButton { Tag: string tag } && Enum.TryParse<ChartMetricKind>(tag, out var parsed))
+        if (!isUiReady || suppressFilterEvents)
+            return;
+
+        if (MetricCombo.SelectedItem is MetricChoice mc)
         {
-            selectedChartMetric = parsed;
+            selectedChartMetric = mc.Metric;
             if (currentSnapshot is not null)
                 RenderChart();
+        }
+    }
+
+    private void MixLegendItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string metricName } ||
+            !Enum.TryParse<ChartMetricKind>(metricName, out var metric))
+        {
+            return;
+        }
+
+        if (isStackedChartMode)
+            LineModeRadio.IsChecked = true;
+
+        if (MetricCombo.ItemsSource is IList<MetricChoice> choices)
+        {
+            for (int i = 0; i < choices.Count; i++)
+            {
+                if (choices[i].Metric == metric)
+                {
+                    MetricCombo.SelectedIndex = i;
+                    break;
+                }
+            }
         }
     }
 
     #endregion
 
     #region 365-Day Activity Heatmap (Render + Hover + Day Click Cross-Filter)
+
+    private HeatmapSummary GetDisplayHeatmap(TokenDashboardSnapshot snap) =>
+        isHeatmapHalfYear
+            ? TokenUsageAggregator.SliceHeatmap(snap.Heatmap, 26)
+            : snap.Heatmap;
+
+    private void UpdateHeatmapSubtitle(HeatmapSummary hm)
+    {
+        if (hm.PeakDateLocal.HasValue && hm.PeakDayTokens > 0)
+        {
+            HeatmapSubtitleText.Text =
+                $"{hm.ActiveDaysCount} дн. · пик {hm.PeakDateLocal.Value:dd.MM} ({TokenPricing.FormatCompactTokens(hm.PeakDayTokens)})";
+        }
+        else
+        {
+            HeatmapSubtitleText.Text = "0 акт. дн.";
+        }
+    }
+
+    internal void SetHeatmapHalfYear(bool halfYear)
+    {
+        isHeatmapHalfYear = halfYear;
+        if (isUiReady)
+        {
+            if (halfYear && HeatmapHalfYearRadio.IsChecked != true)
+                HeatmapHalfYearRadio.IsChecked = true;
+            else if (!halfYear && HeatmapYearRadio.IsChecked != true)
+                HeatmapYearRadio.IsChecked = true;
+
+            if (currentSnapshot is not null)
+                UpdateHeatmapSubtitle(GetDisplayHeatmap(currentSnapshot));
+            RenderHeatmap();
+        }
+    }
+
+    private void HeatmapSpan_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || sender is not RadioButton rb)
+            return;
+
+        isHeatmapHalfYear = ReferenceEquals(rb, HeatmapHalfYearRadio);
+        if (currentSnapshot is not null)
+            UpdateHeatmapSubtitle(GetDisplayHeatmap(currentSnapshot));
+        RenderHeatmap();
+    }
+
+    internal static (double CellSize, double Gap, double HostHeight) ComputeHeatmapLayout(double canvasWidth, int totalWeeks)
+    {
+        const double padLeft = 22.0;
+        const double padTop = 18.0;
+        double gap = totalWeeks <= 30 ? 3.2 : 2.2;
+        double availW = Math.Max(40.0, canvasWidth - padLeft - 2.0);
+        int cols = Math.Max(1, totalWeeks);
+        double cellSize = Math.Clamp((availW - gap * (cols - 1)) / cols, 5.0, 20.0);
+        double gridH = 7.0 * cellSize + 6.0 * gap;
+        double hostHeight = Math.Max(92.0, Math.Ceiling(padTop + gridH + 4.0));
+        return (cellSize, gap, hostHeight);
+    }
 
     private void RenderHeatmap()
     {
@@ -1842,23 +2402,21 @@ public partial class TokenUsageWindow : Window
         if (currentSnapshot is null)
             return;
 
-        var hm = currentSnapshot.Heatmap;
+        var hm = GetDisplayHeatmap(currentSnapshot);
         double w = HeatmapCanvas.ActualWidth;
-        double h = HeatmapCanvas.ActualHeight;
-        if (w < 80 || h < 50 || hm.TotalWeeks <= 0)
+        if (w < 80 || hm.TotalWeeks <= 0)
             return;
 
-        const double padLeft = 24;
-        const double padTop = 17;
-        const double gap = 2.4;
+        const double padLeft = 22.0;
+        const double padTop = 18.0;
+        var (cellSize, gap, desiredHostHeight) = ComputeHeatmapLayout(w, hm.TotalWeeks);
+        if (double.IsNaN(HeatmapHostGrid.Height) || Math.Abs(HeatmapHostGrid.Height - desiredHostHeight) > 0.5)
+            HeatmapHostGrid.Height = desiredHostHeight;
 
-        double availW = Math.Max(40, w - padLeft - 2);
-        double availH = Math.Max(30, h - padTop - 2);
-
-        double maxCellByW = (availW - gap * (hm.TotalWeeks - 1)) / hm.TotalWeeks;
-        double maxCellByH = (availH - gap * 6) / 7.0;
-        double cellSize = Math.Clamp(Math.Min(maxCellByW, maxCellByH), 4.5, 13.5);
         double step = cellSize + gap;
+        double gridH = 7.0 * cellSize + 6.0 * gap;
+        double topOffset = padTop + Math.Max(0.0, (desiredHostHeight - padTop - 4.0 - gridH) / 2.0);
+        double corner = Math.Clamp(cellSize * 0.22, 1.8, 3.6);
 
         var dayLabels = new (int Row, string Text)[] { (0, "Пн"), (2, "Ср"), (4, "Пт") };
         foreach (var (row, txt) in dayLabels)
@@ -1866,12 +2424,12 @@ public partial class TokenUsageWindow : Window
             var lbl = new TextBlock
             {
                 Text = txt,
-                FontSize = 10.5,
-                Foreground = TextDimBrush,
+                FontSize = 10,
+                Foreground = HeatmapLabelBrush,
             };
             lbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             Canvas.SetLeft(lbl, 0);
-            Canvas.SetTop(lbl, padTop + row * step + (cellSize - lbl.DesiredSize.Height) / 2);
+            Canvas.SetTop(lbl, topOffset + row * step + (cellSize - lbl.DesiredSize.Height) / 2);
             HeatmapCanvas.Children.Add(lbl);
         }
 
@@ -1893,8 +2451,8 @@ public partial class TokenUsageWindow : Window
                     var mLbl = new TextBlock
                     {
                         Text = RuMonthsShort[month - 1],
-                        FontSize = 10.5,
-                        Foreground = TextDimBrush,
+                        FontSize = 10,
+                        Foreground = HeatmapLabelBrush,
                     };
                     mLbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                     Canvas.SetLeft(mLbl, x);
@@ -1909,7 +2467,7 @@ public partial class TokenUsageWindow : Window
         foreach (var cell in hm.Cells)
         {
             double x = padLeft + cell.WeekIndex * step;
-            double y = padTop + cell.DayOfWeekIndex * step;
+            double y = topOffset + cell.DayOfWeekIndex * step;
 
             if (cell.IsOutOfRange)
             {
@@ -1917,8 +2475,8 @@ public partial class TokenUsageWindow : Window
                 {
                     Width = cellSize,
                     Height = cellSize,
-                    CornerRadius = new CornerRadius(2.2),
-                    Background = Freeze(Color.FromArgb(0x20, 0x1C, 0x23, 0x31)),
+                    CornerRadius = new CornerRadius(corner),
+                    Background = Freeze(Color.FromArgb(0x16, 0x1C, 0x23, 0x31)),
                 };
                 Canvas.SetLeft(ghost, x);
                 Canvas.SetTop(ghost, y);
@@ -1933,10 +2491,10 @@ public partial class TokenUsageWindow : Window
             {
                 Width = cellSize,
                 Height = cellSize,
-                CornerRadius = new CornerRadius(2.4),
+                CornerRadius = new CornerRadius(corner),
                 Background = HeatmapFillBrushes[lvl],
-                BorderBrush = isSelected ? SelectedHeatmapStroke : HeatmapBorderBrushes[lvl],
-                BorderThickness = new Thickness(isSelected ? 1.8 : 0.8),
+                BorderBrush = isSelected ? SelectedHeatmapStroke : null,
+                BorderThickness = isSelected ? new Thickness(1.6) : new Thickness(0),
             };
             Canvas.SetLeft(box, x);
             Canvas.SetTop(box, y);
@@ -1978,9 +2536,9 @@ public partial class TokenUsageWindow : Window
         {
             Width = rect.Width + 2,
             Height = rect.Height + 2,
-            CornerRadius = new CornerRadius(3),
+            CornerRadius = new CornerRadius(2.5),
             BorderBrush = TextPrimaryBrush,
-            BorderThickness = new Thickness(1.4),
+            BorderThickness = new Thickness(1.2),
         };
         Canvas.SetLeft(highlight, rect.X - 1);
         Canvas.SetTop(highlight, rect.Y - 1);
@@ -1992,7 +2550,7 @@ public partial class TokenUsageWindow : Window
         double w = HeatmapCanvas.ActualWidth;
         double tx = Math.Clamp(rect.X + rect.Width / 2 - tipBox.DesiredSize.Width / 2, 2, Math.Max(2, w - tipBox.DesiredSize.Width - 2));
         double ty = rect.Y - tipBox.DesiredSize.Height - 8;
-        if (ty < -18)
+        if (ty < -14)
             ty = rect.Bottom + 8;
 
         Canvas.SetLeft(tipBox, Math.Round(tx));
@@ -2005,9 +2563,8 @@ public partial class TokenUsageWindow : Window
         string dowName = RuDayNamesShort[(int)hit.DateLocal.DayOfWeek];
         string dateLabel = $"{hit.DateLocal:dd.MM.yyyy} ({dowName})";
         bool hasActivity = hit.TotalTokens > 0;
-        var accentBrush = hasActivity ? AccentTextBrush : TextDimBrush;
 
-        var content = new StackPanel { Margin = new Thickness(11, 8, 11, 9) };
+        var content = new StackPanel { Margin = new Thickness(10, 7, 10, 8) };
 
         if (!hasActivity)
         {
@@ -2015,16 +2572,16 @@ public partial class TokenUsageWindow : Window
             row.Children.Add(new TextBlock
             {
                 Text = dateLabel,
-                FontSize = 12,
+                FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TextPrimaryBrush,
             });
             row.Children.Add(new TextBlock
             {
-                Text = "·  Нет активности",
-                FontSize = 11.5,
+                Text = "· Нет активности",
+                FontSize = 11,
                 Foreground = TextDimBrush,
-                Margin = new Thickness(8, 0, 0, 0),
+                Margin = new Thickness(7, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             });
             content.Children.Add(row);
@@ -2035,17 +2592,17 @@ public partial class TokenUsageWindow : Window
             var turnsCost = new TextBlock
             {
                 Text = $"{hit.TurnCount} ход. · {TokenPricing.FormatApproxUsd(hit.CostUsd)}",
-                FontSize = 11.5,
+                FontSize = 11,
                 Foreground = TextSubtleBrush,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(14, 0, 0, 0),
+                Margin = new Thickness(12, 0, 0, 0),
             };
             DockPanel.SetDock(turnsCost, Dock.Right);
             header.Children.Add(turnsCost);
             header.Children.Add(new TextBlock
             {
                 Text = dateLabel,
-                FontSize = 12,
+                FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TextPrimaryBrush,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -2060,15 +2617,15 @@ public partial class TokenUsageWindow : Window
             heroRow.Children.Add(new TextBlock
             {
                 Text = TokenPricing.FormatCompactTokens(hit.TotalTokens),
-                FontSize = 16,
-                FontWeight = FontWeights.Bold,
-                Foreground = accentBrush,
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = AccentTextBrush,
                 VerticalAlignment = VerticalAlignment.Bottom,
             });
             heroRow.Children.Add(new TextBlock
             {
                 Text = "токенов",
-                FontSize = 11.5,
+                FontSize = 11,
                 Foreground = TextDimBrush,
                 Margin = new Thickness(6, 0, 0, 2),
                 VerticalAlignment = VerticalAlignment.Bottom,
@@ -2080,8 +2637,8 @@ public partial class TokenUsageWindow : Window
                 content.Children.Add(new Border
                 {
                     Height = 1,
-                    Background = Freeze(Color.FromRgb(0x25, 0x2F, 0x43)),
-                    Margin = new Thickness(0, 6, 0, 6),
+                    Background = Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)),
+                    Margin = new Thickness(0, 5, 0, 5),
                 });
 
                 var speedGrid = new Grid();
@@ -2094,7 +2651,7 @@ public partial class TokenUsageWindow : Window
             }
         }
 
-        return WrapTooltipCard(content, hasActivity ? accentBrush : null, minWidth: hasActivity ? 210 : 185, shadowBlur: 16);
+        return WrapTooltipCard(content, minWidth: hasActivity ? 196 : 178, shadowBlur: 12);
     }
 
     private void HeatmapHost_MouseLeave(object sender, MouseEventArgs e) =>
@@ -2120,7 +2677,96 @@ public partial class TokenUsageWindow : Window
 
     #endregion
 
-    #region Helpers (Dropdowns, Monotone Curve, Pagination, Sorting)
+    #region Header & Filter Controls
+
+    private void PeriodRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || sender is not RadioButton { Tag: string tag })
+            return;
+
+        selectedPeriodDays = tag == "All"
+            ? null
+            : int.TryParse(tag, NumberStyles.Integer, CultureInfo.InvariantCulture, out int days)
+                ? days
+                : 30;
+        selectedSpecificDay = null;
+
+        if (!suppressFilterEvents && currentScan is not null && IsActiveProviderAvailable())
+            RebuildDashboard(resetPages: true);
+    }
+
+    private void GranularityRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || sender is not RadioButton { Tag: string tag })
+            return;
+
+        selectedGranularity = tag == "ByHour" ? ChartGranularity.ByHour : ChartGranularity.ByDay;
+
+        if (!suppressFilterEvents && currentScan is not null && IsActiveProviderAvailable())
+            RebuildDashboard(resetPages: false);
+    }
+
+    private void FilterToggleBtn_Click(object sender, RoutedEventArgs e) =>
+        SetFilterDrawerOpen(!isFilterDrawerOpen);
+
+    private void MoreMenuBtn_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e) =>
+        wasMoreMenuOpenBeforeClick = MoreMenuPopup.IsOpen;
+
+    private void MoreMenuBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (wasMoreMenuOpenBeforeClick)
+        {
+            wasMoreMenuOpenBeforeClick = false;
+            MoreMenuPopup.IsOpen = false;
+            return;
+        }
+        MoreMenuPopup.IsOpen = true;
+    }
+
+    private async void RefreshBtn_Click(object sender, RoutedEventArgs e)
+    {
+        bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+        await RunScanAsync(forceRescan: shiftHeld);
+    }
+
+    private async void RefreshMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        MoreMenuPopup.IsOpen = false;
+        await RunScanAsync(forceRescan: false);
+    }
+
+    private async void RescanMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        MoreMenuPopup.IsOpen = false;
+        await RunScanAsync(forceRescan: true);
+    }
+
+    private void FilterControl_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || suppressFilterEvents || currentScan is null || !IsActiveProviderAvailable())
+            return;
+
+        RebuildDashboard(resetPages: true);
+    }
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        bool empty = string.IsNullOrEmpty(SearchBox.Text);
+        SearchPlaceholderText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        ClearSearchBtn.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+
+        if (!isUiReady || suppressFilterEvents || currentScan is null || !IsActiveProviderAvailable())
+            return;
+
+        RebuildDashboard(resetPages: true);
+    }
+
+    private void ClearSearchBtn_Click(object sender, RoutedEventArgs e) =>
+        SearchBox.Text = string.Empty;
+
+    #endregion
+
+    #region Helpers (Dropdowns, Curve, Pagination, Sorting, Formatters)
 
     private void RefreshDynamicDropdowns(TokenDashboardSnapshot snap)
     {
@@ -2152,18 +2798,19 @@ public partial class TokenUsageWindow : Window
     private static IReadOnlyList<T> Paginate<T>(
         IReadOnlyList<T> allItems,
         ref int pageIndex,
-        FrameworkElement pagerBar,
-        TextBlock infoText,
+        FrameworkElement footerBar,
+        TextBlock shownText,
+        FrameworkElement pagerControls,
         TextBlock pageLabel,
         Button prevBtn,
         Button nextBtn)
     {
         int total = allItems.Count;
-        if (total <= TablePageSize)
+        if (total <= 0)
         {
             pageIndex = 0;
-            pagerBar.Visibility = Visibility.Collapsed;
-            return allItems;
+            footerBar.Visibility = Visibility.Collapsed;
+            return Array.Empty<T>();
         }
 
         int totalPages = (total + TablePageSize - 1) / TablePageSize;
@@ -2174,11 +2821,20 @@ public partial class TokenUsageWindow : Window
 
         int from = skip + 1;
         int to = skip + slice.Count;
-        pageLabel.Text = $"Стр. {pageIndex + 1} из {totalPages}";
-        infoText.Text = $"({from}–{to} из {total})";
-        prevBtn.IsEnabled = pageIndex > 0;
-        nextBtn.IsEnabled = pageIndex < totalPages - 1;
-        pagerBar.Visibility = Visibility.Visible;
+        shownText.Text = $"{from}–{to} из {total}";
+        footerBar.Visibility = Visibility.Visible;
+
+        if (totalPages <= 1)
+        {
+            pagerControls.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            pagerControls.Visibility = Visibility.Visible;
+            pageLabel.Text = $"{pageIndex + 1} / {totalPages}";
+            prevBtn.IsEnabled = pageIndex > 0;
+            nextBtn.IsEnabled = pageIndex < totalPages - 1;
+        }
 
         return slice;
     }
@@ -2293,45 +2949,13 @@ public partial class TokenUsageWindow : Window
         return geom;
     }
 
-    private void FilterControl_Changed(object sender, RoutedEventArgs e)
+    private static Brush GetSurfaceDotBrush(SessionSurfaceKind surface) => surface switch
     {
-        if (suppressFilterEvents || currentScan is null)
-            return;
-
-        if (ReferenceEquals(sender, PeriodCombo))
-            selectedSpecificDay = null;
-
-        RebuildDashboard(resetPages: true);
-    }
-
-    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        bool empty = string.IsNullOrEmpty(SearchBox.Text);
-        SearchPlaceholderText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
-        ClearSearchBtn.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
-
-        if (suppressFilterEvents || currentScan is null)
-            return;
-
-        RebuildDashboard(resetPages: true);
-    }
-
-    private void ClearSearchBtn_Click(object sender, RoutedEventArgs e) =>
-        SearchBox.Text = string.Empty;
-
-    private async void RefreshBtn_Click(object sender, RoutedEventArgs e) =>
-        await RunScanAsync(forceRescan: false);
-
-    private async void RescanBtn_Click(object sender, RoutedEventArgs e) =>
-        await RunScanAsync(forceRescan: true);
-
-    private static (Brush Bg, Brush Border, Brush Fg) GetSurfaceBrushes(SessionSurfaceKind surface) => surface switch
-    {
-        SessionSurfaceKind.Cli => (CliBg, CliBorder, CliFg),
-        SessionSurfaceKind.T3 => (T3Bg, T3Border, T3Fg),
-        SessionSurfaceKind.Subagent => (SubagentBg, SubagentBorder, SubagentFg),
-        SessionSurfaceKind.Swarm => (SwarmBg, SwarmBorder, SwarmFg),
-        _ => (VsCodeBg, VsCodeBorder, VsCodeFg),
+        SessionSurfaceKind.Cli => CliDotBrush,
+        SessionSurfaceKind.T3 => T3DotBrush,
+        SessionSurfaceKind.Subagent => SubagentDotBrush,
+        SessionSurfaceKind.Swarm => SwarmDotBrush,
+        _ => VsCodeDotBrush,
     };
 
     private static Color GetMetricColor(ChartMetricKind metric) => metric switch
@@ -2339,7 +2963,7 @@ public partial class TokenUsageWindow : Window
         ChartMetricKind.InputTokens => Color.FromRgb(0x60, 0xA5, 0xFA),
         ChartMetricKind.ThinkingTokens => Color.FromRgb(0x2D, 0xD4, 0xBF),
         ChartMetricKind.OutputTokens => Color.FromRgb(0xA7, 0x8B, 0xFA),
-        ChartMetricKind.CacheTokens => Color.FromRgb(0x4A, 0xDE, 0x80),
+        ChartMetricKind.CacheTokens => Color.FromRgb(0x34, 0xD3, 0x99),
         ChartMetricKind.TurnCount => Color.FromRgb(0x38, 0xBD, 0xF8),
         ChartMetricKind.CostUsd => Color.FromRgb(0xFB, 0xBF, 0x24),
         ChartMetricKind.TokensPerSecond => Color.FromRgb(0x22, 0xD3, 0xEE),
@@ -2360,14 +2984,77 @@ public partial class TokenUsageWindow : Window
         _ => TokenPricing.FormatCompactTokens(snap.TotalTokens),
     };
 
-    private static string FormatMetricAxisValue(double value, ChartMetricKind metric) => metric switch
+    internal static double ComputeNiceChartCeiling(double maxVal, ChartMetricKind metric)
     {
-        ChartMetricKind.TurnCount => ((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture),
-        ChartMetricKind.CostUsd => $"${value.ToString("F2", CultureInfo.InvariantCulture)}",
-        ChartMetricKind.TokensPerSecond => $"{Math.Round(value).ToString(CultureInfo.InvariantCulture)} t/s",
-        ChartMetricKind.AvgTtftSeconds => $"{value.ToString("F1", CultureInfo.InvariantCulture)}с",
-        _ => TokenPricing.FormatCompactTokens((long)Math.Round(value)),
-    };
+        if (maxVal <= 0)
+            return 1.0;
+
+        if (metric == ChartMetricKind.TokensPerSecond)
+        {
+            double targetSpeed = maxVal * 1.12;
+            if (targetSpeed <= 100.0)
+                return Math.Ceiling(targetSpeed / 25.0) * 25.0;
+            if (targetSpeed <= 500.0)
+                return Math.Ceiling(targetSpeed / 50.0) * 50.0;
+            return Math.Ceiling(targetSpeed / 100.0) * 100.0;
+        }
+
+        double target = maxVal * 1.10;
+        double exp = Math.Floor(Math.Log10(target));
+        double pow10 = Math.Pow(10.0, exp);
+        double norm = target / pow10;
+
+        ReadOnlySpan<double> steps = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+        double chosen = 10.0;
+        foreach (double step in steps)
+        {
+            if (norm <= step + 1e-9)
+            {
+                chosen = step;
+                break;
+            }
+        }
+
+        return chosen * pow10;
+    }
+
+    internal static string FormatMetricAxisValue(double value, ChartMetricKind metric)
+    {
+        if (Math.Abs(value) < 1e-9)
+        {
+            return metric switch
+            {
+                ChartMetricKind.CostUsd => "$0",
+                ChartMetricKind.TokensPerSecond => "0 t/s",
+                ChartMetricKind.AvgTtftSeconds => "0с",
+                _ => "0",
+            };
+        }
+
+        return metric switch
+        {
+            ChartMetricKind.TurnCount => ((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture),
+            ChartMetricKind.CostUsd => value >= 1.0 && Math.Abs(value - Math.Round(value)) < 0.01
+                ? $"${((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture)}"
+                : Math.Abs(value * 10.0 - Math.Round(value * 10.0)) < 0.05
+                    ? $"${value.ToString("0.#", CultureInfo.InvariantCulture)}"
+                    : $"${value.ToString("F2", CultureInfo.InvariantCulture)}",
+            ChartMetricKind.TokensPerSecond => $"{Math.Round(value).ToString(CultureInfo.InvariantCulture)} t/s",
+            ChartMetricKind.AvgTtftSeconds => $"{value.ToString("0.#", CultureInfo.InvariantCulture)}с",
+            _ => FormatAxisCompactTokens(value),
+        };
+    }
+
+    private static string FormatAxisCompactTokens(double value)
+    {
+        if (value >= 1_000_000_000.0)
+            return $"{(value / 1_000_000_000.0).ToString("0.##", CultureInfo.InvariantCulture)}B";
+        if (value >= 1_000_000.0)
+            return $"{(value / 1_000_000.0).ToString("0.##", CultureInfo.InvariantCulture)}M";
+        if (value >= 1_000.0)
+            return $"{(value / 1_000.0).ToString("0.##", CultureInfo.InvariantCulture)}K";
+        return ((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture);
+    }
 
     private static string FormatMetricPointValue(double value, ChartMetricKind metric) => metric switch
     {
@@ -2414,19 +3101,6 @@ public partial class TokenUsageWindow : Window
         return hours > 0 ? $"{hours}ч {mins}м" : $"{mins}м {remSec}с";
     }
 
-    private static string FormatSpeedTooltip(
-        double streamTokPerSec,
-        double e2eTokPerSec,
-        double avgTtftSec,
-        long streamDurationMs,
-        long ttftMs)
-    {
-        return $"Генерация (стриминг): {streamTokPerSec.ToString("F1", CultureInfo.InvariantCulture)} tok/s\n" +
-               $"E2E (с ожиданием TTFT): {e2eTokPerSec.ToString("F1", CultureInfo.InvariantCulture)} tok/s\n" +
-               $"Средний TTFT: {FormatTtftCompact(avgTtftSec)}\n" +
-               $"Время стриминга: {FormatDurationCompact(streamDurationMs)} · Ожидание TTFT: {FormatDurationCompact(ttftMs)}";
-    }
-
     private static Brush GetSpeedBrush(double tokPerSec) => tokPerSec switch
     {
         >= 180.0 => FastSpeedBrush,
@@ -2434,6 +3108,29 @@ public partial class TokenUsageWindow : Window
         > 0.0 => SlowSpeedBrush,
         _ => TextDimBrush,
     };
+
+    internal static string FormatRelativeUpdatedAt(long updatedAtMs, DateTimeOffset? nowOverride = null)
+    {
+        if (updatedAtMs <= 0)
+            return "—";
+
+        var now = (nowOverride ?? DateTimeOffset.Now).ToLocalTime();
+        var dt = DateTimeOffset.FromUnixTimeMilliseconds(updatedAtMs).ToLocalTime();
+        var diff = now - dt;
+
+        if (diff.TotalMinutes < 2.0 && diff.TotalMinutes >= -1.0)
+            return "сейчас";
+        if (diff.TotalMinutes >= 2.0 && diff.TotalMinutes < 60.0)
+            return $"{(int)Math.Floor(diff.TotalMinutes)} мин";
+        if (diff.TotalHours >= 1.0 && diff.TotalHours < 24.0 && dt.Date == now.Date)
+            return $"{(int)Math.Floor(diff.TotalHours)} ч";
+        if (dt.Date == now.Date.AddDays(-1))
+            return "Вчера";
+
+        return dt.Year == now.Year
+            ? dt.ToString("dd.MM", CultureInfo.InvariantCulture)
+            : dt.ToString("dd.MM.yy", CultureInfo.InvariantCulture);
+    }
 
     private static string FormatUpdatedAt(long updatedAtMs)
     {
@@ -2445,11 +3142,69 @@ public partial class TokenUsageWindow : Window
             : local.ToString("dd.MM.yy, HH:mm", CultureInfo.InvariantCulture);
     }
 
+    private static (Geometry Data, Brush? Fill, Brush? Stroke, double StrokeThickness) ResolveModelBrandIcon(
+        string? modelDisplayName,
+        string? providerName)
+    {
+        string combined = $"{modelDisplayName} {providerName}";
+        if (combined.Contains("claude", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("sonnet", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("opus", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("haiku", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("anthropic", StringComparison.OrdinalIgnoreCase))
+        {
+            return (ClaudeSparkGeom, null, ClaudeBrandBrush, 2.0);
+        }
+
+        if (combined.Contains("gpt", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("codex", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("openai", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("o1-", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("o3-", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("o4-", StringComparison.OrdinalIgnoreCase))
+        {
+            return (OpenAiHexGeom, null, OpenAiBrandBrush, 1.65);
+        }
+
+        return (GeminiStarGeom, GeminiStarBrush, null, 0.0);
+    }
+
+    private static LinearGradientBrush CreateGeminiGradientBrush()
+    {
+        var b = new LinearGradientBrush(
+            Color.FromRgb(0x4E, 0x8C, 0xFF),
+            Color.FromRgb(0x9B, 0x72, 0xF2),
+            new Point(0, 1),
+            new Point(1, 0));
+        b.Freeze();
+        return b;
+    }
+
+    private static Color ParseColorOrDefault(string? hex, Color fallback)
+    {
+        if (string.IsNullOrWhiteSpace(hex))
+            return fallback;
+        try
+        {
+            if (ColorConverter.ConvertFromString(hex) is Color c)
+                return c;
+        }
+        catch { }
+        return fallback;
+    }
+
     private static SolidColorBrush Freeze(Color c)
     {
         var b = new SolidColorBrush(c);
         b.Freeze();
         return b;
+    }
+
+    private static Geometry FreezeGeom(string pathData)
+    {
+        var g = Geometry.Parse(pathData);
+        g.Freeze();
+        return g;
     }
 
     #endregion

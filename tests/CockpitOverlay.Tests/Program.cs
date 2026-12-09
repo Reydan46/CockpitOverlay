@@ -53,6 +53,8 @@ internal static class Program
         Run("TaskbarWidget: dirty-check (Skip / MoveOnly / FullRender), кэш замороженных кистей и TrimWorkingSet", TestTaskbarWidgetRenderOptimization);
         Run("TaskbarWidget: фиксированное позиционирование и конвертация offset при изменении трея", TestTaskbarWidgetFixedPosition);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
+        Run("TokenUsageProviderCatalog & Aggregator: провайдеры Antigravity/Codex/Claude, фильтр и CacheSavingsUsd", TestTokenUsageProvidersAndFilter);
+        Run("TokenUsageWindow: XAML-инициализация в STA, вкладки, провайдеры, фильтры и зум", TestTokenUsageWindowLifecycle);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
         Run("QuotaPopupWindow: форматирование бейджей/email, XAML-инициализация в STA и аккордеон", TestQuotaPopupFormattingAndLifecycle);
@@ -811,6 +813,15 @@ internal static class Program
         AssertEqual(TokenPricing.FormatCompactTokens(184_398_006), "184.40M", "Compact M");
         AssertEqual(TokenPricing.FormatCompactTokens(859_051), "859.1K", "Compact K");
         AssertEqual(TokenPricing.FormatGroupedInt(22_125_872), "22 125 872", "Space-grouped int");
+
+        // Cache savings: (inputRate - cacheReadRate) * cacheReadTokens / 1M
+        double geminiSavings = TokenPricing.EstimateCacheSavingsUsd("Gemini 4 Neon (Medium)", "Google Gemini", 10_000_000);
+        Assert(Math.Abs(geminiSavings - 4.50) < 0.001, $"Gemini 10M cache savings = $4.50, got {geminiSavings}");
+        double claudeSavings = TokenPricing.EstimateCacheSavingsUsd("Claude Sonnet 4.5", "Anthropic", 1_000_000);
+        Assert(Math.Abs(claudeSavings - 2.70) < 0.001, $"Claude Sonnet 1M cache savings = $2.70, got {claudeSavings}");
+        double openaiSavings = TokenPricing.EstimateCacheSavingsUsd("GPT-5", "OpenAI", 2_000_000);
+        Assert(Math.Abs(openaiSavings - 2.50) < 0.001, $"OpenAI 2M cache savings = $2.50, got {openaiSavings}");
+        AssertEqual(TokenPricing.EstimateCacheSavingsUsd("Gemini 4 Neon", "Google", 0), 0.0, "Zero cache read -> 0 savings");
     }
 
     private static void TestDualStoreScannerAndAggregator()
@@ -1626,6 +1637,321 @@ internal static class Program
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    private static void TestTokenUsageProvidersAndFilter()
+    {
+        var tempScanner = new TokenUsageScanner(null);
+        var defaultProviders = TokenUsageProviderCatalog.CreateDefaultProviders(tempScanner, () => null, () => null);
+        AssertEqual(defaultProviders.Count, 3, "Default providers count (Antigravity, Codex, Claude)");
+        AssertEqual(TokenUsageProviderCatalog.CountImplemented(defaultProviders), 1, "Currently 1 implemented provider");
+        AssertEqual(defaultProviders[0].Descriptor.Kind, TokenProviderKind.Antigravity, "Provider 0 is Antigravity");
+        AssertEqual(defaultProviders[0].Descriptor.Availability, TokenProviderAvailability.Ready, "Antigravity Ready");
+        AssertEqual(defaultProviders[1].Descriptor.Kind, TokenProviderKind.Codex, "Provider 1 is Codex");
+        AssertEqual(defaultProviders[1].Descriptor.Availability, TokenProviderAvailability.ComingSoon, "Codex ComingSoon");
+        AssertEqual(defaultProviders[2].Descriptor.Kind, TokenProviderKind.Claude, "Provider 2 is Claude");
+        AssertEqual(defaultProviders[2].Descriptor.Availability, TokenProviderAvailability.ComingSoon, "Claude ComingSoon");
+
+        // Planned provider Scan must safely return empty report
+        var codexEmpty = defaultProviders[1].Scan(forceRescan: false);
+        AssertEqual(codexEmpty.Sessions.Count, 0, "Planned provider scan returns 0 sessions");
+
+        // Multi-provider filtering and CacheSavingsUsd aggregation
+        var now = new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
+        long nowMs = now.ToUnixTimeMilliseconds();
+        var sessions = new List<SessionUsageEntry>
+        {
+            new(
+                ConversationId: "ag-1",
+                Title: "Antigravity Task",
+                WorkspaceName: "RepoA",
+                WorkspacePath: @"D:\RepoA",
+                Surface: SessionSurfaceKind.VsCode,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: null,
+                ParentConversationId: null,
+                GroupId: null,
+                StepCount: 4,
+                CreatedAtMs: nowMs - 10_000,
+                LastModifiedAtMs: nowMs - 5_000,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(nowMs - 5_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 100_000, 1_000, 2_000, 2_000_000, 0),
+                },
+                Provider: TokenProviderKind.Antigravity),
+            new(
+                ConversationId: "cx-1",
+                Title: "Codex Session",
+                WorkspaceName: "RepoB",
+                WorkspacePath: @"D:\RepoB",
+                Surface: SessionSurfaceKind.Cli,
+                IsCliBacking: true,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: null,
+                ParentConversationId: null,
+                GroupId: null,
+                StepCount: 2,
+                CreatedAtMs: nowMs - 8_000,
+                LastModifiedAtMs: nowMs - 2_000,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(nowMs - 2_000, "GPT-5", "GPT-5", "OpenAI", 1, 50_000, 0, 1_000, 1_000_000, 0),
+                },
+                Provider: TokenProviderKind.Codex),
+        };
+
+        var report = new TokenScanReport("ide", "cli", true, false, 2, 0, 2, 1, now, sessions);
+
+        var allSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = null }, nowOverride: now);
+        AssertEqual(allSnap.MatchingSessionCount, 2, "Provider=null includes both sessions");
+        // Gemini 2M cache = $0.90 savings + OpenAI 1M cache = $1.25 savings => $2.15
+        Assert(Math.Abs(allSnap.CacheSavingsUsd - 2.15) < 0.005, $"Combined CacheSavingsUsd expected 2.15, got {allSnap.CacheSavingsUsd}");
+
+        var agSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Antigravity }, nowOverride: now);
+        AssertEqual(agSnap.MatchingSessionCount, 1, "Provider=Antigravity filters to 1 session");
+        AssertEqual(agSnap.AvailableModels.Count, 1, "Dropdown models filtered by provider");
+        AssertEqual(agSnap.AvailableModels[0], "Gemini 4 Neon (Medium)", "Antigravity model kept");
+        Assert(Math.Abs(agSnap.CacheSavingsUsd - 0.90) < 0.005, $"Antigravity CacheSavingsUsd expected 0.90, got {agSnap.CacheSavingsUsd}");
+
+        var cxSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Codex }, nowOverride: now);
+        AssertEqual(cxSnap.MatchingSessionCount, 1, "Provider=Codex filters to 1 session");
+        AssertEqual(cxSnap.Sessions[0].Provider, TokenProviderKind.Codex, "SessionUsageRow carries Provider");
+        Assert(Math.Abs(cxSnap.CacheSavingsUsd - 1.25) < 0.005, $"Codex CacheSavingsUsd expected 1.25, got {cxSnap.CacheSavingsUsd}");
+
+        // Model & Workspace CacheHitPercent, FormatWorkspaceDisplay, SliceHeatmap
+        double expectedAgHit = 2_000_000 * 100.0 / 2_100_000;
+        AssertEqual(agSnap.Models.Count, 1, "Antigravity model row count");
+        Assert(Math.Abs(agSnap.Models[0].CacheHitPercent - expectedAgHit) < 0.01, $"Model CacheHitPercent mismatch: {agSnap.Models[0].CacheHitPercent}");
+        AssertEqual(agSnap.Workspaces.Count, 1, "Antigravity workspace row count");
+        Assert(Math.Abs(agSnap.Workspaces[0].CacheHitPercent - expectedAgHit) < 0.01, $"Workspace CacheHitPercent mismatch: {agSnap.Workspaces[0].CacheHitPercent}");
+
+        var (wtName, isWt) = TokenUsageAggregator.FormatWorkspaceDisplay("t3-abc123", @"C:\Users\User\.t3\worktrees\CockpitOverlay\t3-abc123");
+        AssertEqual(wtName, "CockpitOverlay", "T3 worktree resolves repo display name");
+        AssertEqual(isWt, true, "T3 worktree sets IsWorktree=true");
+
+        var (normName, isNormWt) = TokenUsageAggregator.FormatWorkspaceDisplay("CockpitOverlay", @"D:\Work\CockpitOverlay");
+        AssertEqual(normName, "CockpitOverlay", "Normal workspace keeps name");
+        AssertEqual(isNormWt, false, "Normal workspace sets IsWorktree=false");
+
+        var slicedHm = TokenUsageAggregator.SliceHeatmap(agSnap.Heatmap, 26);
+        AssertEqual(slicedHm.TotalWeeks, 26, "SliceHeatmap narrows to 26 weeks");
+        Assert(slicedHm.Cells.Count == 26 * 7 && slicedHm.Cells.All(c => c.WeekIndex is >= 0 and < 26), "Sliced heatmap week indices normalized to 0..25");
+        AssertEqual(slicedHm.ActiveDaysCount, 1, "Sliced heatmap preserves recent active day");
+        Assert(slicedHm.PeakDayTokens > 0, "Sliced heatmap keeps peak day tokens");
+
+        // Nice Y-axis chart ceiling + compact formatting + relative timestamp formatting
+        double tokenCeil = TokenUsageWindow.ComputeNiceChartCeiling(196_050_000, ChartMetricKind.TotalTokens);
+        AssertEqual(tokenCeil, 250_000_000.0, "Nice chart ceiling for 196.05M is 250M");
+        AssertEqual(TokenUsageWindow.FormatMetricAxisValue(tokenCeil, ChartMetricKind.TotalTokens), "250M", "Axis value 250M drops trailing decimals");
+        AssertEqual(TokenUsageWindow.FormatMetricAxisValue(tokenCeil / 2.0, ChartMetricKind.TotalTokens), "125M", "Axis half value 125M drops trailing decimals");
+
+        double costCeil = TokenUsageWindow.ComputeNiceChartCeiling(87.0, ChartMetricKind.CostUsd);
+        AssertEqual(costCeil, 100.0, "Nice chart ceiling for $87 is $100");
+        AssertEqual(TokenUsageWindow.FormatMetricAxisValue(costCeil, ChartMetricKind.CostUsd), "$100", "Axis cost $100 drops .00");
+
+        double speedCeil = TokenUsageWindow.ComputeNiceChartCeiling(178.0, ChartMetricKind.TokensPerSecond);
+        AssertEqual(speedCeil, 200.0, "Nice chart ceiling for 178 t/s is 200 t/s");
+        AssertEqual(TokenUsageWindow.FormatMetricAxisValue(speedCeil, ChartMetricKind.TokensPerSecond), "200 t/s", "Axis speed formats cleanly");
+
+        var relBase = new DateTimeOffset(2026, 12, 9, 14, 0, 0, TimeSpan.FromHours(3));
+        AssertEqual(TokenUsageWindow.FormatRelativeUpdatedAt(relBase.AddSeconds(-30).ToUnixTimeMilliseconds(), relBase), "сейчас", "30s ago -> сейчас");
+        AssertEqual(TokenUsageWindow.FormatRelativeUpdatedAt(relBase.AddMinutes(-8).ToUnixTimeMilliseconds(), relBase), "8 мин", "8m ago -> 8 мин");
+        AssertEqual(TokenUsageWindow.FormatRelativeUpdatedAt(relBase.AddHours(-2).ToUnixTimeMilliseconds(), relBase), "2 ч", "2h ago -> 2 ч");
+        AssertEqual(TokenUsageWindow.FormatRelativeUpdatedAt(relBase.AddDays(-1).AddHours(2).ToUnixTimeMilliseconds(), relBase), "Вчера", "Previous day -> Вчера");
+        AssertEqual(TokenUsageWindow.FormatRelativeUpdatedAt(relBase.AddDays(-2).ToUnixTimeMilliseconds(), relBase), "07.12", "2 days ago -> dd.MM");
+
+        var hm6m = TokenUsageWindow.ComputeHeatmapLayout(560.0, 26);
+        double hm6mWidth = 22.0 + 26 * hm6m.CellSize + 25 * hm6m.Gap;
+        Assert(hm6m.CellSize > 16.0, $"6m heatmap cell size should expand to fill width, got {hm6m.CellSize}");
+        Assert(hm6mWidth >= 550.0, $"6m heatmap spans full card width ({hm6mWidth})");
+        Assert(hm6m.HostHeight >= 145.0, $"6m heatmap expands host height ({hm6m.HostHeight})");
+
+        var hm1y = TokenUsageWindow.ComputeHeatmapLayout(560.0, 53);
+        double hm1yWidth = 22.0 + 53 * hm1y.CellSize + 52 * hm1y.Gap;
+        Assert(hm1y.CellSize >= 7.0 && hm1y.CellSize <= 10.0, $"1y heatmap cell size balanced, got {hm1y.CellSize}");
+        Assert(hm1yWidth >= 550.0, $"1y heatmap spans full card width ({hm1yWidth})");
+        Assert(hm1y.HostHeight >= 92.0, $"1y heatmap keeps minimum height ({hm1y.HostHeight})");
+    }
+
+    private static void TestTokenUsageWindowLifecycle()
+    {
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                long nowMs = now.ToUnixTimeMilliseconds();
+                var stubScan = new TokenScanReport(
+                    IdeDataDir: "ide",
+                    CliDataDir: "cli",
+                    IdeDirExists: true,
+                    CliDirExists: false,
+                    DbFilesChecked: 1,
+                    CacheHits: 1,
+                    CacheMisses: 0,
+                    DurationMs: 2,
+                    SyncedAt: now,
+                    Sessions: new[]
+                    {
+                        new SessionUsageEntry(
+                            ConversationId: "test-conv-1",
+                            Title: "UI Redesign Audit",
+                            WorkspaceName: "CockpitOverlay",
+                            WorkspacePath: @"D:\Work\CockpitOverlay",
+                            Surface: SessionSurfaceKind.VsCode,
+                            IsCliBacking: false,
+                            DataState: SessionDataState.SqliteExact,
+                            AgentName: null,
+                            ParentConversationId: null,
+                            GroupId: null,
+                            StepCount: 4,
+                            CreatedAtMs: nowMs - 60_000,
+                            LastModifiedAtMs: nowMs - 10_000,
+                            Buckets: new[]
+                            {
+                                new GenerationTurnBucket(nowMs - 10_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 2, 12_000, 400, 1_200, 80_000, 0, 1_500, 6_000, 2, 1_600),
+                            },
+                            Provider: TokenProviderKind.Antigravity),
+                        new SessionUsageEntry(
+                            ConversationId: "test-sub-1",
+                            Title: "Worker Check",
+                            WorkspaceName: "CockpitOverlay",
+                            WorkspacePath: @"D:\Work\CockpitOverlay",
+                            Surface: SessionSurfaceKind.Subagent,
+                            IsCliBacking: false,
+                            DataState: SessionDataState.SqliteExact,
+                            AgentName: "research",
+                            ParentConversationId: "test-conv-1",
+                            GroupId: null,
+                            StepCount: 2,
+                            CreatedAtMs: nowMs - 40_000,
+                            LastModifiedAtMs: nowMs - 5_000,
+                            Buckets: new[]
+                            {
+                                new GenerationTurnBucket(nowMs - 5_000, "Gemini 4 Carbon (Medium)", "Gemini 4 Carbon (Medium)", "Google Gemini", 1, 3_000, 100, 500, 10_000, 0, 800, 2_000, 1, 600),
+                            },
+                            Provider: TokenProviderKind.Antigravity),
+                    });
+
+                var providers = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(stubScan),
+                    new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Codex)),
+                    new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Claude)),
+                };
+
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                var win = new TokenUsageWindow(providers, initialZoom: 1.0)
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+                double? lastZoom = null;
+                win.ZoomChanged += z => lastZoom = z;
+
+                win.Show();
+                var scanTask = win.RunScanAsync(forceRescan: false);
+                var frame = new DispatcherFrame();
+                _ = scanTask.ContinueWith(
+                    _ => win.Dispatcher.BeginInvoke(() => frame.Continue = false),
+                    TaskScheduler.Default);
+                Dispatcher.PushFrame(frame);
+                scanTask.GetAwaiter().GetResult();
+                win.UpdateLayout();
+
+                AssertEqual(win.SelectedProvider, TokenProviderKind.Antigravity, "Initial selected provider is Antigravity");
+                AssertEqual(win.ActiveDetailTab, "Sessions", "Initial detail tab is Sessions");
+                AssertEqual(win.IsFilterBarOpen, false, "Filter bar collapsed by default");
+                AssertEqual(win.IsHeatmapHalfYear, true, "Heatmap defaults to 6m (half-year)");
+
+                win.SetHeatmapHalfYear(false);
+                AssertEqual(win.IsHeatmapHalfYear, false, "Switched heatmap to 1y");
+                win.UpdateLayout();
+                win.SetHeatmapHalfYear(true);
+                AssertEqual(win.IsHeatmapHalfYear, true, "Switched heatmap back to 6m");
+                win.UpdateLayout();
+
+                win.ToggleFilterBar();
+                AssertEqual(win.IsFilterBarOpen, true, "Filter bar opened");
+                win.UpdateLayout();
+                win.ToggleFilterBar();
+                AssertEqual(win.IsFilterBarOpen, false, "Filter bar closed");
+
+                win.SelectDetailTab("Models");
+                AssertEqual(win.ActiveDetailTab, "Models", "Switched detail tab to Models");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleModelsRowCount, 2, "Models tab shows 2 models initially");
+                win.SetSearchQuery("Carbon");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleModelsRowCount, 1, "Global search filters Models tab");
+                win.SetSearchQuery(string.Empty);
+                win.UpdateLayout();
+                AssertEqual(win.VisibleModelsRowCount, 2, "Clearing search restores Models rows");
+
+                win.SelectDetailTab("Workspaces");
+                AssertEqual(win.ActiveDetailTab, "Workspaces", "Switched detail tab to Workspaces");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleWorkspacesRowCount, 1, "Workspaces tab shows 1 workspace");
+                win.SetSearchQuery("NonExistentRepoXYZ");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleWorkspacesRowCount, 0, "Global search filters Workspaces tab");
+                win.SetSearchQuery("Cockpit");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleWorkspacesRowCount, 1, "Global search matches CockpitOverlay workspace");
+                win.SetSearchQuery(string.Empty);
+                win.UpdateLayout();
+
+                win.SelectDetailTab("Sessions");
+                AssertEqual(win.ActiveDetailTab, "Sessions", "Switched detail tab back to Sessions");
+                win.UpdateLayout();
+
+                win.SelectProvider(TokenProviderKind.Codex);
+                AssertEqual(win.SelectedProvider, TokenProviderKind.Codex, "Switched provider to Codex placeholder");
+                win.UpdateLayout();
+                win.SelectProvider(TokenProviderKind.Claude);
+                AssertEqual(win.SelectedProvider, TokenProviderKind.Claude, "Switched provider to Claude placeholder");
+                win.UpdateLayout();
+                win.SelectProvider(TokenProviderKind.Antigravity);
+                AssertEqual(win.SelectedProvider, TokenProviderKind.Antigravity, "Switched provider back to Antigravity");
+                win.UpdateLayout();
+
+                win.ApplyZoom(1.15, notify: true);
+                AssertEqual(lastZoom, 1.15, "ApplyZoom notifies ZoomChanged");
+
+                win.Close();
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA test failed: {threadError}", threadError);
+    }
+
+    private sealed class StubReadyProvider : ITokenUsageProvider
+    {
+        private readonly TokenScanReport report;
+        public StubReadyProvider(TokenScanReport report) => this.report = report;
+        public TokenProviderDescriptor Descriptor { get; } = TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Antigravity);
+        public TokenScanReport Scan(bool forceRescan) => report;
+        public void ReleaseMemoryCache() { }
     }
 
     private static void CreateSummariesDb(

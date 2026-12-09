@@ -379,6 +379,18 @@ public static class Win32
             DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
     }
 
+    /// <summary>
+    /// Sets the Windows 11 DWM caption bar color to blend seamlessly with dark window backgrounds.
+    /// Silently ignored on Windows 10 where DWMWA_CAPTION_COLOR is unsupported.
+    /// </summary>
+    public static void SetTitleBarColor(IntPtr hwnd, byte r, byte g, byte b)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        int colorRef = r | (g << 8) | (b << 16);
+        // 35 = DWMWA_CAPTION_COLOR (Windows 11 Build 22000+)
+        DwmSetWindowAttribute(hwnd, 35, ref colorRef, sizeof(int));
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct AccentPolicy
     {

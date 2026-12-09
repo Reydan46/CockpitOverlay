@@ -3,6 +3,37 @@ using System.Collections.Generic;
 
 namespace CockpitOverlay.Core;
 
+public enum TokenProviderKind
+{
+    Antigravity = 0,
+    Codex = 1,
+    Claude = 2,
+}
+
+public enum TokenProviderAvailability
+{
+    Ready = 0,
+    ComingSoon = 1,
+    Unavailable = 2,
+}
+
+public sealed record TokenProviderCapabilities(
+    bool SupportsCacheMetrics = true,
+    bool SupportsThinkingTokens = true,
+    bool SupportsSpeedMetrics = true,
+    bool SupportsSubagentGrouping = true,
+    bool SupportsSurfaces = true);
+
+public sealed record TokenProviderDescriptor(
+    TokenProviderKind Kind,
+    string Id,
+    string DisplayName,
+    string AccentHex,
+    TokenProviderAvailability Availability,
+    string SummaryDescription,
+    string ExpectedDataSourceHint,
+    TokenProviderCapabilities Capabilities);
+
 public enum SessionSurfaceKind
 {
     VsCode = 0,
@@ -54,7 +85,8 @@ public sealed record SessionUsageEntry(
     int StepCount,
     long CreatedAtMs,
     long LastModifiedAtMs,
-    IReadOnlyList<GenerationTurnBucket> Buckets);
+    IReadOnlyList<GenerationTurnBucket> Buckets,
+    TokenProviderKind Provider = TokenProviderKind.Antigravity);
 
 public sealed record TokenScanReport(
     string IdeDataDir,

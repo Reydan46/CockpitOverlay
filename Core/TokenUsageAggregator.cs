@@ -26,6 +26,7 @@ public enum ChartMetricKind
 
 public sealed record TokenDashboardFilter
 {
+    public TokenProviderKind? Provider { get; init; } = null;
     public int? PeriodDays { get; init; } = 30;
     public DateTime? SpecificDayLocal { get; init; } = null;
     public ChartGranularity Granularity { get; init; } = ChartGranularity.ByDay;
@@ -52,7 +53,8 @@ public sealed record ChartBucketPoint(
     long TtftMs = 0,
     long StreamDurationMs = 0,
     int TimedCallCount = 0,
-    long TimedGeneratedTokens = 0)
+    long TimedGeneratedTokens = 0,
+    TokenProviderKind Provider = TokenProviderKind.Antigravity)
 {
     public long TotalTokens => InputTokens + ThinkingTokens + OutputTokens + CacheTokens;
     public double TokensPerSecond => TokenUsageAggregator.ComputeStreamTokensPerSec(TimedGeneratedTokens, StreamDurationMs);
@@ -108,7 +110,8 @@ public sealed record ModelUsageRow(
     double E2ETokensPerSecond = 0.0,
     double AvgTtftSeconds = 0.0,
     long StreamDurationMs = 0,
-    long TtftMs = 0);
+    long TtftMs = 0,
+    double CacheHitPercent = 0.0);
 
 public sealed record WorkspaceUsageRow(
     string Key,
@@ -122,7 +125,8 @@ public sealed record WorkspaceUsageRow(
     long CacheTokens,
     long TotalTokens,
     double CostUsd,
-    double SharePercent);
+    double SharePercent,
+    double CacheHitPercent = 0.0);
 
 public sealed record SurfaceUsageRow(
     SessionSurfaceKind Surface,
@@ -153,7 +157,8 @@ public sealed record SessionModelBreakdownRow(
     long TtftMs = 0,
     long StreamDurationMs = 0,
     int TimedCallCount = 0,
-    long TimedGeneratedTokens = 0);
+    long TimedGeneratedTokens = 0,
+    TokenProviderKind Provider = TokenProviderKind.Antigravity);
 
 public sealed record SessionUsageRow(
     string ConversationId,
@@ -192,7 +197,8 @@ public sealed record SessionUsageRow(
     long TtftMs = 0,
     long StreamDurationMs = 0,
     int TimedCallCount = 0,
-    long TimedGeneratedTokens = 0)
+    long TimedGeneratedTokens = 0,
+    TokenProviderKind Provider = TokenProviderKind.Antigravity)
 {
     public IReadOnlyList<SessionUsageRow> ChildSessions => Children ?? Array.Empty<SessionUsageRow>();
     public int ChildCount => ChildSessions.Count;
@@ -227,7 +233,8 @@ public sealed record TokenDashboardSnapshot(
     double AvgE2ETokensPerSecond = 0.0,
     double AvgTtftSeconds = 0.0,
     long TotalStreamDurationMs = 0,
-    long TotalTtftMs = 0);
+    long TotalTtftMs = 0,
+    double CacheSavingsUsd = 0.0);
 
 public static class TokenUsageAggregator
 {
@@ -260,6 +267,39 @@ public static class TokenUsageAggregator
 
     public static string GetWorkspaceKey(SessionUsageEntry s) =>
         !string.IsNullOrWhiteSpace(s.WorkspacePath) ? s.WorkspacePath : s.WorkspaceName;
+
+    public static (string DisplayName, bool IsWorktree) FormatWorkspaceDisplay(string name, string fullPath)
+    {
+        if (!string.IsNullOrWhiteSpace(fullPath))
+        {
+            string[] segments = fullPath.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (!segments[i].Equals("worktrees", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (i + 2 < segments.Length)
+                {
+                    bool isT3Worktree = (i > 0 && segments[i - 1].Equals(".t3", StringComparison.OrdinalIgnoreCase))
+                        || segments[^1].StartsWith("t3-", StringComparison.OrdinalIgnoreCase);
+                    if (isT3Worktree)
+                        return (segments[i + 1], true);
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(name))
+            return (name, false);
+
+        if (!string.IsNullOrWhiteSpace(fullPath))
+        {
+            string[] tail = fullPath.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+            if (tail.Length > 0)
+                return (tail[^1], false);
+        }
+
+        return (fullPath ?? string.Empty, false);
+    }
 
     public static TokenDashboardSnapshot Build(
         TokenScanReport scan,
@@ -307,6 +347,9 @@ public static class TokenUsageAggregator
 
         foreach (var s in scan.Sessions)
         {
+            if (filter.Provider.HasValue && s.Provider != filter.Provider.Value)
+                continue;
+
             bool anyInDropdownWindow = false;
             foreach (var b in s.Buckets)
             {
@@ -339,6 +382,7 @@ public static class TokenUsageAggregator
         long totalTtftMs = 0, totalStreamMs = 0, totalTimedGenTokens = 0;
         int totalTurns = 0, totalTimedCalls = 0;
         double totalCost = 0.0;
+        double totalCacheSavingsUsd = 0.0;
         int matchingSessionsCount = 0;
 
         var activeDays = new HashSet<DateTime>();
@@ -359,6 +403,9 @@ public static class TokenUsageAggregator
 
         foreach (var s in scan.Sessions)
         {
+            if (filter.Provider.HasValue && s.Provider != filter.Provider.Value)
+                continue;
+
             if (filter.Surface.HasValue && s.Surface != filter.Surface.Value)
                 continue;
 
@@ -392,6 +439,10 @@ public static class TokenUsageAggregator
                     b.OutputTokens,
                     b.CacheReadTokens,
                     b.CacheWriteTokens);
+                double bCacheSavings = TokenPricing.EstimateCacheSavingsUsd(
+                    b.ModelDisplayName,
+                    b.ProviderName,
+                    b.CacheReadTokens);
 
                 long effectiveTs = b.TimestampMs > 0 ? b.TimestampMs : s.LastModifiedAtMs;
 
@@ -429,6 +480,7 @@ public static class TokenUsageAggregator
                 sCacheW += b.CacheWriteTokens;
                 sTurns += b.CallCount;
                 sCost += bCost;
+                totalCacheSavingsUsd += bCacheSavings;
                 sTtftMs += b.TtftMs;
                 sStreamMs += b.StreamDurationMs;
                 sTimedCalls += b.TimedCallCount;
@@ -464,6 +516,7 @@ public static class TokenUsageAggregator
                 ma.ThinkingTokens += b.ThinkingTokens;
                 ma.OutputTokens += b.OutputTokens;
                 ma.CacheTokens += b.TotalCacheTokens;
+                ma.CacheReadTokens += b.CacheReadTokens;
                 ma.CostUsd += bCost;
                 ma.TtftMs += b.TtftMs;
                 ma.StreamDurationMs += b.StreamDurationMs;
@@ -543,6 +596,7 @@ public static class TokenUsageAggregator
             wa.ThinkingTokens += sThink;
             wa.OutputTokens += sOut;
             wa.CacheTokens += sTotalCache;
+            wa.CacheReadTokens += sCacheR;
             wa.CostUsd += sCost;
 
             // Surface accumulator
@@ -621,7 +675,8 @@ public static class TokenUsageAggregator
                 TtftMs: sTtftMs,
                 StreamDurationMs: sStreamMs,
                 TimedCallCount: sTimedCalls,
-                TimedGeneratedTokens: sTimedGenTokens));
+                TimedGeneratedTokens: sTimedGenTokens,
+                Provider: s.Provider));
         }
 
         long grandTotalTokens = totalIn + totalThink + totalOut + totalCacheR + totalCacheW;
@@ -637,6 +692,8 @@ public static class TokenUsageAggregator
             {
                 long tot = m.InputTokens + m.ThinkingTokens + m.OutputTokens + m.CacheTokens;
                 double pct = grandTotalTokens > 0 ? (tot * 100.0) / grandTotalTokens : 0.0;
+                long promptDenom = m.InputTokens + m.CacheTokens;
+                double cacheHitPct = promptDenom > 0 ? (m.CacheReadTokens * 100.0) / promptDenom : 0.0;
                 return new ModelUsageRow(
                     ModelDisplayName: m.DisplayName,
                     ProviderName: m.ProviderName,
@@ -653,7 +710,8 @@ public static class TokenUsageAggregator
                     E2ETokensPerSecond: ComputeE2ETokensPerSec(m.TimedGeneratedTokens, m.TtftMs, m.StreamDurationMs),
                     AvgTtftSeconds: ComputeAvgTtftSeconds(m.TtftMs, m.TimedCallCount),
                     StreamDurationMs: m.StreamDurationMs,
-                    TtftMs: m.TtftMs);
+                    TtftMs: m.TtftMs,
+                    CacheHitPercent: cacheHitPct);
             })
             .OrderByDescending(m => m.TotalTokens)
             .ThenByDescending(m => m.TurnCount)
@@ -665,6 +723,8 @@ public static class TokenUsageAggregator
             {
                 long tot = w.InputTokens + w.ThinkingTokens + w.OutputTokens + w.CacheTokens;
                 double pct = grandTotalTokens > 0 ? (tot * 100.0) / grandTotalTokens : 0.0;
+                long promptDenom = w.InputTokens + w.CacheTokens;
+                double cacheHitPct = promptDenom > 0 ? (w.CacheReadTokens * 100.0) / promptDenom : 0.0;
                 return new WorkspaceUsageRow(
                     Key: w.Key,
                     Name: w.Name,
@@ -677,7 +737,8 @@ public static class TokenUsageAggregator
                     CacheTokens: w.CacheTokens,
                     TotalTokens: tot,
                     CostUsd: w.CostUsd,
-                    SharePercent: pct);
+                    SharePercent: pct,
+                    CacheHitPercent: cacheHitPct);
             })
             .OrderByDescending(w => w.TotalTokens)
             .ThenByDescending(w => w.SessionCount)
@@ -774,7 +835,8 @@ public static class TokenUsageAggregator
             AvgE2ETokensPerSecond: avgE2ETokPerSec,
             AvgTtftSeconds: avgTtftSec,
             TotalStreamDurationMs: totalStreamMs,
-            TotalTtftMs: totalTtftMs);
+            TotalTtftMs: totalTtftMs,
+            CacheSavingsUsd: totalCacheSavingsUsd);
     }
 
     private static bool MatchesSearch(SessionUsageRow r, string q)
@@ -1050,6 +1112,50 @@ public static class TokenUsageAggregator
             Cells: cells);
     }
 
+    public static HeatmapSummary SliceHeatmap(HeatmapSummary full, int maxWeeks)
+    {
+        if (maxWeeks <= 0 || full.TotalWeeks <= maxWeeks || full.Cells.Count == 0)
+            return full;
+
+        int startWeek = full.TotalWeeks - maxWeeks;
+        long peakTokens = 0;
+        DateTime? peakDate = null;
+        int activeDays = 0;
+
+        foreach (var c in full.Cells)
+        {
+            if (c.WeekIndex < startWeek || c.IsOutOfRange || c.TotalTokens <= 0)
+                continue;
+            activeDays++;
+            if (c.TotalTokens > peakTokens || (c.TotalTokens == peakTokens && (peakDate is null || c.DateLocal > peakDate.Value)))
+            {
+                peakTokens = c.TotalTokens;
+                peakDate = c.DateLocal;
+            }
+        }
+
+        var slicedCells = new List<HeatmapDayCell>(maxWeeks * 7);
+        foreach (var c in full.Cells)
+        {
+            if (c.WeekIndex < startWeek)
+                continue;
+
+            int level = c.IsOutOfRange ? 0 : ComputeIntensityLevel(c.TotalTokens, peakTokens);
+            slicedCells.Add(c with
+            {
+                WeekIndex = c.WeekIndex - startWeek,
+                IntensityLevel = level,
+            });
+        }
+
+        return new HeatmapSummary(
+            ActiveDaysCount: activeDays,
+            TotalWeeks: maxWeeks,
+            PeakDateLocal: peakDate,
+            PeakDayTokens: peakTokens,
+            Cells: slicedCells);
+    }
+
     private static int ComputeIntensityLevel(long tokens, long peakTokens)
     {
         if (tokens <= 0 || peakTokens <= 0)
@@ -1243,6 +1349,7 @@ public static class TokenUsageAggregator
         public long ThinkingTokens { get; set; }
         public long OutputTokens { get; set; }
         public long CacheTokens { get; set; }
+        public long CacheReadTokens { get; set; }
         public double CostUsd { get; set; }
         public long TtftMs { get; set; }
         public long StreamDurationMs { get; set; }
@@ -1267,6 +1374,7 @@ public static class TokenUsageAggregator
         public long ThinkingTokens { get; set; }
         public long OutputTokens { get; set; }
         public long CacheTokens { get; set; }
+        public long CacheReadTokens { get; set; }
         public double CostUsd { get; set; }
 
         public WorkspaceAccumulator(string key, string name, string fullPath)

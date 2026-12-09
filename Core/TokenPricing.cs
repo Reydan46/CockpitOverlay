@@ -84,6 +84,19 @@ public static class TokenPricing
         return cost / 1_000_000.0;
     }
 
+    public static double EstimateCacheSavingsUsd(
+        string? modelDisplayName,
+        string? providerName,
+        long cacheReadTokens)
+    {
+        if (cacheReadTokens <= 0)
+            return 0.0;
+
+        var rate = GetRate(modelDisplayName, providerName);
+        double deltaPerMillion = Math.Max(0.0, rate.InputPerMillion - rate.CacheReadPerMillion);
+        return cacheReadTokens * deltaPerMillion / 1_000_000.0;
+    }
+
     public static string FormatCompactTokens(long value)
     {
         if (value <= 0) return "0";
