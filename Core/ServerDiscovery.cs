@@ -31,6 +31,7 @@ public static class ServerDiscovery
     private const string PrimaryDataDir = ".cockpit_tools";
     private const string LegacyDataDir = ".antigravity_cockpit";
     private const string ServerJsonFile = "server.json";
+    public const string QuotaHistoryDbFile = "platform-quota-history-v1.sqlite";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -38,6 +39,82 @@ public static class ServerDiscovery
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
     };
+
+    public static string? ResolveDataDirectory(string? overrideDataDir = null)
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var envDir = Environment.GetEnvironmentVariable(DataDirEnvVar);
+        return ResolveDataDirectory(home, envDir, overrideDataDir);
+    }
+
+    public static string? ResolveDataDirectory(string? homeDir, string? envDataDir, string? overrideDataDir)
+    {
+        if (!string.IsNullOrWhiteSpace(overrideDataDir))
+            return overrideDataDir.Trim();
+
+        if (!string.IsNullOrWhiteSpace(envDataDir))
+            return envDataDir.Trim();
+
+        if (string.IsNullOrWhiteSpace(homeDir))
+            return null;
+
+        var prefPath = Path.Combine(homeDir, DataRootPrefFile);
+        var customRoot = TryReadPreferencePath(prefPath);
+        if (!string.IsNullOrWhiteSpace(customRoot) && Directory.Exists(customRoot))
+            return customRoot;
+
+        var primaryDir = Path.Combine(homeDir, PrimaryDataDir);
+        var legacyDir = Path.Combine(homeDir, LegacyDataDir);
+
+        var primaryHistory = Path.Combine(primaryDir, QuotaHistoryDbFile);
+        var legacyHistory = Path.Combine(legacyDir, QuotaHistoryDbFile);
+        bool hasPrimaryHistory = File.Exists(primaryHistory);
+        bool hasLegacyHistory = File.Exists(legacyHistory);
+
+        if (hasPrimaryHistory && hasLegacyHistory)
+        {
+            return GetEffectiveDbLastWriteUtc(primaryHistory) >= GetEffectiveDbLastWriteUtc(legacyHistory)
+                ? primaryDir
+                : legacyDir;
+        }
+        if (hasPrimaryHistory)
+            return primaryDir;
+        if (hasLegacyHistory)
+            return legacyDir;
+
+        var discovered = Discover(homeDir, envDataDir: null, overrideDataDir: null);
+        if (discovered is not null)
+            return Path.GetDirectoryName(discovered.ServerJsonPath);
+
+        if (Directory.Exists(primaryDir))
+            return primaryDir;
+        if (Directory.Exists(legacyDir))
+            return legacyDir;
+
+        return null;
+    }
+
+    private static DateTime GetEffectiveDbLastWriteUtc(string dbPath)
+    {
+        DateTime best = DateTime.MinValue;
+        try
+        {
+            var fi = new FileInfo(dbPath);
+            if (fi.Exists)
+                best = fi.LastWriteTimeUtc;
+        }
+        catch { }
+
+        try
+        {
+            var wal = new FileInfo(dbPath + "-wal");
+            if (wal.Exists && wal.LastWriteTimeUtc > best)
+                best = wal.LastWriteTimeUtc;
+        }
+        catch { }
+
+        return best;
+    }
 
     public static DiscoveredServer? Discover(string? overrideDataDir = null)
     {

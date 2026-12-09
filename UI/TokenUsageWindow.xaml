@@ -1554,6 +1554,324 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Row 1c: Compact Antigravity Quota Capacity Calibration Card -->
+                <Border x:Name="QuotaCapacityCardBorder"
+                        Visibility="Collapsed"
+                        Background="{StaticResource SurfaceBgBrush}"
+                        BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14,11"
+                        Margin="0,0,0,12">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,9">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <WrapPanel Grid.Column="0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,1,10,1">
+                                    <Ellipse Width="7" Height="7" Fill="{StaticResource AccentBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="Ёмкость квоты"
+                                               FontSize="13"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+
+                                <StackPanel x:Name="QuotaCapTierPanel"
+                                            Orientation="Horizontal"
+                                            VerticalAlignment="Center"
+                                            Margin="0,1,8,1" />
+
+                                <Border x:Name="QuotaCapConfidenceBadge"
+                                        CornerRadius="5"
+                                        BorderThickness="1"
+                                        Padding="6,2"
+                                        Margin="0,1,10,1"
+                                        Cursor="Help"
+                                        ToolTipService.InitialShowDelay="220"
+                                        ToolTipService.ShowDuration="5000"
+                                        ToolTipService.BetweenShowDelay="0"
+                                        VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock x:Name="QuotaCapConfidenceText"
+                                                   Text="Высокая точность"
+                                                   FontSize="10.5"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                        <Path Data="M 6 1 A 5 5 0 1 0 6 11 A 5 5 0 1 0 6 1 Z M 6 5.2 V 8.5 M 6 3.2 V 3.5"
+                                              Stroke="{Binding Foreground, ElementName=QuotaCapConfidenceText}"
+                                              StrokeThickness="1.15"
+                                              StrokeStartLineCap="Round"
+                                              StrokeEndLineCap="Round"
+                                              Width="10.5"
+                                              Height="10.5"
+                                              Stretch="Uniform"
+                                              Opacity="0.78"
+                                              Margin="5,0,0,0"
+                                              VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Border>
+
+                                <TextBlock x:Name="QuotaCapSummaryText"
+                                           Text="100% Week ≈ —"
+                                           FontSize="12"
+                                           Foreground="{StaticResource SubtleBrush}"
+                                           Typography.NumeralAlignment="Tabular"
+                                           VerticalAlignment="Center"
+                                           Margin="0,1,0,1"
+                                           TextTrimming="CharacterEllipsis" />
+                            </WrapPanel>
+
+                            <StackPanel Grid.Column="1"
+                                        Orientation="Horizontal"
+                                        VerticalAlignment="Center"
+                                        Margin="12,0,0,0">
+                                <Border x:Name="QuotaCapScopeToggleBorder"
+                                        Visibility="Collapsed"
+                                        Style="{StaticResource SegmentTrackBorderStyle}"
+                                        CornerRadius="7"
+                                        Padding="2.5"
+                                        Margin="0,0,6,0"
+                                        VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal">
+                                        <RadioButton x:Name="QuotaCapScopeActiveRadio"
+                                                     GroupName="QuotaCapScopeGroup"
+                                                     Style="{StaticResource SegmentRadioStyle}"
+                                                     Padding="8,2"
+                                                     FontSize="11"
+                                                     Content="Активный"
+                                                     IsChecked="True"
+                                                     Checked="QuotaCapScopeRadio_Checked" />
+                                        <RadioButton x:Name="QuotaCapScopePoolRadio"
+                                                     GroupName="QuotaCapScopeGroup"
+                                                     Style="{StaticResource SegmentRadioStyle}"
+                                                     Padding="8,2"
+                                                     FontSize="11"
+                                                     Content="Пул"
+                                                     Checked="QuotaCapScopeRadio_Checked" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Button x:Name="QuotaCapResetBtn"
+                                        Style="{StaticResource SmallBtnStyle}"
+                                        Height="24"
+                                        Padding="8,0"
+                                        FontSize="11"
+                                        ToolTipService.ShowDuration="5000"
+                                        VerticalAlignment="Center"
+                                        Click="QuotaCapResetBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="M 3 12 A 9 9 0 1 0 6 5.3 L 3 8 M 3 3 V 8 H 8"
+                                              Stroke="{StaticResource SubtleBrush}"
+                                              StrokeThickness="1.6"
+                                              StrokeStartLineCap="Round"
+                                              StrokeEndLineCap="Round"
+                                              StrokeLineJoin="Round"
+                                              Width="11"
+                                              Height="11"
+                                              Stretch="Uniform"
+                                              Margin="0,0,5,0"
+                                              VerticalAlignment="Center" />
+                                        <TextBlock Text="Сбросить" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="QuotaCapClearResetBtn"
+                                        Visibility="Collapsed"
+                                        Style="{StaticResource SmallBtnStyle}"
+                                        Height="24"
+                                        Padding="8,0"
+                                        FontSize="11"
+                                        Margin="5,0,0,0"
+                                        Foreground="#FF8EA6FF"
+                                        ToolTipService.ShowDuration="5000"
+                                        ToolTip="Отменить ручной сброс и снова учитывать всю историю квот"
+                                        VerticalAlignment="Center"
+                                        Click="QuotaCapClearResetBtn_Click">
+                                    <TextBlock Text="Вся история" VerticalAlignment="Center" />
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+
+                        <UniformGrid x:Name="QuotaCapModelsGrid" Columns="3">
+                            <!-- Hydrogen -->
+                            <Border Background="#0AFFFFFF"
+                                    BorderBrush="#14FFFFFF"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="12,8"
+                                    Margin="0,0,6,0">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse Width="6.5" Height="6.5" Fill="#FF38BDF8" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Hydrogen" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="QuotaCapHydrogenFullText"
+                                                   Grid.Column="1"
+                                                   Text="100% Week ≈ —"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource DimBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="QuotaCapHydrogenMainText"
+                                                   Grid.Column="0"
+                                                   Text="≈ —"
+                                                   FontSize="17.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="QuotaCapHydrogenMainMetaText"
+                                                   Grid.Column="1"
+                                                   Text="—"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource SubtleBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <TextBlock x:Name="QuotaCapHydrogenSubText"
+                                               Text="5h ≈ —"
+                                               FontSize="11"
+                                               Foreground="{StaticResource DimBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Neon -->
+                            <Border Background="#0AFFFFFF"
+                                    BorderBrush="#14FFFFFF"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="12,8"
+                                    Margin="3,0,3,0">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse Width="6.5" Height="6.5" Fill="#FF6E8BFF" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Neon" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="QuotaCapNeonFullText"
+                                                   Grid.Column="1"
+                                                   Text="100% Week ≈ —"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource DimBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="QuotaCapNeonMainText"
+                                                   Grid.Column="0"
+                                                   Text="≈ —"
+                                                   FontSize="17.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="QuotaCapNeonMainMetaText"
+                                                   Grid.Column="1"
+                                                   Text="—"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource SubtleBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <TextBlock x:Name="QuotaCapNeonSubText"
+                                               Text="5h ≈ —"
+                                               FontSize="11"
+                                               Foreground="{StaticResource DimBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Carbon -->
+                            <Border Background="#0AFFFFFF"
+                                    BorderBrush="#14FFFFFF"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="12,8"
+                                    Margin="6,0,0,0">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse Width="6.5" Height="6.5" Fill="#FFA78BFA" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Carbon" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="QuotaCapCarbonFullText"
+                                                   Grid.Column="1"
+                                                   Text="100% Week ≈ —"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource DimBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="QuotaCapCarbonMainText"
+                                                   Grid.Column="0"
+                                                   Text="≈ —"
+                                                   FontSize="17.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="QuotaCapCarbonMainMetaText"
+                                                   Grid.Column="1"
+                                                   Text="—"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource SubtleBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <TextBlock x:Name="QuotaCapCarbonSubText"
+                                               Text="5h ≈ —"
+                                               FontSize="11"
+                                               Foreground="{StaticResource DimBrush}"
+                                               Typography.NumeralAlignment="Tabular"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Border>
+                        </UniformGrid>
+
+                        <TextBlock x:Name="QuotaCapNoticeText"
+                                   Visibility="Collapsed"
+                                   FontSize="12"
+                                   Foreground="{StaticResource SubtleBrush}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,2,0,0" />
+                    </StackPanel>
+                </Border>
+
                 <!-- Row 2: 2-Column Visual Analytics (Left: Trend Chart | Right: Heatmap + Compact Sources) -->
                 <Grid Margin="0,0,0,12">
                     <Grid.ColumnDefinitions>

@@ -89,7 +89,8 @@ public sealed record SessionUsageEntry(
     long CreatedAtMs,
     long LastModifiedAtMs,
     IReadOnlyList<GenerationTurnBucket> Buckets,
-    TokenProviderKind Provider = TokenProviderKind.Antigravity);
+    TokenProviderKind Provider = TokenProviderKind.Antigravity,
+    string? SourceRootDir = null);
 
 public sealed record TokenScanReport(
     string IdeDataDir,

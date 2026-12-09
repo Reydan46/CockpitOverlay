@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -18,7 +20,7 @@ namespace CockpitOverlay.Core;
 /// </summary>
 public sealed class TokenUsageScanner
 {
-    public const int CurrentCacheSchemaVersion = 2;
+    public const int CurrentCacheSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions CacheJsonOptions = new()
     {
@@ -186,14 +188,15 @@ public sealed class TokenUsageScanner
             var cache = forceRescan ? new TokenUsageCacheDocument() : LoadCache();
             var nextCacheEntries = new Dictionary<string, TokenUsageCachedDbRecord>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. Read summaries from IDE, CLI, and T3 ACP stores
+            // 1. Read summaries and conversation_parents links from IDE, CLI, and T3 ACP stores
             var summaries = new Dictionary<string, MergedSummary>(StringComparer.OrdinalIgnoreCase);
+            var forkParents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (ideExists)
-                ReadSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), isCliSummaryDb: false, summaries);
+                ReadSummariesDb(Path.Combine(ideDir, "conversation_summaries.db"), isCliSummaryDb: false, summaries, forkParents);
             if (cliExists && !string.Equals(ideDir, cliDir, StringComparison.OrdinalIgnoreCase))
-                ReadSummariesDb(Path.Combine(cliDir, "conversation_summaries.db"), isCliSummaryDb: true, summaries);
+                ReadSummariesDb(Path.Combine(cliDir, "conversation_summaries.db"), isCliSummaryDb: true, summaries, forkParents);
             foreach (var t3Dir in t3Dirs)
-                ReadSummariesDb(Path.Combine(t3Dir, "conversation_summaries.db"), isCliSummaryDb: false, summaries);
+                ReadSummariesDb(Path.Combine(t3Dir, "conversation_summaries.db"), isCliSummaryDb: false, summaries, forkParents);
 
             // 2. Single-pass directory scan for .db, .db-wal, and .pb across IDE, CLI, and T3 ACP conversations/
             var ideSnap = ideExists ? ScanConversationDirectory(ideDir, includePb: true) : ConversationDirSnapshot.Empty;
@@ -300,6 +303,7 @@ public sealed class TokenUsageScanner
                     Id = id,
                     Summary = sum,
                     DbPath = bestDb?.Path,
+                    SourceRootDir = bestDb?.RootDir ?? (ideExists ? ideDir : (cliExists ? cliDir : (t3Dirs.Count > 0 ? t3Dirs[0] : null))),
                     IsCliDb = isCliDb,
                     IsT3Db = isT3Db,
                     FileMtimeMs = fileMtimeMs,
@@ -335,10 +339,60 @@ public sealed class TokenUsageScanner
                 }
             }
 
-            var sessions = new List<SessionUsageEntry>(slots.Length);
+            // Process conversations in deterministic ancestry/age order so forked copies sharing
+            // message_id values never double-count turns owned by earlier/root conversations.
+            var ancestryParentById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < slots.Length; i++)
             {
                 ref readonly var slot = ref slots[i];
+                var ancestryParent = NullIfWhiteSpace(slot.Summary?.ParentConversationId);
+                if (ancestryParent is null
+                    && !string.IsNullOrWhiteSpace(slot.ParsedDb?.RootCascadeId)
+                    && !string.Equals(slot.ParsedDb!.RootCascadeId, slot.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    ancestryParent = slot.ParsedDb.RootCascadeId.Trim();
+                }
+                if (ancestryParent is null
+                    && forkParents.TryGetValue(slot.Id, out var forkParent)
+                    && !string.Equals(forkParent, slot.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    ancestryParent = forkParent;
+                }
+                if (ancestryParent is not null
+                    && !string.Equals(ancestryParent, slot.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    ancestryParentById[slot.Id] = ancestryParent;
+                }
+            }
+            foreach (var kv in forkParents)
+            {
+                if (!string.Equals(kv.Key, kv.Value, StringComparison.OrdinalIgnoreCase))
+                    ancestryParentById.TryAdd(kv.Key, kv.Value);
+            }
+
+            var dedupOrder = new DedupOrderItem[slots.Length];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                ref readonly var slot = ref slots[i];
+                int depth = ComputeAncestryDepth(slot.Id, ancestryParentById, slot.Summary?.NestingDepth ?? 0);
+                int hasParent = ancestryParentById.ContainsKey(slot.Id) ? 1 : 0;
+                long createdMs = slot.ParsedDb?.CreatedAtMs ?? 0;
+                long createdKey = createdMs > 0 ? createdMs : long.MaxValue;
+                long activityHint = slot.ParsedDb?.MaxStepTsMs > 0
+                    ? slot.ParsedDb.MaxStepTsMs
+                    : (slot.Summary?.LastModifiedMs > 0
+                        ? slot.Summary.LastModifiedMs
+                        : (slot.FileMtimeMs > 0 ? slot.FileMtimeMs : createdMs));
+                long activityKey = activityHint > 0 ? activityHint : long.MaxValue;
+                dedupOrder[i] = new DedupOrderItem(depth, hasParent, createdKey, activityKey, slot.Id, i);
+            }
+            Array.Sort(dedupOrder, DedupOrderItemComparer.Instance);
+
+            var seenMessageHashes = new HashSet<(ulong Hi, ulong Lo)>();
+            var sessions = new List<SessionUsageEntry>(slots.Length);
+            for (int k = 0; k < dedupOrder.Length; k++)
+            {
+                ref readonly var slot = ref slots[dedupOrder[k].SlotIndex];
                 var id = slot.Id;
                 var sum = slot.Summary;
                 var parsedDb = slot.ParsedDb;
@@ -347,11 +401,25 @@ public sealed class TokenUsageScanner
                 if (slot.DbPath is not null && parsedDb is not null)
                     nextCacheEntries[slot.DbPath] = parsedDb;
 
+                IReadOnlyList<GenerationTurnBucket> finalBuckets;
+                if (parsedDb is null)
+                {
+                    finalBuckets = Array.Empty<GenerationTurnBucket>();
+                }
+                else if (parsedDb.ExactTurns.Count == 0)
+                {
+                    finalBuckets = parsedDb.Buckets;
+                }
+                else
+                {
+                    finalBuckets = BuildDeduplicatedBuckets(parsedDb, seenMessageHashes);
+                }
+
                 // Determine data state
                 SessionDataState dataState;
                 if (parsedDb is not null)
                 {
-                    dataState = parsedDb.Buckets.Count > 0
+                    dataState = finalBuckets.Count > 0
                         ? SessionDataState.SqliteExact
                         : SessionDataState.EmptySession;
                 }
@@ -449,7 +517,8 @@ public sealed class TokenUsageScanner
                     StepCount: stepCount,
                     CreatedAtMs: createdMs,
                     LastModifiedAtMs: lastModMs,
-                    Buckets: (IReadOnlyList<GenerationTurnBucket>?)parsedDb?.Buckets ?? Array.Empty<GenerationTurnBucket>()));
+                    Buckets: finalBuckets,
+                    SourceRootDir: slot.SourceRootDir));
             }
 
             if (cacheDirty || nextCacheEntries.Count != cache.Entries.Count)
@@ -484,7 +553,8 @@ public sealed class TokenUsageScanner
     private static void ReadSummariesDb(
         string summariesDbPath,
         bool isCliSummaryDb,
-        Dictionary<string, MergedSummary> target)
+        Dictionary<string, MergedSummary> target,
+        Dictionary<string, string> forkParents)
     {
         if (!File.Exists(summariesDbPath))
             return;
@@ -492,6 +562,24 @@ public sealed class TokenUsageScanner
         using var db = WinSqlite3.Database.TryOpenReadOnly(summariesDbPath);
         if (db is null)
             return;
+
+        using (var parentsStmt = db.TryPrepare("SELECT conversation_id, parent_id FROM conversation_parents"))
+        {
+            if (parentsStmt is not null)
+            {
+                while (parentsStmt.Step())
+                {
+                    var cid = parentsStmt.GetString(0).Trim();
+                    var pid = parentsStmt.GetString(1).Trim();
+                    if (!string.IsNullOrEmpty(cid)
+                        && !string.IsNullOrEmpty(pid)
+                        && !string.Equals(cid, pid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        forkParents.TryAdd(cid, pid);
+                    }
+                }
+            }
+        }
 
         using var stmt = db.TryPrepare(
             "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, source, agent_name, parent_conversation_id, nesting_depth, group_id FROM conversation_summaries");
@@ -617,6 +705,8 @@ public sealed class TokenUsageScanner
         }
 
         var bucketMap = new Dictionary<(long MinuteMs, string ModelKey), GenerationTurnBucket>();
+        var exactTurns = new List<TokenUsageCachedExactTurn>();
+        var seenInDbHashes = new HashSet<(ulong Hi, ulong Lo)>();
         string? rootCascadeId = null;
         string? trajectorySource = null;
         long runningTsMs = createdAtMs > 0 ? createdAtMs : (maxStepTsMs > 0 ? maxStepTsMs : fallbackTsMs);
@@ -645,17 +735,40 @@ public sealed class TokenUsageScanner
                     if (callTs > maxStepTsMs)
                         maxStepTsMs = callTs;
 
-                    long minuteKey = callTs > 0 ? (callTs / 60_000L) * 60_000L : 0;
-                    var key = (minuteKey, gen.ModelKey);
                     bool hasTiming = gen.StreamDurationMs > 0;
-                    long timedGenTokens = hasTiming ? gen.OutputTokens + gen.ThinkingTokens : 0;
                     long callTtftMs = hasTiming ? gen.TtftMs : 0;
                     long callStreamMs = hasTiming ? gen.StreamDurationMs : 0;
-                    int callTimedCount = hasTiming ? 1 : 0;
 
-                    if (!bucketMap.TryGetValue(key, out var existing))
+                    if (gen.HasMessageId)
                     {
-                        bucketMap[key] = new GenerationTurnBucket(
+                        if (!seenInDbHashes.Add((gen.MsgHashHi, gen.MsgHashLo)))
+                            continue;
+
+                        exactTurns.Add(new TokenUsageCachedExactTurn(
+                            TimestampMs: callTs,
+                            ModelKey: gen.ModelKey,
+                            ModelDisplayName: gen.ModelDisplayName,
+                            ProviderName: gen.ProviderName,
+                            MsgHashHi: gen.MsgHashHi,
+                            MsgHashLo: gen.MsgHashLo,
+                            InputTokens: gen.InputTokens,
+                            ThinkingTokens: gen.ThinkingTokens,
+                            OutputTokens: gen.OutputTokens,
+                            CacheReadTokens: gen.CacheReadTokens,
+                            CacheWriteTokens: gen.CacheWriteTokens,
+                            TtftMs: callTtftMs,
+                            StreamDurationMs: callStreamMs));
+                        continue;
+                    }
+
+                    long minuteKey = callTs > 0 ? (callTs / 60_000L) * 60_000L : 0;
+                    var key = (minuteKey, gen.ModelKey);
+                    long timedGenTokens = hasTiming ? gen.OutputTokens + gen.ThinkingTokens : 0;
+                    int callTimedCount = hasTiming ? 1 : 0;
+                    MergeBucket(
+                        bucketMap,
+                        key,
+                        new GenerationTurnBucket(
                             TimestampMs: callTs,
                             ModelKey: gen.ModelKey,
                             ModelDisplayName: gen.ModelDisplayName,
@@ -669,24 +782,7 @@ public sealed class TokenUsageScanner
                             TtftMs: callTtftMs,
                             StreamDurationMs: callStreamMs,
                             TimedCallCount: callTimedCount,
-                            TimedGeneratedTokens: timedGenTokens);
-                    }
-                    else
-                    {
-                        bucketMap[key] = existing with
-                        {
-                            CallCount = existing.CallCount + 1,
-                            InputTokens = existing.InputTokens + gen.InputTokens,
-                            ThinkingTokens = existing.ThinkingTokens + gen.ThinkingTokens,
-                            OutputTokens = existing.OutputTokens + gen.OutputTokens,
-                            CacheReadTokens = existing.CacheReadTokens + gen.CacheReadTokens,
-                            CacheWriteTokens = existing.CacheWriteTokens + gen.CacheWriteTokens,
-                            TtftMs = existing.TtftMs + callTtftMs,
-                            StreamDurationMs = existing.StreamDurationMs + callStreamMs,
-                            TimedCallCount = existing.TimedCallCount + callTimedCount,
-                            TimedGeneratedTokens = existing.TimedGeneratedTokens + timedGenTokens,
-                        };
-                    }
+                            TimedGeneratedTokens: timedGenTokens));
                 }
             }
         }
@@ -707,6 +803,7 @@ public sealed class TokenUsageScanner
             RootCascadeId = rootCascadeId,
             TrajectorySource = trajectorySource,
             Buckets = buckets,
+            ExactTurns = exactTurns,
         };
     }
 
@@ -931,7 +1028,10 @@ public sealed class TokenUsageScanner
             TrajectorySource: trajectorySource,
             RootCascadeId: rootCascadeId,
             TtftMs: Math.Max(0, ttftMs),
-            StreamDurationMs: Math.Max(0, streamDurationMs));
+            StreamDurationMs: Math.Max(0, streamDurationMs),
+            HasMessageId: u.HasMessageId,
+            MsgHashHi: u.MsgHashHi,
+            MsgHashLo: u.MsgHashLo);
         return true;
     }
 
@@ -955,6 +1055,15 @@ public sealed class TokenUsageScanner
                     case 10: u.ThinkingTokens = val; break;
                 }
             }
+            else if (f == 7 && wt == ProtobufReader.WireLengthDelimited && r.TryReadLengthDelimited(out var msgIdBytes))
+            {
+                if (TryHashMessageIdUtf8(msgIdBytes, out var hash))
+                {
+                    u.HasMessageId = true;
+                    u.MsgHashHi = hash.Hi;
+                    u.MsgHashLo = hash.Lo;
+                }
+            }
             else if (!r.TrySkip(wt))
             {
                 break;
@@ -962,6 +1071,206 @@ public sealed class TokenUsageScanner
         }
 
         return u;
+    }
+
+    private static ulong SplitMix64(ulong x)
+    {
+        unchecked
+        {
+            x += 0x9e37_79b9_7f4a_7c15UL;
+            x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9UL;
+            x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11ebUL;
+            return x ^ (x >> 31);
+        }
+    }
+
+    /// <summary>
+    /// Computes a deterministic 128-bit digest of a trimmed Antigravity message_id for fork deduplication.
+    /// </summary>
+    internal static (ulong Hi, ulong Lo)? HashMessageId(string? messageId)
+    {
+        if (string.IsNullOrWhiteSpace(messageId))
+            return null;
+
+        var trimmed = messageId.AsSpan().Trim();
+        if (trimmed.IsEmpty)
+            return null;
+
+        int byteCount = Encoding.UTF8.GetByteCount(trimmed);
+        byte[]? rented = null;
+        Span<byte> buf = byteCount <= 256
+            ? stackalloc byte[256]
+            : (rented = new byte[byteCount]);
+        int written = Encoding.UTF8.GetBytes(trimmed, buf);
+        return HashTrimmedUtf8Bytes(buf[..written]);
+    }
+
+    private static bool TryHashMessageIdUtf8(ReadOnlySpan<byte> utf8Bytes, out (ulong Hi, ulong Lo) hash)
+    {
+        if (utf8Bytes.IsEmpty)
+        {
+            hash = default;
+            return false;
+        }
+
+        // Fast ASCII path avoids allocating a string for normal message IDs
+        bool isAscii = true;
+        for (int i = 0; i < utf8Bytes.Length; i++)
+        {
+            if (utf8Bytes[i] >= 0x80)
+            {
+                isAscii = false;
+                break;
+            }
+        }
+
+        if (!isAscii)
+        {
+            var decoded = Encoding.UTF8.GetString(utf8Bytes);
+            if (HashMessageId(decoded) is { } h)
+            {
+                hash = h;
+                return true;
+            }
+
+            hash = default;
+            return false;
+        }
+
+        int start = 0;
+        int end = utf8Bytes.Length;
+        while (start < end && utf8Bytes[start] <= 0x20)
+            start++;
+        while (end > start && utf8Bytes[end - 1] <= 0x20)
+            end--;
+
+        if (start >= end)
+        {
+            hash = default;
+            return false;
+        }
+
+        hash = HashTrimmedUtf8Bytes(utf8Bytes[start..end]);
+        return true;
+    }
+
+    private static (ulong Hi, ulong Lo) HashTrimmedUtf8Bytes(ReadOnlySpan<byte> bytes)
+    {
+        unchecked
+        {
+            ulong len = (ulong)bytes.Length;
+            ulong h1 = 0xcbf2_9ce4_8422_2325UL ^ len;
+            ulong h2 = 0x517c_c1b7_2722_0a95UL ^ (len * 0x9e37_79b9_7f4a_7c15UL);
+            for (int idx = 0; idx < bytes.Length; idx++)
+            {
+                ulong b = bytes[idx];
+                h1 ^= b;
+                h1 *= 0x0000_0100_0000_01b3UL;
+                h2 += b * ((ulong)idx + 1UL);
+                h2 = BitOperations.RotateLeft(h2, 13) * 0x9e37_79b9_7f4a_7c15UL;
+            }
+
+            return (SplitMix64(h1), SplitMix64(h2));
+        }
+    }
+
+    private static int ComputeAncestryDepth(
+        string id,
+        Dictionary<string, string> ancestryParentById,
+        int summaryDepth)
+    {
+        int chainDepth = 0;
+        string current = id;
+        HashSet<string>? visited = null;
+        while (chainDepth < 32 && ancestryParentById.TryGetValue(current, out var parent))
+        {
+            if (string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                break;
+            visited ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current };
+            if (!visited.Add(parent))
+                break;
+            chainDepth++;
+            current = parent;
+        }
+
+        return Math.Max(chainDepth, summaryDepth);
+    }
+
+    private static List<GenerationTurnBucket> BuildDeduplicatedBuckets(
+        TokenUsageCachedDbRecord parsedDb,
+        HashSet<(ulong Hi, ulong Lo)> seenMessageHashes)
+    {
+        var bucketMap = new Dictionary<(long MinuteMs, string ModelKey), GenerationTurnBucket>(
+            parsedDb.Buckets.Count + parsedDb.ExactTurns.Count);
+
+        foreach (var existing in parsedDb.Buckets)
+        {
+            long minuteKey = existing.TimestampMs > 0 ? (existing.TimestampMs / 60_000L) * 60_000L : 0;
+            MergeBucket(bucketMap, (minuteKey, existing.ModelKey), existing);
+        }
+
+        foreach (var turn in parsedDb.ExactTurns)
+        {
+            if (!seenMessageHashes.Add((turn.MsgHashHi, turn.MsgHashLo)))
+                continue;
+
+            long minuteKey = turn.TimestampMs > 0 ? (turn.TimestampMs / 60_000L) * 60_000L : 0;
+            bool hasTiming = turn.StreamDurationMs > 0;
+            MergeBucket(
+                bucketMap,
+                (minuteKey, turn.ModelKey),
+                new GenerationTurnBucket(
+                    TimestampMs: turn.TimestampMs,
+                    ModelKey: turn.ModelKey,
+                    ModelDisplayName: turn.ModelDisplayName,
+                    ProviderName: turn.ProviderName,
+                    CallCount: 1,
+                    InputTokens: turn.InputTokens,
+                    ThinkingTokens: turn.ThinkingTokens,
+                    OutputTokens: turn.OutputTokens,
+                    CacheReadTokens: turn.CacheReadTokens,
+                    CacheWriteTokens: turn.CacheWriteTokens,
+                    TtftMs: hasTiming ? turn.TtftMs : 0,
+                    StreamDurationMs: hasTiming ? turn.StreamDurationMs : 0,
+                    TimedCallCount: hasTiming ? 1 : 0,
+                    TimedGeneratedTokens: hasTiming ? turn.OutputTokens + turn.ThinkingTokens : 0));
+        }
+
+        return bucketMap.Values
+            .OrderBy(b => b.TimestampMs)
+            .ThenBy(b => b.ModelKey, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static void MergeBucket(
+        Dictionary<(long MinuteMs, string ModelKey), GenerationTurnBucket> bucketMap,
+        (long MinuteMs, string ModelKey) key,
+        in GenerationTurnBucket add)
+    {
+        if (!bucketMap.TryGetValue(key, out var cur))
+        {
+            bucketMap[key] = add;
+            return;
+        }
+
+        long mergedTs = cur.TimestampMs > 0
+            ? (add.TimestampMs > 0 ? Math.Min(cur.TimestampMs, add.TimestampMs) : cur.TimestampMs)
+            : add.TimestampMs;
+
+        bucketMap[key] = cur with
+        {
+            TimestampMs = mergedTs,
+            CallCount = cur.CallCount + add.CallCount,
+            InputTokens = cur.InputTokens + add.InputTokens,
+            ThinkingTokens = cur.ThinkingTokens + add.ThinkingTokens,
+            OutputTokens = cur.OutputTokens + add.OutputTokens,
+            CacheReadTokens = cur.CacheReadTokens + add.CacheReadTokens,
+            CacheWriteTokens = cur.CacheWriteTokens + add.CacheWriteTokens,
+            TtftMs = cur.TtftMs + add.TtftMs,
+            StreamDurationMs = cur.StreamDurationMs + add.StreamDurationMs,
+            TimedCallCount = cur.TimedCallCount + add.TimedCallCount,
+            TimedGeneratedTokens = cur.TimedGeneratedTokens + add.TimedGeneratedTokens,
+        };
     }
 
     private static void ParseKeyValuePair(ReadOnlySpan<byte> span, out string key, out string value)
@@ -1297,7 +1606,7 @@ public sealed class TokenUsageScanner
                 DbMtimeMs: kv.Value.MtimeMs,
                 WalSize: hasWal ? wal.Size : 0,
                 WalMtimeMs: hasWal ? wal.MtimeMs : 0);
-            dbFiles[kv.Key] = new ScannedDbFile(kv.Value.Path, fp, hasWal);
+            dbFiles[kv.Key] = new ScannedDbFile(kv.Value.Path, fp, hasWal, rootDir);
         }
 
         return new ConversationDirSnapshot(dbFiles, pbFiles);
@@ -1389,7 +1698,8 @@ public sealed class TokenUsageScanner
     private readonly record struct ScannedDbFile(
         string Path,
         TokenUsageDbFingerprint Fingerprint,
-        bool HasWal);
+        bool HasWal,
+        string RootDir);
 
     private sealed class ConversationDirSnapshot
     {
@@ -1419,6 +1729,7 @@ public sealed class TokenUsageScanner
         public string Id;
         public MergedSummary? Summary;
         public string? DbPath;
+        public string? SourceRootDir;
         public bool IsCliDb;
         public bool IsT3Db;
         public long FileMtimeMs;
@@ -1439,6 +1750,32 @@ public sealed class TokenUsageScanner
         public string GroupId { get; set; } = string.Empty;
     }
 
+    private readonly record struct DedupOrderItem(
+        int Depth,
+        int HasParent,
+        long CreatedMs,
+        long ActivityHintMs,
+        string Id,
+        int SlotIndex);
+
+    private sealed class DedupOrderItemComparer : IComparer<DedupOrderItem>
+    {
+        public static readonly DedupOrderItemComparer Instance = new();
+
+        public int Compare(DedupOrderItem x, DedupOrderItem y)
+        {
+            int c = x.Depth.CompareTo(y.Depth);
+            if (c != 0) return c;
+            c = x.HasParent.CompareTo(y.HasParent);
+            if (c != 0) return c;
+            c = x.CreatedMs.CompareTo(y.CreatedMs);
+            if (c != 0) return c;
+            c = x.ActivityHintMs.CompareTo(y.ActivityHintMs);
+            if (c != 0) return c;
+            return StringComparer.OrdinalIgnoreCase.Compare(x.Id, y.Id);
+        }
+    }
+
     private struct RawUsage
     {
         public long ModelEnum;
@@ -1449,6 +1786,9 @@ public sealed class TokenUsageScanner
         public long ProviderId;
         public long PureOutputTokens;
         public long ThinkingTokens;
+        public bool HasMessageId;
+        public ulong MsgHashHi;
+        public ulong MsgHashLo;
     }
 
     internal readonly record struct ParsedGenCall(
@@ -1465,7 +1805,10 @@ public sealed class TokenUsageScanner
         string TrajectorySource,
         string RootCascadeId,
         long TtftMs = 0,
-        long StreamDurationMs = 0);
+        long StreamDurationMs = 0,
+        bool HasMessageId = false,
+        ulong MsgHashHi = 0,
+        ulong MsgHashLo = 0);
 }
 
 internal readonly record struct TokenUsageDbFingerprint(
@@ -1473,6 +1816,21 @@ internal readonly record struct TokenUsageDbFingerprint(
     long DbMtimeMs,
     long WalSize,
     long WalMtimeMs);
+
+internal sealed record TokenUsageCachedExactTurn(
+    long TimestampMs,
+    string ModelKey,
+    string ModelDisplayName,
+    string ProviderName,
+    ulong MsgHashHi,
+    ulong MsgHashLo,
+    long InputTokens,
+    long ThinkingTokens,
+    long OutputTokens,
+    long CacheReadTokens,
+    long CacheWriteTokens,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long TtftMs = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long StreamDurationMs = 0);
 
 internal sealed class TokenUsageCachedDbRecord
 {
@@ -1485,6 +1843,7 @@ internal sealed class TokenUsageCachedDbRecord
     public string? RootCascadeId { get; set; }
     public string? TrajectorySource { get; set; }
     public List<GenerationTurnBucket> Buckets { get; set; } = new();
+    public List<TokenUsageCachedExactTurn> ExactTurns { get; set; } = new();
 }
 
 internal sealed class TokenUsageCacheDocument

@@ -141,6 +141,8 @@ public sealed class UiHostController : IDisposable
             case "state":
                 ApplyStateFromMessage(msg);
                 RefreshVisiblePopup();
+                if (msg.Snapshot is not null)
+                    tokenWindow?.UpdateQuotaSnapshot(cachedSnapshot);
                 break;
             case "show_popup":
                 ApplyStateFromMessage(msg);
@@ -289,7 +291,9 @@ public sealed class UiHostController : IDisposable
             dashboardProviders,
             config.DashboardZoom,
             config.DashboardProvider,
-            config.Dashboard);
+            config.Dashboard,
+            getCockpitDataDir: () => config.CockpitDataDir,
+            getOverlaySnapshot: () => cachedSnapshot);
         tokenWindow.ZoomChanged += z =>
         {
             var latest = OverlayConfig.Load(options.ConfigPath);

@@ -38,6 +38,7 @@ internal static class Program
         Run("ResetTimeFormatter: парсинг RFC3339, naive UTC и epoch (сек/мс)", TestResetTimeParsing);
         Run("ResetTimeFormatter: компактное форматирование обратного отсчёта на английском", TestResetTimeFormatting);
         Run("ServerDiscovery: выбор свежего server.json, .data-root и переопределения", TestServerDiscovery);
+        Run("ServerDiscovery: ResolveDataDirectory при закрытом Cockpit Tools по history DB и приоритетам", TestServerDiscoveryResolveDataDirectory);
         Run("CockpitProtocol: сериализация запросов и разбор ответов/событий (включая switch)", TestCockpitProtocol);
         Run("OverlayConfig: загрузка, комментарии, нормализация и switchPlatform", TestOverlayConfig);
         Run("OverlayConfig: мультимониторность (выбор экранов, совместимость и раздельные сдвиги)", TestOverlayConfigMultiDisplay);
@@ -45,7 +46,8 @@ internal static class Program
         Run("Assets: загрузка многоразмерной иконки Assets/app.ico", TestAppIcon);
         Run("AppVersion: чтение SemVer из Directory.Build.props и отсечение +metadata", TestAppVersion);
         Run("Protobuf & TokenUsageScanner: разбор gen_metadata без двойного учёта Thinking и нормализация путей", TestProtobufAndNormalization);
-        Run("TokenPricing: точный расчёт эквивалентной стоимости API и форматирование", TestTokenPricingAndFormatting);
+        Run("TokenPricing: точный расчёт эквивалентной стоимости API (включая даты переходов) и форматирование", TestTokenPricingAndFormatting);
+        Run("TokenUsageScanner: дедупликация message_id внутри БД и между форками (conversation_parents, кэш v3)", TestAntigravityMessageIdDeduplication);
         Run("TokenUsageScanner + Aggregator: склейка IDE + CLI SQLite баз, субагенты, фильтры и кэш", TestDualStoreScannerAndAggregator);
         Run("TokenUsageAggregator: группировка субагентов и роёв под родительскую сессию", TestSubagentGroupingTree);
         Run("TokenUsageScanner + Aggregator: скорость генерации (tok/s, E2E), TTFT и динамика по дням", TestGenerationSpeedAndTtft);
@@ -68,6 +70,8 @@ internal static class Program
         Run("QuotaPopupWindow: форматирование бейджей/email, XAML-инициализация в STA и аккордеон", TestQuotaPopupFormattingAndLifecycle);
         Run("UiHostIpc: разбор CLI-аргументов --ui-host, сериализация JSON и обмен по Named Pipe", TestUiHostIpc);
         Run("TokenUsageWindow & App: аппаратный рендер --ui-host, 1мс таймер и плавный скролл 144Hz", TestDashboardRenderModeAndSmoothScroll);
+        Run("AntigravityQuotaCapacityCalibrator: мультиаккаунт (один/разные тарифы), атрибуция и SQLite", TestAntigravityQuotaCapacityCalibration);
+        Run("TokenUsageWindow: компактная карточка ёмкости квоты и переключение Активный/Пул (STA)", TestTokenUsageWindowQuotaCapacityCard);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -642,6 +646,7 @@ internal static class Program
                 WindowWidth = 5000,
                 WindowHeight = 300,
                 WindowMaximized = true,
+                QuotaCalibrationSinceMs = 1_765_000_000_123L,
             };
             reloaded.Save(path);
 
@@ -665,6 +670,12 @@ internal static class Program
             AssertEqual(dashReloaded.Dashboard.WindowWidth, (int?)DashboardPreferences.MaxWindowWidth, "WindowWidth clamped to max");
             AssertEqual(dashReloaded.Dashboard.WindowHeight, (int?)DashboardPreferences.MinWindowHeight, "WindowHeight clamped to min");
             AssertEqual(dashReloaded.Dashboard.WindowMaximized, true, "WindowMaximized persisted");
+            AssertEqual(dashReloaded.Dashboard.QuotaCalibrationSinceMs, (long?)1_765_000_000_123L, "QuotaCalibrationSinceMs persisted");
+
+            var invalidSincePrefs = dashReloaded.Dashboard.Clone();
+            invalidSincePrefs.QuotaCalibrationSinceMs = -42;
+            invalidSincePrefs.Normalize();
+            AssertEqual(invalidSincePrefs.QuotaCalibrationSinceMs, (long?)null, "Non-positive QuotaCalibrationSinceMs normalized to null");
         }
         finally
         {
@@ -914,7 +925,7 @@ internal static class Program
             thinkingTokens: 110_349,
             outputTokens: 622_381,
             cacheReadTokens: 113_429_834);
-        AssertEqual(TokenPricing.FormatApproxUsd(cHydrogen), "≈ $13.26", "Hydrogen High cost matches reference");
+        AssertEqual(TokenPricing.FormatApproxUsd(cHydrogen), "≈ $30.18", "Hydrogen High cost matches official rate ($1.50/$7.50/$0.075)");
 
         double cNeon = TokenPricing.EstimateCostUsd(
             "Gemini 4 Neon (Medium)", "Google Gemini",
@@ -922,7 +933,7 @@ internal static class Program
             thinkingTokens: 215_789,
             outputTokens: 212_159,
             cacheReadTokens: 38_549_121);
-        AssertEqual(TokenPricing.FormatApproxUsd(cNeon), "≈ $8.51", "Neon cost matches reference");
+        AssertEqual(TokenPricing.FormatApproxUsd(cNeon), "≈ $43.98", "Neon cost matches official rate ($3.00/$15.00/$0.15)");
 
         AssertEqual(TokenPricing.FormatCompactTokens(184_398_006), "184.40M", "Compact M");
         AssertEqual(TokenPricing.FormatCompactTokens(859_051), "859.1K", "Compact K");
@@ -930,7 +941,7 @@ internal static class Program
 
         // Cache savings: (inputRate - cacheReadRate) * cacheReadTokens / 1M
         double geminiSavings = TokenPricing.EstimateCacheSavingsUsd("Gemini 4 Neon (Medium)", "Google Gemini", 10_000_000);
-        Assert(Math.Abs(geminiSavings - 4.50) < 0.001, $"Gemini 10M cache savings = $4.50, got {geminiSavings}");
+        Assert(Math.Abs(geminiSavings - 28.50) < 0.001, $"Gemini Neon 10M cache savings = $28.50, got {geminiSavings}");
         double claudeSavings = TokenPricing.EstimateCacheSavingsUsd("Claude Sonnet 4.5", "Anthropic", 1_000_000);
         Assert(Math.Abs(claudeSavings - 2.70) < 0.001, $"Claude Sonnet 1M cache savings = $2.70, got {claudeSavings}");
         double openaiSavings = TokenPricing.EstimateCacheSavingsUsd("GPT-5", "OpenAI", 2_000_000);
@@ -967,8 +978,215 @@ internal static class Program
         double expectedCostO = TokenPricing.EstimateCostUsd("GPT-5", "OpenAI", 500_000, 0, 100_000, 2_000_000);
         Assert(Math.Abs(comboCostO - expectedCostO) < 1e-12, "EstimateCostAndSavingsUsd CostUsd matches EstimateCostUsd (OpenAI)");
         Assert(Math.Abs(comboSavO - openaiSavings) < 1e-12, "EstimateCostAndSavingsUsd CacheSavingsUsd matches EstimateCacheSavingsUsd (OpenAI)");
+
+        // Time-aware official pricing transitions
+        var decBefore = TokenPricing.TsDec1_2026Ms - 1_000;
+        var decAt = TokenPricing.TsDec1_2026Ms;
+        foreach (var modelName in new[] { "Gemini 4 Carbon (Medium)", "gemini-4-carbon-high", "Gemini 4 Argon (High)", "pro-orchestrator" })
+        {
+            var rBefore = TokenPricing.GetRate(modelName, "Google Gemini", decBefore);
+            AssertEqual(rBefore, new TokenPricing.ModelRate(2.00, 10.00, 0.10, 0.0), $"{modelName} intro rate before Dec 1, 2026");
+
+            var rAfter = TokenPricing.GetRate(modelName, "Google Gemini", decAt);
+            AssertEqual(rAfter, new TokenPricing.ModelRate(4.00, 20.00, 0.20, 0.0), $"{modelName} standard rate from Dec 1, 2026");
+        }
+
+        // timestampMs <= 0 must not trigger historical pre-Dec-2026 discount
+        AssertEqual(
+            TokenPricing.GetRate("Gemini 4 Carbon (Medium)", "Google Gemini", 0),
+            new TokenPricing.ModelRate(4.00, 20.00, 0.20, 0.0),
+            "timestampMs=0 uses current baseline rate");
+
+        foreach (var flash38 in new[] { "Gemini 3.8 Flash (Low)", "gemini-3.8-flash" })
+        {
+            AssertEqual(
+                TokenPricing.GetRate(flash38, "Google Gemini", TokenPricing.TsJan1_2027Ms - 1),
+                new TokenPricing.ModelRate(0.75, 3.75, 0.075, 0.0),
+                $"{flash38} intro rate before Jan 1, 2027");
+            AssertEqual(
+                TokenPricing.GetRate(flash38, "Google Gemini", TokenPricing.TsJan1_2027Ms),
+                new TokenPricing.ModelRate(1.50, 7.50, 0.15, 0.0),
+                $"{flash38} standard rate from Jan 1, 2027");
+        }
+
+        AssertEqual(
+            TokenPricing.GetRate("Gemini 4 Neon (High)", "Google Gemini", TokenPricing.TsJan12_2027Ms - 1).CacheWritePerMillion,
+            0.0,
+            "Neon cache-write free before Jan 12, 2027");
+        AssertEqual(
+            TokenPricing.GetRate("Gemini 4 Neon (High)", "Google Gemini", TokenPricing.TsJan12_2027Ms).CacheWritePerMillion,
+            3.75,
+            "Neon cache-write $3.75 from Jan 12, 2027");
+        AssertEqual(
+            TokenPricing.GetRate("Gemini 4 Hydrogen (High)", "Google Gemini", TokenPricing.TsJan12_2027Ms - 1).CacheWritePerMillion,
+            0.0,
+            "Hydrogen cache-write free before Jan 12, 2027");
+        AssertEqual(
+            TokenPricing.GetRate("Gemini 4 Hydrogen (High)", "Google Gemini", TokenPricing.TsJan12_2027Ms).CacheWritePerMillion,
+            1.875,
+            "Hydrogen cache-write $1.875 from Jan 12, 2027");
+
+        // Model-specific rates across Claude, Gemini 3.x/2.5, and OpenAI
+        AssertEqual(TokenPricing.GetRate("Claude Opus 5.5", "Anthropic Claude"), new TokenPricing.ModelRate(4.00, 20.00, 0.20, 5.00), "Claude Opus 5.5");
+        AssertEqual(TokenPricing.GetRate("claude-opus-5-5", "Anthropic Claude"), new TokenPricing.ModelRate(4.00, 20.00, 0.20, 5.00), "claude-opus-5-5 slug");
+        AssertEqual(TokenPricing.GetRate("Claude Sonnet 5.5", "Anthropic Claude"), new TokenPricing.ModelRate(2.00, 10.00, 0.10, 2.50), "Claude Sonnet 5.5");
+        AssertEqual(TokenPricing.GetRate("Claude Opus 4.6", "Anthropic Claude"), new TokenPricing.ModelRate(5.00, 25.00, 0.50, 6.25), "Claude Opus 4.6");
+        AssertEqual(TokenPricing.GetRate("Claude Opus 4", "Anthropic Claude"), new TokenPricing.ModelRate(15.00, 75.00, 1.50, 18.75), "Claude Opus 4");
+        AssertEqual(TokenPricing.GetRate("Gemini 3.1 Pro (High)", "Google Gemini"), new TokenPricing.ModelRate(2.00, 12.00, 0.20, 2.00), "Gemini 3.1 Pro");
+        AssertEqual(TokenPricing.GetRate("Gemini 3.1 Flash-Lite", "Google Gemini"), new TokenPricing.ModelRate(0.25, 1.50, 0.025, 0.25), "Gemini 3.1 Flash-Lite");
+        AssertEqual(TokenPricing.GetRate("gpt-oss-120b", "OpenAI"), new TokenPricing.ModelRate(0.15, 0.60, 0.075, 0.15), "gpt-oss-120b");
+        AssertEqual(TokenPricing.GetRate("GPT-OSS 120B", "Other"), new TokenPricing.ModelRate(0.15, 0.60, 0.075, 0.15), "GPT-OSS 120B");
+        AssertEqual(TokenPricing.GetRate("GPT-5", "OpenAI"), new TokenPricing.ModelRate(2.50, 10.00, 1.25, 2.50), "Codex GPT-5");
+
+        // End-to-end aggregator check across Dec 1, 2026 transition
+        var nov30Ms = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+        var dec05Now = new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
+        var dec05Ms = dec05Now.ToUnixTimeMilliseconds();
+        var transitionReport = new TokenScanReport(
+            "ide", "cli", true, false, 1, 0, 1, 1, dec05Now,
+            new[]
+            {
+                new SessionUsageEntry(
+                    "carbon-span", "Carbon span", "Repo", @"D:\Repo",
+                    SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2, nov30Ms, dec05Ms,
+                    new[]
+                    {
+                        new GenerationTurnBucket(nov30Ms, "Gemini 4 Carbon (Medium)", "Gemini 4 Carbon (Medium)", "Google Gemini", 1, 1_000_000, 0, 0, 0, 0),
+                        new GenerationTurnBucket(dec05Ms, "Gemini 4 Carbon (Medium)", "Gemini 4 Carbon (Medium)", "Google Gemini", 1, 1_000_000, 0, 0, 0, 0),
+                    })
+            });
+        var transitionSnap = TokenUsageAggregator.Build(transitionReport, new TokenDashboardFilter { PeriodDays = 30 }, nowOverride: dec05Now);
+        Assert(Math.Abs(transitionSnap.TotalCostUsd - 6.00) < 1e-6, $"Carbon across Dec 1 transition expected $6.00 ($2+$4), got {transitionSnap.TotalCostUsd}");
+
         AssertEqual(TokenPricing.FormatGroupedInt(0), "0", "FormatGroupedInt zero");
         AssertEqual(TokenPricing.FormatGroupedInt(1_234_567), "1 234 567", "FormatGroupedInt space grouping");
+    }
+
+    private static void TestAntigravityMessageIdDeduplication()
+    {
+        Assert(TokenUsageScanner.HashMessageId("   ") is null, "Whitespace-only message_id hashes to null");
+        AssertEqual(TokenUsageScanner.HashMessageId("  msg-1 "), TokenUsageScanner.HashMessageId("msg-1"), "HashMessageId trims whitespace deterministically");
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayMsgDedupTest_" + Guid.NewGuid().ToString("N"));
+        var ideDir = Path.Combine(tempRoot, "antigravity");
+        var cliDir = Path.Combine(tempRoot, "antigravity-cli");
+        var cacheFile = Path.Combine(tempRoot, "token-cache-v3.json");
+
+        Directory.CreateDirectory(Path.Combine(ideDir, "conversations"));
+
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            long baseSec = (now.ToUnixTimeSeconds() / 60) * 60 - 3600;
+            var isoNow = now.ToString("yyyy-MM-dd HH:mm:ss+00:00");
+
+            const string rootId = "aaaa1111-0000-0000-0000-000000000001";
+            const string forkId = "bbbb2222-0000-0000-0000-000000000002";
+            const string orphanForkId = "cccc3333-0000-0000-0000-000000000003";
+
+            var summariesDb = Path.Combine(ideDir, "conversation_summaries.db");
+            CreateSummariesDb(summariesDb, new[]
+            {
+                (rootId, "Root Chat", "", 6, isoNow, "[\"file:///D:/Work/Repo\"]", "IDE", "", "", 0, ""),
+                (forkId, "Forked Chat", "", 3, isoNow, "[\"file:///D:/Work/Repo\"]", "IDE", "", "", 0, ""),
+                (orphanForkId, "Orphan Fork", "", 2, isoNow, "[\"file:///D:/Work/Repo\"]", "IDE", "", "", 0, ""),
+            });
+
+            using (var db = WinSqlite3.Database.OpenReadWriteCreate(summariesDb))
+            {
+                db.Execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);");
+                using var ins = db.Prepare("INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?1, ?2);");
+                ins.BindText(1, forkId);
+                ins.BindText(2, rootId);
+                ins.StepDone();
+            }
+
+            // Root has msg-1 (duplicated inside same DB), msg-2, and two legacy calls without message_id
+            CreateConversationDb(
+                Path.Combine(ideDir, "conversations", rootId + ".db"),
+                rootId,
+                sourceCode: 22,
+                workspaceUri: "file:///D:/Work/Repo",
+                stepSec: baseSec,
+                calls: new (long, string, long, long, long, long, string?)[]
+                {
+                    (1525L, "Gemini 4 Hydrogen (High)", 1_000L, 100L, 200L, 5_000L, "msg-1"),
+                    (1525L, "Gemini 4 Hydrogen (High)", 1_000L, 100L, 200L, 5_000L, "msg-1"),
+                    (1525L, "Gemini 4 Hydrogen (High)", 2_000L, 100L, 300L, 6_000L, "msg-2"),
+                    (1525L, "Gemini 4 Hydrogen (High)", 500L, 10L, 20L, 1_000L, null),
+                    (1525L, "Gemini 4 Hydrogen (High)", 500L, 10L, 20L, 1_000L, null),
+                });
+
+            // Fork (linked via conversation_parents) inherits msg-1 & msg-2 and adds msg-3 in the same minute as msg-2
+            CreateConversationDb(
+                Path.Combine(ideDir, "conversations", forkId + ".db"),
+                forkId,
+                sourceCode: 22,
+                workspaceUri: "file:///D:/Work/Repo",
+                stepSec: baseSec + 20,
+                calls: new (long, string, long, long, long, long, string?)[]
+                {
+                    (1525L, "Gemini 4 Hydrogen (High)", 1_000L, 100L, 200L, 5_000L, "msg-1"),
+                    (1525L, "Gemini 4 Hydrogen (High)", 2_000L, 100L, 300L, 6_000L, "msg-2"),
+                    (1525L, "Gemini 4 Hydrogen (High)", 3_000L, 150L, 400L, 8_000L, "msg-3"),
+                });
+
+            // Later fork without conversation_parents link containing only inherited turns
+            CreateConversationDb(
+                Path.Combine(ideDir, "conversations", orphanForkId + ".db"),
+                orphanForkId,
+                sourceCode: 22,
+                workspaceUri: "file:///D:/Work/Repo",
+                stepSec: baseSec + 1800,
+                calls: new (long, string, long, long, long, long, string?)[]
+                {
+                    (1525L, "Gemini 4 Hydrogen (High)", 1_000L, 100L, 200L, 5_000L, "msg-1"),
+                    (1525L, "Gemini 4 Hydrogen (High)", 2_000L, 100L, 300L, 6_000L, "msg-2"),
+                });
+
+            long expectedTotal =
+                (1_000L + 100L + 200L + 5_000L) +
+                (2_000L + 100L + 300L + 6_000L) +
+                2L * (500L + 10L + 20L + 1_000L) +
+                (3_000L + 150L + 400L + 8_000L);
+
+            var scanner = new TokenUsageScanner(cacheFile);
+            var cold = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
+            AssertEqual(cold.CacheMisses, 3, "Cold scan misses 3 DBs");
+            AssertEqual(cold.Sessions.Count, 3, "3 sessions scanned");
+
+            void AssertDeduplicatedReport(TokenScanReport r, string phase)
+            {
+                var rootRow = r.Sessions.First(s => s.ConversationId == rootId);
+                var forkRow = r.Sessions.First(s => s.ConversationId == forkId);
+                var orphanRow = r.Sessions.First(s => s.ConversationId == orphanForkId);
+
+                AssertEqual(rootRow.Buckets.Sum(b => b.CallCount), 4, $"{phase}: root keeps 2 unique msg_id + 2 legacy turns");
+                AssertEqual(forkRow.Buckets.Sum(b => b.CallCount), 1, $"{phase}: fork keeps only incremental msg-3");
+                AssertEqual(forkRow.Buckets.Sum(b => b.TotalTokens), 11_550L, $"{phase}: fork keeps only msg-3 tokens");
+                AssertEqual(forkRow.Surface, SessionSurfaceKind.VsCode, $"{phase}: fork remains top-level VsCode session, not Subagent");
+                Assert(forkRow.ParentConversationId is null, $"{phase}: fork ParentConversationId remains null");
+
+                AssertEqual(orphanRow.Buckets.Count, 0, $"{phase}: orphan fork with only inherited turns has 0 buckets");
+                AssertEqual(orphanRow.DataState, SessionDataState.EmptySession, $"{phase}: orphan fork becomes EmptySession");
+
+                AssertEqual(r.Sessions.Sum(s => s.Buckets.Sum(b => b.CallCount)), 5, $"{phase}: total deduplicated turns == 5");
+                AssertEqual(r.Sessions.Sum(s => s.Buckets.Sum(b => b.TotalTokens)), expectedTotal, $"{phase}: total deduplicated tokens match");
+            }
+
+            AssertDeduplicatedReport(cold, "Cold scan");
+
+            // Warm disk cache reload (v3) must preserve exact deduplication across conversations
+            scanner.ReleaseMemoryCache();
+            var warm = scanner.Scan(ideDir, cliDir, forceRescan: false, customT3Dirs: Array.Empty<string>());
+            AssertEqual(warm.CacheHits, 3, "Warm v3 cache hits all 3 DBs");
+            AssertEqual(warm.CacheMisses, 0, "Warm v3 cache 0 misses");
+            AssertDeduplicatedReport(warm, "Warm v3 cache");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 
     private static void TestDualStoreScannerAndAggregator()
@@ -1810,7 +2028,7 @@ internal static class Program
         var o4MiniRate = TokenPricing.GetRate("o4-mini", "OpenAI");
         AssertEqual(o4MiniRate.InputPerMillion, 0.15, "o4-mini priced as OpenAI mini");
 
-        // Multi-provider filtering and CacheSavingsUsd aggregation
+        // Multi-provider filtering and CacheSavingsUsd aggregation (Neon: $3.00 in, $0.15 cache read -> $2.85/1M saved)
         var now = new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
         long nowMs = now.ToUnixTimeMilliseconds();
         var sessions = new List<SessionUsageEntry>
@@ -1859,14 +2077,14 @@ internal static class Program
 
         var allSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = null }, nowOverride: now);
         AssertEqual(allSnap.MatchingSessionCount, 2, "Provider=null includes both sessions");
-        // Gemini 2M cache = $0.90 savings + OpenAI 1M cache = $1.25 savings => $2.15
-        Assert(Math.Abs(allSnap.CacheSavingsUsd - 2.15) < 0.005, $"Combined CacheSavingsUsd expected 2.15, got {allSnap.CacheSavingsUsd}");
+        // Gemini Neon 2M cache = $5.70 savings + OpenAI 1M cache = $1.25 savings => $6.95
+        Assert(Math.Abs(allSnap.CacheSavingsUsd - 6.95) < 0.005, $"Combined CacheSavingsUsd expected 6.95, got {allSnap.CacheSavingsUsd}");
 
         var agSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Antigravity }, nowOverride: now);
         AssertEqual(agSnap.MatchingSessionCount, 1, "Provider=Antigravity filters to 1 session");
         AssertEqual(agSnap.AvailableModels.Count, 1, "Dropdown models filtered by provider");
         AssertEqual(agSnap.AvailableModels[0], "Gemini 4 Neon (Medium)", "Antigravity model kept");
-        Assert(Math.Abs(agSnap.CacheSavingsUsd - 0.90) < 0.005, $"Antigravity CacheSavingsUsd expected 0.90, got {agSnap.CacheSavingsUsd}");
+        Assert(Math.Abs(agSnap.CacheSavingsUsd - 5.70) < 0.005, $"Antigravity CacheSavingsUsd expected 5.70, got {agSnap.CacheSavingsUsd}");
 
         var cxSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Codex }, nowOverride: now);
         AssertEqual(cxSnap.MatchingSessionCount, 1, "Provider=Codex filters to 1 session");
@@ -3202,6 +3420,20 @@ internal static class Program
         long stepSec,
         IReadOnlyList<(long ModelEnum, string DisplayName, long Input, long Thinking, long Output, long CacheRead)> calls)
     {
+        var withMsgIds = calls
+            .Select(c => (c.ModelEnum, c.DisplayName, c.Input, c.Thinking, c.Output, c.CacheRead, (string?)null))
+            .ToArray();
+        CreateConversationDb(dbPath, cascadeId, sourceCode, workspaceUri, stepSec, withMsgIds);
+    }
+
+    private static void CreateConversationDb(
+        string dbPath,
+        string cascadeId,
+        int sourceCode,
+        string workspaceUri,
+        long stepSec,
+        IReadOnlyList<(long ModelEnum, string DisplayName, long Input, long Thinking, long Output, long CacheRead, string? MessageId)> calls)
+    {
         using var db = WinSqlite3.Database.OpenReadWriteCreate(dbPath);
         db.Execute("""
             CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
@@ -3241,14 +3473,24 @@ internal static class Program
             stStep.BindBlob(2, stepMeta);
             stStep.StepDone();
 
-            var uMsg = ProtoConcat(
-                ProtoVarint(1, c.ModelEnum),
-                ProtoVarint(2, c.Input),
-                ProtoVarint(3, c.Thinking + c.Output),
-                ProtoVarint(5, c.CacheRead),
-                ProtoVarint(6, 24),
-                ProtoVarint(9, c.Output),
-                ProtoVarint(10, c.Thinking));
+            var uMsg = string.IsNullOrEmpty(c.MessageId)
+                ? ProtoConcat(
+                    ProtoVarint(1, c.ModelEnum),
+                    ProtoVarint(2, c.Input),
+                    ProtoVarint(3, c.Thinking + c.Output),
+                    ProtoVarint(5, c.CacheRead),
+                    ProtoVarint(6, 24),
+                    ProtoVarint(9, c.Output),
+                    ProtoVarint(10, c.Thinking))
+                : ProtoConcat(
+                    ProtoVarint(1, c.ModelEnum),
+                    ProtoVarint(2, c.Input),
+                    ProtoVarint(3, c.Thinking + c.Output),
+                    ProtoVarint(5, c.CacheRead),
+                    ProtoVarint(6, 24),
+                    ProtoString(7, c.MessageId),
+                    ProtoVarint(9, c.Output),
+                    ProtoVarint(10, c.Thinking));
             var gMsg = ProtoConcat(
                 ProtoVarint(3, c.ModelEnum),
                 ProtoBytes(4, uMsg),
@@ -3825,6 +4067,750 @@ internal static class Program
 
         if (staError is not null)
             throw new InvalidOperationException($"STA smooth scroll test failed: {staError}", staError);
+    }
+
+    private static void TestServerDiscoveryResolveDataDirectory()
+    {
+        var tempHome = Path.Combine(Path.GetTempPath(), "CockpitOverlayResolveDirTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var primary = Path.Combine(tempHome, ".cockpit_tools");
+            var legacy = Path.Combine(tempHome, ".antigravity_cockpit");
+            var custom = Path.Combine(tempHome, "CustomCockpitRoot");
+            Directory.CreateDirectory(primary);
+            Directory.CreateDirectory(legacy);
+            Directory.CreateDirectory(custom);
+
+            // 1. Explicit override & env take top priority
+            AssertEqual(ServerDiscovery.ResolveDataDirectory(tempHome, @"D:\EnvDir", @"D:\OverrideDir"), @"D:\OverrideDir", "overrideDataDir wins");
+            AssertEqual(ServerDiscovery.ResolveDataDirectory(tempHome, @"D:\EnvDir", null), @"D:\EnvDir", "envDataDir wins over home");
+
+            // 2. .cockpit_tools-data-root.json wins when directory exists
+            var prefFile = Path.Combine(tempHome, ".cockpit_tools-data-root.json");
+            File.WriteAllText(prefFile, JsonSerializer.Serialize(custom));
+            AssertEqual(ServerDiscovery.ResolveDataDirectory(tempHome, null, null), custom, ".cockpit_tools-data-root.json resolved");
+            File.Delete(prefFile);
+
+            // 3. Only legacy has platform-quota-history-v1.sqlite -> picks legacy even when primary dir exists
+            var legacyHist = Path.Combine(legacy, ServerDiscovery.QuotaHistoryDbFile);
+            File.WriteAllBytes(legacyHist, Array.Empty<byte>());
+            AssertEqual(ServerDiscovery.ResolveDataDirectory(tempHome, null, null), legacy, "Picks dir with quota history DB");
+
+            // 4. Both have history DB -> picks newer mtime
+            var primaryHist = Path.Combine(primary, ServerDiscovery.QuotaHistoryDbFile);
+            File.WriteAllBytes(primaryHist, Array.Empty<byte>());
+            File.SetLastWriteTimeUtc(legacyHist, DateTime.UtcNow.AddMinutes(-10));
+            File.SetLastWriteTimeUtc(primaryHist, DateTime.UtcNow);
+            AssertEqual(ServerDiscovery.ResolveDataDirectory(tempHome, null, null), primary, "Picks fresher quota history DB");
+        }
+        finally
+        {
+            try { Directory.Delete(tempHome, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestAntigravityQuotaCapacityCalibration()
+    {
+        // 1. Spike filter drops interior 100% glitch, preserves real reset
+        var baseMs = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+        long reset1 = baseMs + 48L * 3_600_000;
+        long reset2 = reset1 + 24L * 3_600_000;
+
+        var glitchSeries = new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs, 80, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 60_000, 75, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 120_000, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 180_000, 70, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 240_000, 65, reset1),
+        };
+        var cleanedGlitch = AntigravityQuotaCapacityCalibrator.CleanSpikePoints(glitchSeries);
+        AssertEqual(cleanedGlitch.Count, 4, "CleanSpikePoints drops interior 100% glitch");
+
+        var resetSeries = new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs, 80, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 60_000, 75, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 120_000, 100, reset2),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 180_000, 90, reset2),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 240_000, 85, reset2),
+        };
+        AssertEqual(AntigravityQuotaCapacityCalibrator.CleanSpikePoints(resetSeries).Count, 5, "CleanSpikePoints keeps real reset jump");
+
+        // 2. Monotonic drop ignores ±1% bounces
+        var bouncePts = new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs, 80, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 60_000, 79, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 120_000, 80, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 180_000, 60, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 240_000, 61, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(baseMs + 300_000, 50, reset1),
+        };
+        AssertEqual(
+            AntigravityQuotaCapacityCalibrator.CalcSeriesDrop(bouncePts, AntigravityQuotaCapacityCalibrator.WeeklyBucketSec, 4, false),
+            30L,
+            "CalcSeriesDrop sums monotonic floor drops (80 -> 50 = 30)");
+
+        // 3. Multi-account same tier (3 Pro accounts): acc1 -60% (40% rem, active), acc2 -40% (60% rem), acc3 0% (100% rem)
+        long t0 = baseMs;
+        long t1 = baseMs + 3_600_000;
+        var proAccounts = new List<AntigravityQuotaCapacityCalibrator.CalibrationAccountMeta>
+        {
+            new("pro-1", "p1@test.com", 100, "pro", IsActive: true, LiveWeeklyRemaining: 40, LiveFiveHourRemaining: 50),
+            new("pro-2", "p2@test.com", 100, "pro", IsActive: false, LiveWeeklyRemaining: 60, LiveFiveHourRemaining: 70),
+            new("pro-3", "p3@test.com", 100, "pro", IsActive: false, LiveWeeklyRemaining: 100, LiveFiveHourRemaining: 100),
+        };
+        var obs = new Dictionary<string, AntigravityQuotaCapacityCalibrator.AccountObservationSeries>(StringComparer.OrdinalIgnoreCase);
+        var s1 = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        s1.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 80, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 60, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 40, reset1),
+        });
+        s1.FiveHour.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, baseMs + 5L * 3_600_000),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 80, baseMs + 5L * 3_600_000),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 50, baseMs + 5L * 3_600_000),
+        });
+        var s2 = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        s2.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 85, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 75, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 60, reset1),
+        });
+        var s3 = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        s3.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 100, reset1),
+        });
+        obs["pro-1"] = s1;
+        obs["pro-2"] = s2;
+        obs["pro-3"] = s3;
+
+        // 200M Hydrogen tokens (9% in = 18M, 1% out = 2M, 90% cacheRead = 180M) => exact spend $55.50
+        var ideRoot = @"D:\TestGemini\ide";
+        var cliRoot = @"D:\TestGemini\cli";
+        var proSession = new SessionUsageEntry(
+            "s-pro", "Pro work", "Repo", @"D:\Repo",
+            SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2, t0 + 100_000, t0 + 300_000,
+            new[]
+            {
+                new GenerationTurnBucket(t0 + 200_000, "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)", "Google Gemini", 2, 18_000_000, 500_000, 1_500_000, 180_000_000, 0),
+            },
+            Provider: TokenProviderKind.Antigravity,
+            SourceRootDir: ideRoot);
+
+        var multiProCap = AntigravityQuotaCapacityCalibrator.Compute(
+            proAccounts, obs, new[] { proSession }, attributionSpans: null, requestedTier: "auto", nowOverrideMs: t1);
+
+        AssertEqual(multiProCap.ResolvedTier, "pro", "Auto-selected Pro tier");
+        AssertEqual(multiProCap.WeeklyDropPercent, 100L, "Combined 3-account drop = 60 + 40 = 100%");
+        AssertEqual(multiProCap.Confidence, QuotaCalibrationConfidence.High, "100% drop yields High confidence");
+        Assert(multiProCap.MixIsObserved, "200M tokens sets MixIsObserved=true");
+        Assert(Math.Abs((multiProCap.EstimatedWeeklyPoolUsd ?? 0) - 55.50) < 0.02, $"100% Week expected $55.50, got {multiProCap.EstimatedWeeklyPoolUsd}");
+        Assert(Math.Abs(multiProCap.PoolWeeklyRemainingFactor - 2.00) < 0.001, $"Pool factor = 0.4 + 0.6 + 1.0 = 2.00, got {multiProCap.PoolWeeklyRemainingFactor}");
+
+        var hydro = multiProCap.Models.First(m => m.ModelId == "gemini-4-hydrogen");
+        Assert(Math.Abs((hydro.WeeklyTokens ?? 0) - 200_000_000.0) < 100_000.0, $"Full Week Hydrogen ~200M, got {hydro.WeeklyTokens}");
+        Assert(Math.Abs((hydro.ActiveRemainingWeeklyTokens ?? 0) - 80_000_000.0) < 100_000.0, $"Active 40% Hydrogen ~80M, got {hydro.ActiveRemainingWeeklyTokens}");
+        Assert(Math.Abs((hydro.PoolRemainingWeeklyTokens ?? 0) - 400_000_000.0) < 100_000.0, $"Pool 200% Hydrogen ~400M, got {hydro.PoolRemainingWeeklyTokens}");
+
+        // 4. Mixed tiers (Pro + Free): unattributed -> contaminated; attributed (with \\?\ prefix) -> isolated & accurate
+        var mixedAccounts = new List<AntigravityQuotaCapacityCalibrator.CalibrationAccountMeta>(proAccounts)
+        {
+            new("free-1", "f1@test.com", 100, "free", IsActive: false, LiveWeeklyRemaining: 80, LiveFiveHourRemaining: 80),
+        };
+        var sFree = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        sFree.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 90, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 80, reset1),
+        });
+        obs["free-1"] = sFree;
+
+        var freeSession = new SessionUsageEntry(
+            "s-free", "Free work", "Repo", @"D:\Repo",
+            SessionSurfaceKind.Cli, true, SessionDataState.SqliteExact, null, null, null, 1, t0 + 400_000, t0 + 500_000,
+            new[]
+            {
+                new GenerationTurnBucket(t0 + 400_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 2_000_000, 0, 200_000, 10_000_000, 0),
+            },
+            Provider: TokenProviderKind.Antigravity,
+            SourceRootDir: cliRoot);
+
+        var contaminatedCap = AntigravityQuotaCapacityCalibrator.Compute(
+            mixedAccounts, obs, new[] { proSession, freeSession }, attributionSpans: null, requestedTier: "pro", nowOverrideMs: t1);
+        Assert(contaminatedCap.IsCrossAccountContaminated, "Mixed tier drops without attribution must mark contaminated");
+        AssertEqual(contaminatedCap.EstimatedWeeklyPoolUsd, (double?)null, "Contaminated pool suppresses USD estimate");
+        AssertEqual(contaminatedCap.Confidence, QuotaCalibrationConfidence.Low, "Contaminated pool forces Low confidence");
+
+        var spans = new Dictionary<string, List<AntigravityQuotaCapacityCalibrator.AttributionSpan>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [AntigravityQuotaCapacityCalibrator.NormalizeAttributionRootPath(@"\\?\" + ideRoot)] =
+                new List<AntigravityQuotaCapacityCalibrator.AttributionSpan> { new("pro-1", t0 - 60_000, t1 + 60_000) },
+            [AntigravityQuotaCapacityCalibrator.NormalizeAttributionRootPath(cliRoot)] =
+                new List<AntigravityQuotaCapacityCalibrator.AttributionSpan> { new("free-1", t0 - 60_000, t1 + 60_000) },
+        };
+        var attributedCap = AntigravityQuotaCapacityCalibrator.Compute(
+            mixedAccounts, obs, new[] { proSession, freeSession }, spans, requestedTier: "pro", nowOverrideMs: t1);
+        AssertEqual(attributedCap.AttributionMode, "attributed", "Uses attributed mode when spans cover window");
+        Assert(!attributedCap.IsCrossAccountContaminated, "Attributed mode clears cross-account contamination");
+        Assert(Math.Abs((attributedCap.EstimatedWeeklyPoolUsd ?? 0) - 55.50) < 0.02, $"Attributed Pro ignores Free spend, got {attributedCap.EstimatedWeeklyPoolUsd}");
+
+        // 4b. Tier-aware negligible drop filter without attribution
+        var ultraAccounts = new List<AntigravityQuotaCapacityCalibrator.CalibrationAccountMeta>
+        {
+            new("u-1", "u1@test.com", 100, "ultra", IsActive: true, LiveWeeklyRemaining: 0, LiveFiveHourRemaining: 100),
+            new("u-2", "u2@test.com", 100, "ultra", IsActive: false, LiveWeeklyRemaining: 0, LiveFiveHourRemaining: 100),
+            new("p-tiny", "ptiny@test.com", 100, "pro", IsActive: false, LiveWeeklyRemaining: 99, LiveFiveHourRemaining: 100),
+        };
+        var su1 = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        su1.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 60, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 20, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 0, reset1),
+        });
+        var su2 = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        su2.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 50, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 25, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 0, reset1),
+        });
+        var spTiny = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        spTiny.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 99, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 99, reset1),
+        });
+        var ultraObs = new Dictionary<string, AntigravityQuotaCapacityCalibrator.AccountObservationSeries>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["u-1"] = su1,
+            ["u-2"] = su2,
+            ["p-tiny"] = spTiny,
+        };
+        var ultraOk = AntigravityQuotaCapacityCalibrator.Compute(
+            ultraAccounts, ultraObs, new[] { proSession }, attributionSpans: null, requestedTier: "auto", nowOverrideMs: t1);
+        AssertEqual(ultraOk.ResolvedTier, "ultra", "Auto-selected Ultra tier");
+        Assert(!ultraOk.IsCrossAccountContaminated, "1% lower-tier noise must not contaminate Ultra 200% pool");
+        Assert(ultraOk.EstimatedWeeklyPoolUsd.HasValue, "EstimatedWeeklyPoolUsd stays populated despite 1% lower-tier noise");
+        AssertEqual(ultraOk.Confidence, QuotaCalibrationConfidence.High, "Ultra 200% drop yields High confidence");
+
+        var proBlockedByUltra = AntigravityQuotaCapacityCalibrator.Compute(
+            ultraAccounts, ultraObs, new[] { proSession }, attributionSpans: null, requestedTier: "pro", nowOverrideMs: t1);
+        AssertEqual(proBlockedByUltra.ResolvedTier, "pro", "Requested Pro tier respected");
+        Assert(proBlockedByUltra.IsCrossAccountContaminated, "Selecting Pro while Ultra dropped 200% must mark contaminated");
+        AssertEqual(proBlockedByUltra.EstimatedWeeklyPoolUsd, (double?)null, "Contaminated Pro suppresses USD estimate");
+
+        var pro80VsUltra2Accounts = new List<AntigravityQuotaCapacityCalibrator.CalibrationAccountMeta>
+        {
+            new("p-main", "pm@test.com", 100, "pro", IsActive: true, LiveWeeklyRemaining: 20, LiveFiveHourRemaining: 100),
+            new("u-small", "us@test.com", 100, "ultra", IsActive: false, LiveWeeklyRemaining: 98, LiveFiveHourRemaining: 100),
+        };
+        var spMain = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        spMain.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 70, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 40, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 20, reset1),
+        });
+        var suSmall = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        suSmall.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0, 100, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 600_000, 99, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t0 + 1_200_000, 98, reset1),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(t1, 98, reset1),
+        });
+        var smallHigherTierObs = new Dictionary<string, AntigravityQuotaCapacityCalibrator.AccountObservationSeries>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["p-main"] = spMain,
+            ["u-small"] = suSmall,
+        };
+        var proContamBySmallUltra = AntigravityQuotaCapacityCalibrator.Compute(
+            pro80VsUltra2Accounts, smallHigherTierObs, new[] { proSession }, attributionSpans: null, requestedTier: "pro", nowOverrideMs: t1);
+        Assert(proContamBySmallUltra.IsCrossAccountContaminated, "Even 2% drop on higher tier (Ultra) contaminates Pro");
+        AssertEqual(proContamBySmallUltra.EstimatedWeeklyPoolUsd, (double?)null, "Higher-tier drop suppresses Pro USD estimate");
+
+        // 5. End-to-end read-only SQLite + attribution JSON + Live OverlaySnapshot
+        var tempCockpit = Path.Combine(Path.GetTempPath(), "CockpitOverlayCalibE2E_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempCockpit);
+        try
+        {
+            using (var accDb = WinSqlite3.Database.OpenReadWriteCreate(Path.Combine(tempCockpit, "antigravity_accounts.sqlite")))
+            {
+                accDb.Execute("""
+                    CREATE TABLE summaries (
+                        source INTEGER NOT NULL, position INTEGER NOT NULL,
+                        account_id TEXT NOT NULL, email TEXT NOT NULL, name TEXT,
+                        created_at INTEGER NOT NULL, last_used INTEGER NOT NULL,
+                        plan_type TEXT, PRIMARY KEY(source, position)
+                    );
+                    CREATE TABLE account_index_state (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        state TEXT NOT NULL
+                    );
+                    """);
+                accDb.Execute("""
+                    INSERT INTO account_index_state (singleton, state) VALUES (1, '{"source":0,"current_id":"pro-1"}');
+                    INSERT INTO summaries (source, position, account_id, email, name, created_at, last_used, plan_type)
+                    VALUES (0, 0, 'pro-1', 'p1@test.com', 'Pro 1', 111, 200, NULL),
+                           (0, 1, 'pro-2', 'p2@test.com', 'Pro 2', 222, 150, NULL);
+                    """);
+            }
+
+            using (var histDb = WinSqlite3.Database.OpenReadWriteCreate(Path.Combine(tempCockpit, ServerDiscovery.QuotaHistoryDbFile)))
+            {
+                histDb.Execute("""
+                    CREATE TABLE quota_observations (
+                        platform TEXT NOT NULL,
+                        account_id TEXT NOT NULL,
+                        account_created_at INTEGER NOT NULL,
+                        metric TEXT NOT NULL,
+                        label TEXT NOT NULL,
+                        observed_at INTEGER NOT NULL,
+                        remaining INTEGER NOT NULL,
+                        reset_at INTEGER,
+                        PRIMARY KEY(platform, account_id, account_created_at, metric, observed_at)
+                    ) WITHOUT ROWID;
+                    """);
+                using var ins = histDb.Prepare(
+                    "INSERT INTO quota_observations (platform, account_id, account_created_at, metric, label, observed_at, remaining, reset_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
+
+                void AddObs(string aid, long createdAt, string metric, long obsAt, int rem, long? rst)
+                {
+                    ins.Reset();
+                    ins.BindText(1, "antigravity");
+                    ins.BindText(2, aid);
+                    ins.BindInt64(3, createdAt);
+                    ins.BindText(4, metric);
+                    ins.BindText(5, metric);
+                    ins.BindInt64(6, obsAt);
+                    ins.BindInt64(7, rem);
+                    if (rst.HasValue) ins.BindInt64(8, rst.Value);
+                    else ins.BindNull(8);
+                    ins.StepDone();
+                }
+
+                // Include a nullable reset_at row to verify WinSqlite3.IsNull/GetNullableInt64
+                AddObs("pro-1", 111, "gemini-weekly", t0, 100, null);
+                AddObs("pro-1", 111, "gemini-weekly", t0 + 600_000, 80, reset1);
+                AddObs("pro-1", 111, "gemini-weekly", t0 + 1_200_000, 60, reset1);
+                AddObs("pro-1", 111, "gemini-weekly", t1, 50, reset1);
+                AddObs("pro-2", 222, "gemini-weekly", t0, 100, reset1);
+                AddObs("pro-2", 222, "gemini-weekly", t1, 50, reset1);
+            }
+
+            File.WriteAllText(
+                Path.Combine(tempCockpit, "account_usage_attribution.json"),
+                JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    [@"antigravity:\\?\" + ideRoot] = new[] { new { account_id = "pro-1", from = t0 - 60_000, to = t1 + 60_000 } },
+                }));
+
+            var liveOverlay = new OverlaySnapshot(
+                ConnectionState.Connected, "1.5.10", null, DateTimeOffset.UtcNow,
+                new AccountQuotaState("pro-1", "p1@test.com", "Pro 1", true, false, "PRO", "ok", DateTimeOffset.UtcNow, false, false,
+                    new QuotaWindow("gemini-5h", "5h", 90, null, false),
+                    new QuotaWindow("gemini-weekly", "Week", 40, null, false),
+                    Array.Empty<QuotaWindow>()),
+                new[]
+                {
+                    new AccountQuotaState("pro-2", "p2@test.com", "Pro 2", false, false, "PRO", "ok", DateTimeOffset.UtcNow, false, false,
+                        new QuotaWindow("gemini-5h", "5h", 100, null, false),
+                        new QuotaWindow("gemini-weekly", "Week", 60, null, false),
+                        Array.Empty<QuotaWindow>()),
+                });
+
+            var agReport = new TokenScanReport(ideRoot, cliRoot, true, false, 1, 1, 0, 1, DateTimeOffset.UtcNow, new[] { proSession });
+            var e2eCap = AntigravityQuotaCapacityCalibrator.Analyze(
+                agReport,
+                overrideCockpitDataDir: tempCockpit,
+                liveOverlaySnapshot: liveOverlay,
+                requestedTier: "auto",
+                nowOverride: DateTimeOffset.FromUnixTimeMilliseconds(t1));
+
+            Assert(e2eCap is not null && e2eCap.HasQuotaHistory, "E2E Analyze returns snapshot");
+            AssertEqual(e2eCap!.ResolvedTier, "pro", "E2E resolves PRO tier from live OverlaySnapshot");
+            AssertEqual(e2eCap.ActiveWeeklyRemainingPercent, (int?)40, "Live OverlaySnapshot overrides active weekly %");
+            Assert(Math.Abs(e2eCap.PoolWeeklyRemainingFactor - 1.00) < 0.001, "Live pool factor 40% + 60% = 100%");
+            AssertEqual(e2eCap.AttributionMode, "attributed", "E2E reads account_usage_attribution.json with \\\\?\\ prefix");
+        }
+        finally
+        {
+            try { Directory.Delete(tempCockpit, recursive: true); } catch { }
+        }
+
+        // 6. calibrationSinceMs: cuts off old shared-account history, keeps <=24h baseline, clears old tier contamination
+        long sinceMs = t1 + 3_600_000;
+        long afterNowMs = sinceMs + 1_200_000;
+        long futureReset = reset1 + 5L * 86_400_000;
+
+        var migratedAccounts = new List<AntigravityQuotaCapacityCalibrator.CalibrationAccountMeta>
+        {
+            new("u-shared", "shared@test.com", 100, "ultra", IsActive: false, LiveWeeklyRemaining: 5, LiveFiveHourRemaining: 40),
+            new("u-personal", "personal@test.com", 200, "ultra", IsActive: true, LiveWeeklyRemaining: 83, LiveFiveHourRemaining: 100),
+            new("p-old", "pro-old@test.com", 300, "pro", IsActive: false, LiveWeeklyRemaining: 70, LiveFiveHourRemaining: 100),
+        };
+
+        var sShared = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        sShared.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 7_200_000, 100, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 3_600_000, 40, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 600_000, 5, futureReset),
+        });
+        var sPersonal = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        sPersonal.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 600_000, 93, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs + 600_000, 88, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs + 1_200_000, 83, futureReset),
+        });
+        var sProOld = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        sProOld.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 5_400_000, 100, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 3_600_000, 85, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 1_200_000, 70, futureReset),
+        });
+        var migratedObs = new Dictionary<string, AntigravityQuotaCapacityCalibrator.AccountObservationSeries>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["u-shared"] = sShared,
+            ["u-personal"] = sPersonal,
+            ["p-old"] = sProOld,
+        };
+
+        var oldHeavySession = new SessionUsageEntry(
+            "s-old-heavy", "Old Shared Work", "Repo", @"D:\Repo",
+            SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2,
+            sinceMs - 3_600_000, sinceMs - 1_200_000,
+            new[]
+            {
+                new GenerationTurnBucket(sinceMs - 1_800_000, "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)", "Google Gemini", 2, 180_000_000, 5_000_000, 15_000_000, 1_800_000_000, 0),
+            },
+            Provider: TokenProviderKind.Antigravity,
+            SourceRootDir: ideRoot);
+
+        // 20M Hydrogen tokens (1.8M in, 0.2M out/think, 18M cacheRead) => $5.55 spend over 10% drop => $55.50 for 100% Week
+        var newCleanSession = new SessionUsageEntry(
+            "s-new-clean", "Personal Work", "Repo", @"D:\Repo",
+            SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 1,
+            sinceMs + 200_000, sinceMs + 900_000,
+            new[]
+            {
+                new GenerationTurnBucket(sinceMs + 300_000, "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)", "Google Gemini", 1, 1_800_000, 50_000, 150_000, 18_000_000, 0),
+            },
+            Provider: TokenProviderKind.Antigravity,
+            SourceRootDir: ideRoot);
+
+        var resetCap = AntigravityQuotaCapacityCalibrator.Compute(
+            migratedAccounts,
+            migratedObs,
+            new[] { oldHeavySession, newCleanSession },
+            attributionSpans: null,
+            requestedTier: "auto",
+            nowOverrideMs: afterNowMs,
+            calibrationSinceMs: sinceMs);
+
+        AssertEqual(resetCap.CalibrationSinceMs, (long?)sinceMs, "CalibrationSinceMs echoed in snapshot");
+        AssertEqual(resetCap.ResolvedTier, "ultra", "Auto-selected Ultra tier after sinceMs");
+        Assert(!resetCap.IsCrossAccountContaminated, "Old Pro drop before sinceMs does not contaminate window after sinceMs");
+        AssertEqual(resetCap.WeeklyDropPercent, 10L, "Only personal Ultra 93%->83% (10%) counted after sinceMs");
+        AssertEqual(resetCap.Confidence, QuotaCalibrationConfidence.Medium, "10% drop yields Medium confidence");
+        Assert(Math.Abs((resetCap.EstimatedWeeklyPoolUsd ?? 0) - 55.50) < 0.02, $"Reset window 100% Week expected $55.50, got {resetCap.EstimatedWeeklyPoolUsd}");
+
+        // Immediately after reset with zero new observations after sinceMs -> 0% drop, null estimate, % preserved
+        var emptyAfterResetPersonal = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        emptyAfterResetPersonal.Weekly.Add(new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs - 600_000, 93, futureReset));
+        var immediateObs = new Dictionary<string, AntigravityQuotaCapacityCalibrator.AccountObservationSeries>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["u-shared"] = sShared,
+            ["u-personal"] = emptyAfterResetPersonal,
+        };
+        var justResetCap = AntigravityQuotaCapacityCalibrator.Compute(
+            migratedAccounts,
+            immediateObs,
+            new[] { oldHeavySession },
+            attributionSpans: null,
+            requestedTier: "ultra",
+            nowOverrideMs: sinceMs + 60_000,
+            calibrationSinceMs: sinceMs);
+        Assert(justResetCap.HasQuotaHistory, "HasQuotaHistory stays true immediately after reset");
+        AssertEqual(justResetCap.CalibrationSinceMs, (long?)sinceMs, "Just-reset preserves CalibrationSinceMs");
+        AssertEqual(justResetCap.WeeklyDropPercent, 0L, "Zero drops immediately after reset");
+        AssertEqual(justResetCap.EstimatedWeeklyPoolUsd, (double?)null, "No USD estimate before new drops after reset");
+        AssertEqual(justResetCap.ActiveWeeklyRemainingPercent, (int?)83, "Live/latest weekly remaining % preserved after reset");
+
+        // Auto tier picks post-sinceMs active tier even when another tier had heavier pre-sinceMs drops
+        var proAfterAccounts = new List<AntigravityQuotaCapacityCalibrator.CalibrationAccountMeta>
+        {
+            new("u-shared", "shared@test.com", 100, "ultra", IsActive: false, LiveWeeklyRemaining: 5, LiveFiveHourRemaining: 40),
+            new("p-active", "pro-active@test.com", 400, "pro", IsActive: true, LiveWeeklyRemaining: 90, LiveFiveHourRemaining: 95),
+        };
+        var sProActive = new AntigravityQuotaCapacityCalibrator.AccountObservationSeries();
+        sProActive.Weekly.AddRange(new[]
+        {
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs + 100_000, 100, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs + 200_000, 97, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs + 300_000, 93, futureReset),
+            new AntigravityQuotaCapacityCalibrator.QuotaObservationPoint(sinceMs + 400_000, 90, futureReset),
+        });
+        var postTierObs = new Dictionary<string, AntigravityQuotaCapacityCalibrator.AccountObservationSeries>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["u-shared"] = sShared,
+            ["p-active"] = sProActive,
+        };
+        var postTierCap = AntigravityQuotaCapacityCalibrator.Compute(
+            proAfterAccounts,
+            postTierObs,
+            new[] { newCleanSession },
+            attributionSpans: null,
+            requestedTier: "auto",
+            nowOverrideMs: afterNowMs,
+            calibrationSinceMs: sinceMs);
+        AssertEqual(postTierCap.ResolvedTier, "pro", "Auto tier selects Pro based on post-sinceMs drops");
+    }
+
+    private static void TestTokenUsageWindowQuotaCapacityCard()
+    {
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            TokenUsageWindow? win = null;
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                long nowMs = now.ToUnixTimeMilliseconds();
+                var stubScan = new TokenScanReport(
+                    "ide", "cli", true, false, 1, 1, 0, 1, now,
+                    new[]
+                    {
+                        new SessionUsageEntry(
+                            "ag-cap-1", "Cap Task", "CockpitOverlay", @"D:\Repo",
+                            SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2,
+                            nowMs - 60_000, nowMs - 10_000,
+                            new[]
+                            {
+                                new GenerationTurnBucket(nowMs - 10_000, "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)", "Google Gemini", 2, 100_000, 1_000, 5_000, 1_000_000, 0),
+                            },
+                            Provider: TokenProviderKind.Antigravity),
+                    });
+
+                var stubCap = new QuotaCapacitySnapshot(
+                    HasQuotaHistory: true,
+                    ResolvedTier: "pro",
+                    AvailableTiers: new[] { "pro" },
+                    AttributionMode: "attributed",
+                    Confidence: QuotaCalibrationConfidence.High,
+                    IsCrossAccountContaminated: false,
+                    MixIsObserved: true,
+                    CacheHitPercent: 90.0,
+                    WeeklyDropPercent: 100,
+                    FiveHourDropPercent: 50,
+                    GeminiSpendUsd: 55.50,
+                    EstimatedWeeklyPoolUsd: 55.50,
+                    EstimatedFiveHourPoolUsd: 13.88,
+                    ScopedAccountCount: 3,
+                    ActiveAccountId: "pro-1",
+                    ActiveAccountEmail: "p1@test.com",
+                    ActiveWeeklyRemainingPercent: 40,
+                    ActiveFiveHourRemainingPercent: 50,
+                    PoolWeeklyRemainingFactor: 2.00,
+                    PoolFiveHourRemainingFactor: 2.20,
+                    HasPoolWeeklyRemaining: true,
+                    HasPoolFiveHourRemaining: true,
+                    CycleStartMs: nowMs - 86_400_000,
+                    CycleEndMs: nowMs,
+                    Models: new[]
+                    {
+                        new QuotaModelCapacityEstimate("gemini-4-hydrogen", "Gemini 4 Hydrogen", 0.2775, 200_000_000, 50_000_000, 80_000_000, 25_000_000, 400_000_000, 110_000_000),
+                        new QuotaModelCapacityEstimate("gemini-4-neon", "Gemini 4 Neon", 0.555, 100_000_000, 25_000_000, 40_000_000, 12_500_000, 200_000_000, 55_000_000),
+                        new QuotaModelCapacityEstimate("gemini-4-carbon", "Gemini 4 Carbon", 0.74, 75_000_000, 18_750_000, 30_000_000, 9_375_000, 150_000_000, 41_250_000),
+                    },
+                    Accounts: new[]
+                    {
+                        new QuotaCalibratedAccountSummary("pro-1", "p1@test.com", "pro", true, 40, 50, 60, 50, nowMs),
+                        new QuotaCalibratedAccountSummary("pro-2", "p2@test.com", "pro", false, 60, 70, 40, 0, nowMs),
+                        new QuotaCalibratedAccountSummary("pro-3", "p3@test.com", "pro", false, 100, 100, 0, 0, nowMs),
+                    });
+
+                var providers = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(stubScan),
+                    new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Codex)),
+                };
+
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                long? lastLoadedSinceMs = -1;
+                int loadCalls = 0;
+                DashboardPreferences? latestPrefs = null;
+
+                win = new TokenUsageWindow(
+                    providers,
+                    initialZoom: 1.0,
+                    initialProviderId: "antigravity",
+                    quotaCapacityLoader: (_, _, _, sinceMs) =>
+                    {
+                        lastLoadedSinceMs = sinceMs;
+                        Interlocked.Increment(ref loadCalls);
+                        return sinceMs.HasValue
+                            ? stubCap with
+                            {
+                                CalibrationSinceMs = sinceMs,
+                                WeeklyDropPercent = 0,
+                                FiveHourDropPercent = 0,
+                                GeminiSpendUsd = 0,
+                                EstimatedWeeklyPoolUsd = null,
+                                EstimatedFiveHourPoolUsd = null,
+                                Confidence = QuotaCalibrationConfidence.Low,
+                            }
+                            : stubCap;
+                    })
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+                win.PreferencesChanged += p => latestPrefs = p;
+
+                win.Show();
+                var scanTask = win.RunScanAsync(forceRescan: false);
+                var frame = new DispatcherFrame();
+                _ = scanTask.ContinueWith(
+                    _ => win.Dispatcher.BeginInvoke(() => frame.Continue = false),
+                    TaskScheduler.Default);
+                Dispatcher.PushFrame(frame);
+                scanTask.GetAwaiter().GetResult();
+                win.UpdateLayout();
+
+                AssertEqual(win.IsQuotaCapacityCardVisible, true, "Quota capacity card visible on Antigravity tab");
+                AssertEqual(win.HasQuotaCapacityCardWideTooltip, false, "Quota capacity tooltip must not cover entire card");
+                AssertEqual(win.HasQuotaCapacityBadgeTooltip, true, "Quota capacity tooltip attached to confidence badge");
+                AssertEqual(win.QuotaCapacitySelectedScopeIsPool, false, "Defaults to Active account scope");
+                AssertEqual(win.QuotaCapacityHydrogenText, "≈ 80.00M", "Active Hydrogen remaining text");
+                Assert(win.QuotaCapacitySummaryHeadline.Contains("$55.50", StringComparison.Ordinal), "Summary displays 100% Week USD");
+                AssertEqual(win.IsQuotaCapClearResetVisible, false, "Clear-reset button hidden initially");
+
+                win.SetQuotaCapacityScopePool(true);
+                win.UpdateLayout();
+                AssertEqual(win.QuotaCapacitySelectedScopeIsPool, true, "Switched to Pool scope");
+                AssertEqual(win.QuotaCapacityHydrogenText, "≈ 400.00M", "Pool Hydrogen remaining text");
+
+                // Click Reset -> sets QuotaCalibrationSinceMs, triggers recalculation & persists preference
+                int callsBeforeReset = Volatile.Read(ref loadCalls);
+                win.ClickQuotaCapResetForTest();
+                var resetWaitDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (DateTime.UtcNow < resetWaitDeadline
+                       && (Volatile.Read(ref loadCalls) <= callsBeforeReset || !win.IsQuotaCapClearResetVisible))
+                {
+                    var stepFrame = new DispatcherFrame();
+                    using var stepTimer = new Timer(_ => win.Dispatcher.BeginInvoke(() => stepFrame.Continue = false), null, 20, Timeout.Infinite);
+                    Dispatcher.PushFrame(stepFrame);
+                }
+                win.UpdateLayout();
+                Assert(win.QuotaCalibrationSinceMs is > 0, "Reset button sets positive QuotaCalibrationSinceMs");
+                AssertEqual(lastLoadedSinceMs, win.QuotaCalibrationSinceMs, "Loader invoked with new calibrationSinceMs");
+                AssertEqual(win.IsQuotaCapClearResetVisible, true, "Clear-reset button visible after reset");
+                AssertEqual(latestPrefs?.QuotaCalibrationSinceMs, win.QuotaCalibrationSinceMs, "PreferencesChanged emits QuotaCalibrationSinceMs");
+                Assert(win.QuotaCapacitySummaryHeadline.Contains("Накопление с ", StringComparison.Ordinal), "Headline shows accumulation start after reset");
+
+                // Click "Вся история" -> clears QuotaCalibrationSinceMs and restores full history
+                int callsBeforeClear = Volatile.Read(ref loadCalls);
+                win.ClickQuotaCapClearResetForTest();
+                var clearWaitDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (DateTime.UtcNow < clearWaitDeadline
+                       && (Volatile.Read(ref loadCalls) <= callsBeforeClear || win.IsQuotaCapClearResetVisible))
+                {
+                    var stepFrame = new DispatcherFrame();
+                    using var stepTimer = new Timer(_ => win.Dispatcher.BeginInvoke(() => stepFrame.Continue = false), null, 20, Timeout.Infinite);
+                    Dispatcher.PushFrame(stepFrame);
+                }
+                win.UpdateLayout();
+                AssertEqual(win.QuotaCalibrationSinceMs, (long?)null, "Clear-reset clears QuotaCalibrationSinceMs");
+                AssertEqual(lastLoadedSinceMs, (long?)null, "Loader invoked with null calibrationSinceMs after clear");
+                AssertEqual(win.IsQuotaCapClearResetVisible, false, "Clear-reset button hidden again");
+                AssertEqual(latestPrefs?.QuotaCalibrationSinceMs, (long?)null, "PreferencesChanged clears QuotaCalibrationSinceMs");
+
+                win.SelectProvider(TokenProviderKind.Codex);
+                win.UpdateLayout();
+                AssertEqual(win.IsQuotaCapacityCardVisible, false, "Card hidden on Codex tab");
+
+                win.SelectProvider(TokenProviderKind.Antigravity);
+                win.UpdateLayout();
+                AssertEqual(win.IsQuotaCapacityCardVisible, true, "Card visible again on Antigravity tab");
+                win.Close();
+                win = null;
+
+                // Restore QuotaCalibrationSinceMs from initialPreferences
+                long savedSince = nowMs - 120_000;
+                long? restoredLoadedSince = null;
+                win = new TokenUsageWindow(
+                    providers,
+                    initialZoom: 1.0,
+                    initialProviderId: "antigravity",
+                    initialPreferences: new DashboardPreferences { QuotaCalibrationSinceMs = savedSince },
+                    quotaCapacityLoader: (_, _, _, sinceMs) =>
+                    {
+                        restoredLoadedSince = sinceMs;
+                        return stubCap with { CalibrationSinceMs = sinceMs };
+                    })
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+                win.Show();
+                var restoreScan = win.RunScanAsync(forceRescan: false);
+                var restoreFrame = new DispatcherFrame();
+                _ = restoreScan.ContinueWith(
+                    _ => win.Dispatcher.BeginInvoke(() => restoreFrame.Continue = false),
+                    TaskScheduler.Default);
+                Dispatcher.PushFrame(restoreFrame);
+                restoreScan.GetAwaiter().GetResult();
+                win.UpdateLayout();
+                AssertEqual(win.QuotaCalibrationSinceMs, (long?)savedSince, "Restores QuotaCalibrationSinceMs from initialPreferences");
+                AssertEqual(restoredLoadedSince, (long?)savedSince, "Initial scan forwards restored QuotaCalibrationSinceMs");
+                AssertEqual(win.IsQuotaCapClearResetVisible, true, "Clear-reset button visible on restored state");
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                try { win?.Close(); } catch { }
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA quota capacity card test failed: {threadError}", threadError);
     }
 
     private static void RunLocalSmoke()

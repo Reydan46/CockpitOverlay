@@ -517,6 +517,7 @@ public static class TokenUsageAggregator
                     continue;
                 }
 
+                long effectiveTs = b.TimestampMs > 0 ? b.TimestampMs : s.LastModifiedAtMs;
                 var (bCost, bCacheSavings) = TokenPricing.EstimateCostAndSavingsUsd(
                     b.ModelDisplayName,
                     b.ProviderName,
@@ -524,9 +525,8 @@ public static class TokenUsageAggregator
                     b.ThinkingTokens,
                     b.OutputTokens,
                     b.CacheReadTokens,
-                    b.CacheWriteTokens);
-
-                long effectiveTs = b.TimestampMs > 0 ? b.TimestampMs : s.LastModifiedAtMs;
+                    b.CacheWriteTokens,
+                    timestampMs: effectiveTs > 0 ? effectiveTs : null);
 
                 // Always feed 365-day heatmap (independent of PeriodDays / SpecificDayLocal)
                 if (effectiveTs >= heatmapCutoffMs)
