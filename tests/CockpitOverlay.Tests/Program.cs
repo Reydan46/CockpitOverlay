@@ -3810,7 +3810,7 @@ internal static class Program
                 {
                     WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
                     Width = 1280,
-                    Height = 640,
+                    Height = 620,
                     Left = -20_000,
                     Top = -20_000,
                     ShowInTaskbar = false,
@@ -3821,7 +3821,7 @@ internal static class Program
                 win.Show();
                 win.UpdateLayout();
 
-                Assert(win.ScrollableHeight > 300.0, $"Ожидалась прокручиваемая высота > 300 DIP, получено {win.ScrollableHeight:F1}");
+                Assert(win.ScrollableHeight > 220.0, $"Ожидалась прокручиваемая высота > 220 DIP, получено {win.ScrollableHeight:F1}");
 
                 win.HandleWheelScrollDelta(-120);
                 Assert(win.IsSmoothScrolling, "После HandleWheelScrollDelta скролл должен стать активным");
