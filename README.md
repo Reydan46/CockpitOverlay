@@ -2,62 +2,62 @@
 
 # CockpitOverlay
 
-**Компактный оверлей панели задач Windows 10/11 для контроля квот и расхода токенов Antigravity, Codex и Claude.**
+**A lightweight Windows 10/11 taskbar overlay for monitoring Antigravity, Codex, and Claude quotas and token usage.**
 
 [![Release](https://img.shields.io/github/v/release/ZarenOFF/CockpitOverlay?style=flat-square&color=6366f1)](https://github.com/ZarenOFF/CockpitOverlay/releases/latest)
 [![Build](https://img.shields.io/github/actions/workflow/status/ZarenOFF/CockpitOverlay/release.yml?branch=main&style=flat-square)](https://github.com/ZarenOFF/CockpitOverlay/actions/workflows/release.yml)
-[![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square)](#быстрый-старт)
-[![Stack](https://img.shields.io/badge/.NET%209%20%2B%20Rust-1f2937?style=flat-square)](#разработка)
+[![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square)](#quick-start)
+[![Stack](https://img.shields.io/badge/.NET%209%20%2B%20Rust-1f2937?style=flat-square)](#development)
 
-[Скачать](#быстрый-старт) · [Возможности](#возможности) · [Управление](#управление) · [Конфигурация](#конфигурация) · [Разработка](#разработка)
+[Download](#quick-start) · [Features](#features) · [Controls](#controls) · [Configuration](#configuration) · [Development](#development)
 
 </div>
 
 ---
 
-## Возможности
+## Features
 
-- **Виджет в панели задач** — от 1 до 3 секций провайдеров (`Antigravity`, `Codex`, `Claude`) в стиле `Classic` или `Bars`, полоска контекста активной сессии, поддержка нескольких мониторов и автоматическая адаптация под светлую/тёмную тему и DPI.
-- **Попап квот по наведению** — активный аккаунт, заполненность контекста и сворачиваемый список остальных аккаунтов с двухшаговым переключением без перехвата фокуса.
-- **Дашборд расхода токенов** — KPI, кэш-хит, скорость генерации, оценка стоимости API, графики динамики, карта активности и таблицы по сессиям, моделям и папкам (локально, read-only).
-- **Автообновление** — фоновая проверка GitHub Releases каждые 2 часа, проверка `SHA-256` и атомарная подмена `.exe` без потери настроек (в трее доступны режимы `Auto-install`, `Notify only` и `Manual only`).
+- **Taskbar widget** — displays 1 to 3 provider quota sections (`Antigravity`, `Codex`, `Claude`) in `Classic` or `Bars` style with an active session context bar, multi-monitor support, and automatic Windows light/dark theme & DPI adaptation.
+- **Hover quota popup** — shows the active account, current session context fill, and a collapsible account switcher with two-step confirmation without stealing focus.
+- **Token usage dashboard** — local read-only analytics across `Antigravity` (IDE / CLI / T3 Code), `Codex`, and `Claude Code` with KPIs, cache-hit rate, generation speed, API cost estimates, activity heatmap, and session/model/workspace tables.
+- **Auto-updates** — checks GitHub Releases every 2 hours in the background, verifies `SHA-256` against `SHA256SUMS.txt`, and atomically swaps the single-file `.exe` without touching your config (`Auto-install`, `Notify only`, or `Manual only` in the tray menu).
 
-## Быстрый старт
+## Quick Start
 
-**Требования:** Windows 10/11 (x64) и [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0). Для квот Antigravity требуется запущенный **Cockpit Tools**; квоты **Codex** и **Claude** подхватываются автоматически при наличии соответствующих CLI.
+**Requirements:** Windows 10/11 (x64) and [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0). **Cockpit Tools** is required for Antigravity quotas; **Codex** and **Claude** quotas are auto-detected when their CLIs are installed.
 
-1. Скачайте `CockpitOverlay.exe` со страницы [последнего релиза](https://github.com/ZarenOFF/CockpitOverlay/releases/latest).
-2. Поместите файл в постоянную папку (например, `C:\Tools\CockpitOverlay\`) и запустите — рядом создастся `cockpit-overlay.json`.
-3. При необходимости включите **Start with Windows** в меню ПКМ.
+1. Download `CockpitOverlay.exe` from the [latest release](https://github.com/ZarenOFF/CockpitOverlay/releases/latest).
+2. Place it in a persistent folder (e.g. `C:\Tools\CockpitOverlay\`) and launch it — `cockpit-overlay.json` will be created alongside the executable.
+3. Optionally enable **Start with Windows** from the tray/widget context menu.
 
-## Управление
+## Controls
 
-| Действие | Результат |
+| Action | Result |
 | --- | --- |
-| **Наведение** на виджет / **ЛКМ** по трею | Открыть всплывающее окно квот |
-| **ЛКМ** по виджету | Открыть дашборд расхода токенов |
-| **Перетаскивание** виджета | Переместить вдоль панели задач |
-| **ПКМ** по виджету или иконке в трее | Настройки провайдеров, экранов, внешнего вида и обновлений |
+| **Hover** widget / **Left-click** tray icon | Open quota popup |
+| **Left-click** widget | Open token usage dashboard |
+| **Drag** widget | Reposition along the taskbar |
+| **Right-click** widget or tray icon | Toggle providers, displays, appearance, and update settings |
 
-## Конфигурация
+## Configuration
 
-Основные параметры можно менять через меню трея и окно **Customize widget…**; ручное редактирование доступно в `cockpit-overlay.json` (поддерживает JSONC: `//`-комментарии и висячие запятые).
+Most options can be changed directly via the context menu or **Customize widget…** window. Manual overrides live in `cockpit-overlay.json` (JSONC supported: `//` comments and trailing commas).
 
 <details>
-<summary>Пример cockpit-overlay.json</summary>
+<summary>Example cockpit-overlay.json</summary>
 
 ```jsonc
 {
   "widgetEnabled": true,
   "widgetStyle": "classic",          // "classic" | "bars"
-  "widgetDisplays": null,            // null = основной экран, либо ["\\\\.\\DISPLAY1", ...]
+  "widgetDisplays": null,            // null = primary monitor, or ["\\\\.\\DISPLAY1", ...]
   "widgetPinned": false,
   "widgetFixedPosition": false,
   "colorLevels": true,
   "contextBar": true,
   "pollIntervalSeconds": 30,
 
-  // Отслеживание и отображение провайдеров
+  // Provider tracking & taskbar visibility
   "antigravityEnabled": true,
   "codexEnabled": true,
   "claudeEnabled": true,
@@ -65,20 +65,20 @@
   "widgetCodexEnabled": true,
   "widgetClaudeEnabled": true,
 
-  // Автообновление
+  // Auto-updater
   "updateMode": "auto",              // "auto" | "notify" | "off"
-  "updateCheckIntervalMinutes": 120, // 15..1440 (по умолчанию 2 часа)
-  "updateRepo": null                 // null = репозиторий по умолчанию, либо "owner/repo" / https:// URL (GitHub / Forgejo)
+  "updateCheckIntervalMinutes": 120, // 15..1440 (default: 2 hours)
+  "updateRepo": null                 // null = compiled default, or "owner/repo" / https:// URL (GitHub / Forgejo)
 }
 ```
 
 </details>
 
-## Разработка
+## Development
 
 ```powershell
 dotnet build CockpitOverlay.sln
 powershell -ExecutionPolicy Bypass -File publish.ps1 -Deploy
 ```
 
-Архитектура, протокол Cockpit Tools, запуск тестов и детали сборки описаны в [docs/development.md](docs/development.md).
+Architecture, Cockpit Tools protocol, test suite, and release workflow details are documented in [docs/development.md](docs/development.md).
