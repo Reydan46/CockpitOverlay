@@ -54,6 +54,9 @@ public partial class TokenUsageWindow : Window
     private static readonly Geometry OpenAiHexGeom = FreezeGeom(
         "M 12 2 L 20.66 7 L 20.66 17 L 12 22 L 3.34 17 L 3.34 7 Z M 12 8 L 15.46 10 L 15.46 14 L 12 16 L 8.54 14 L 8.54 10 Z");
     private static readonly SolidColorBrush OpenAiBrandBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
+    private static readonly Geometry PiBrandGeom = FreezeGeom(
+        "M 4 7 H 20 M 9 7 V 19 C 9 19 8.2 20.5 6.8 20.5 M 15 7 V 17.5 C 15 19.3 16 20.5 17.6 20.5 C 18.8 20.5 19.6 19.8 20 19");
+    private static readonly SolidColorBrush PiBrandBrush = Freeze(Color.FromRgb(0xC0, 0x84, 0xFC));
 
     // Token category brushes
     private static readonly SolidColorBrush StackCacheBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
@@ -72,10 +75,12 @@ public partial class TokenUsageWindow : Window
     private static readonly Color ProviderAgColor = Color.FromRgb(0x6E, 0x8B, 0xFF);
     private static readonly Color ProviderCxColor = Color.FromRgb(0x34, 0xD3, 0x99);
     private static readonly Color ProviderClColor = Color.FromRgb(0xE0, 0x8B, 0x5A);
+    private static readonly Color ProviderPiColor = Color.FromRgb(0xC0, 0x84, 0xFC);
 
     private static readonly SolidColorBrush ProviderAgBrush = Freeze(ProviderAgColor);
     private static readonly SolidColorBrush ProviderCxBrush = Freeze(ProviderCxColor);
     private static readonly SolidColorBrush ProviderClBrush = Freeze(ProviderClColor);
+    private static readonly SolidColorBrush ProviderPiBrush = Freeze(ProviderPiColor);
 
     private static readonly SolidColorBrush ProviderAgBadgeBg = Freeze(Color.FromArgb(0x2E, 0x6E, 0x8B, 0xFF));
     private static readonly SolidColorBrush ProviderAgBadgeBorder = Freeze(Color.FromArgb(0x59, 0x6E, 0x8B, 0xFF));
@@ -88,6 +93,10 @@ public partial class TokenUsageWindow : Window
     private static readonly SolidColorBrush ProviderClBadgeBg = Freeze(Color.FromArgb(0x2E, 0xE0, 0x8B, 0x5A));
     private static readonly SolidColorBrush ProviderClBadgeBorder = Freeze(Color.FromArgb(0x59, 0xE0, 0x8B, 0x5A));
     private static readonly SolidColorBrush ProviderClBadgeFg = Freeze(Color.FromRgb(0xF5, 0xAA, 0x80));
+
+    private static readonly SolidColorBrush ProviderPiBadgeBg = Freeze(Color.FromArgb(0x2E, 0xC0, 0x84, 0xFC));
+    private static readonly SolidColorBrush ProviderPiBadgeBorder = Freeze(Color.FromArgb(0x59, 0xC0, 0x84, 0xFC));
+    private static readonly SolidColorBrush ProviderPiBadgeFg = Freeze(Color.FromRgb(0xD8, 0xB4, 0xFE));
 
     // Heatmap intensity brushes (0..4) — calm minimal palettes per provider
     private static readonly SolidColorBrush[] HeatmapFillBrushes =
@@ -115,6 +124,15 @@ public partial class TokenUsageWindow : Window
         Freeze(Color.FromRgb(0x7A, 0x44, 0x2C)),
         Freeze(Color.FromRgb(0xB3, 0x64, 0x40)),
         Freeze(Color.FromRgb(0xE0, 0x8B, 0x5A)),
+    };
+
+    private static readonly SolidColorBrush[] HeatmapPiBrushes =
+    {
+        Freeze(Color.FromRgb(0x1A, 0x21, 0x30)),
+        Freeze(Color.FromRgb(0x3B, 0x24, 0x57)),
+        Freeze(Color.FromRgb(0x5E, 0x37, 0x8C)),
+        Freeze(Color.FromRgb(0x8D, 0x5A, 0xC9)),
+        Freeze(Color.FromRgb(0xC0, 0x84, 0xFC)),
     };
 
     private static readonly SolidColorBrush SelectedHeatmapStroke = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
@@ -260,6 +278,15 @@ public partial class TokenUsageWindow : Window
     internal bool IsHeatmapHalfYear => isHeatmapHalfYear;
     internal ChartDisplayMode ActiveChartMode => chartMode;
     internal bool IsProviderStackOptionVisible => ProviderStackModeRadio.Visibility == Visibility.Visible;
+    internal bool HasProviderTab(TokenProviderKind kind) =>
+        ProviderTabsPanel.Children
+            .OfType<RadioButton>()
+            .Any(rb => rb.Tag is TokenProviderKind pk && pk == kind);
+    internal IReadOnlyList<string> HeatmapAllLegendCodes =>
+        HeatmapAllLegendPanel.Children
+            .OfType<TextBlock>()
+            .Select(tb => tb.Text)
+            .ToList();
     internal bool IsMixProvidersMode => IsAllMultiProviderMode() && mixShowProvidersInAll;
     internal bool IsRightBreakdownProvidersMode => IsAllMultiProviderMode() && rightBreakdownShowProvidersInAll;
     internal int VisibleProvidersBreakdownRowCount => ProvidersBreakdownItemsControl.Items.Count;
@@ -370,6 +397,9 @@ public partial class TokenUsageWindow : Window
         GridLength SegGap2Width,
         GridLength Seg3Width,
         Brush Seg3Brush,
+        GridLength SegGap3Width,
+        GridLength Seg4Width,
+        Brush Seg4Brush,
         GridLength EmptyTrackWidth,
         object? ProviderBreakdownTooltip);
 
@@ -490,7 +520,10 @@ public partial class TokenUsageWindow : Window
         DashboardPreferences? initialPreferences = null,
         Func<string?>? getCockpitDataDir = null,
         Func<OverlaySnapshot?>? getOverlaySnapshot = null,
-        Func<TokenScanReport, OverlaySnapshot?, string?, long?, QuotaCapacitySnapshot?>? quotaCapacityLoader = null)
+        Func<TokenScanReport, OverlaySnapshot?, string?, long?, QuotaCapacitySnapshot?>? quotaCapacityLoader = null,
+        PiTokenUsageScanner? piScanner = null,
+        Func<string?>? getCustomPiDir = null,
+        bool? includePi = null)
         : this(
             TokenUsageProviderCatalog.CreateDefaultProviders(
                 scanner,
@@ -499,7 +532,10 @@ public partial class TokenUsageWindow : Window
                 codexScanner,
                 getCustomCodexDir,
                 claudeScanner,
-                getCustomClaudeDir),
+                getCustomClaudeDir,
+                piScanner,
+                getCustomPiDir,
+                includePi),
             initialZoom,
             initialProviderId,
             initialPreferences,
@@ -1260,6 +1296,38 @@ public partial class TokenUsageWindow : Window
         }
 
         ApplyProviderTabVisuals();
+        InitHeatmapAllLegend();
+    }
+
+    private void InitHeatmapAllLegend()
+    {
+        HeatmapAllLegendPanel.Children.Clear();
+        var readyProviders = providers
+            .Where(p => p.Descriptor.Availability == TokenProviderAvailability.Ready)
+            .ToList();
+
+        for (int i = 0; i < readyProviders.Count; i++)
+        {
+            var kind = readyProviders[i].Descriptor.Kind;
+            HeatmapAllLegendPanel.Children.Add(new Border
+            {
+                Width = 8,
+                Height = 8,
+                CornerRadius = new CornerRadius(2),
+                Background = GetProviderAccentBrush(kind),
+                Margin = new Thickness(0, 0, 4, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            HeatmapAllLegendPanel.Children.Add(new TextBlock
+            {
+                Text = GetProviderShortCode(kind),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TextSubtleBrush,
+                Margin = i + 1 < readyProviders.Count ? new Thickness(0, 0, 8, 0) : new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
     }
 
     private void ApplyProviderTabVisuals()
@@ -2055,7 +2123,27 @@ public partial class TokenUsageWindow : Window
             return;
         }
 
-        var foundProviders = new List<string>(3);
+        if (selectedProvider == TokenProviderKind.Pi)
+        {
+            if (providerReports.TryGetValue(TokenProviderKind.Pi, out var pi))
+            {
+                bool anyOk = pi.IdeDirExists || pi.CliDirExists || pi.DbFilesChecked > 0;
+                StoresStatusDot.Fill = anyOk ? GoodBrush : WarnBrush;
+                ScanStatsText.Text = anyOk
+                    ? $"Pi · {pi.DbFilesChecked} сесс. · {pi.DurationMs} мс"
+                    : "Pi не найден";
+                ScanSubStatsText.Text = $"Кэш: {pi.CacheHits}/{pi.DbFilesChecked} · {pi.SyncedAt.ToLocalTime():HH:mm:ss}";
+            }
+            else
+            {
+                StoresStatusDot.Fill = WarnBrush;
+                ScanStatsText.Text = "Pi · нет данных";
+                ScanSubStatsText.Text = "—";
+            }
+            return;
+        }
+
+        var foundProviders = new List<string>(4);
         if (providerReports.TryGetValue(TokenProviderKind.Antigravity, out var agAll)
             && (agAll.IdeDirExists || agAll.CliDirExists || agAll.T3DirExists))
             foundProviders.Add("AG");
@@ -2065,6 +2153,9 @@ public partial class TokenUsageWindow : Window
         if (providerReports.TryGetValue(TokenProviderKind.Claude, out var clAll)
             && (clAll.IdeDirExists || clAll.DbFilesChecked > 0))
             foundProviders.Add("Claude");
+        if (providerReports.TryGetValue(TokenProviderKind.Pi, out var piAll)
+            && (piAll.IdeDirExists || piAll.CliDirExists || piAll.DbFilesChecked > 0))
+            foundProviders.Add("Pi");
 
         bool anyFound = foundProviders.Count > 0;
         StoresStatusDot.Fill = anyFound ? GoodBrush : WarnBrush;
@@ -2148,16 +2239,21 @@ public partial class TokenUsageWindow : Window
         if (isAllMulti && hasGlobalSpeed && provsByTok.Count > 1 && timedProviders.Count == 1)
         {
             var onlyTimed = timedProviders[0];
-            KpiSpeedSubText.Text = $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · только {GetProviderShortCode(onlyTimed.Provider)}";
+            KpiSpeedSubText.Text = snap.AvgTtftSeconds > 0
+                ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · только {GetProviderShortCode(onlyTimed.Provider)}"
+                : $"E2E · только {GetProviderShortCode(onlyTimed.Provider)}";
             KpiSpeedProviderFill.Background = GetProviderAccentBrush(onlyTimed.Provider);
             KpiSpeedProviderBar.Visibility = Visibility.Visible;
-            KpiSpeedCardBorder.ToolTip =
-                $"Тайминг генерации доступен только у {onlyTimed.DisplayName}\nE2E: {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)} · TTFT: {FormatTtftCompact(snap.AvgTtftSeconds)}";
+            KpiSpeedCardBorder.ToolTip = snap.AvgTtftSeconds > 0
+                ? $"Тайминг генерации доступен только у {onlyTimed.DisplayName}\nE2E: {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)} · TTFT: {FormatTtftCompact(snap.AvgTtftSeconds)}"
+                : $"Тайминг генерации доступен только у {onlyTimed.DisplayName}\nE2E: {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}";
         }
         else
         {
             KpiSpeedSubText.Text = hasGlobalSpeed
-                ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · E2E {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}"
+                ? (snap.AvgTtftSeconds > 0
+                    ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · E2E {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}"
+                    : "E2E по времени ответа")
                 : "нет данных тайминга";
             KpiSpeedProviderBar.Visibility = Visibility.Collapsed;
             KpiSpeedCardBorder.ToolTip = null;
@@ -2188,7 +2284,11 @@ public partial class TokenUsageWindow : Window
         }
         else
         {
-            KpiCacheSavingsText.Text = "по тарифам API";
+            KpiCacheSavingsText.Text = selectedProvider == TokenProviderKind.Pi
+                ? (snap.TotalCostUsd <= 0.0005 && snap.TotalTokens > 0
+                    ? "локальные модели ($0)"
+                    : "факт / каталог Pi")
+                : "по тарифам API";
             KpiCacheSavingsText.Foreground = TextDimBrush;
             KpiCostProviderBar.Visibility = Visibility.Collapsed;
             KpiCostCardBorder.ToolTip = null;
@@ -2895,13 +2995,16 @@ public partial class TokenUsageWindow : Window
             GridLength gap2W = new GridLength(0);
             GridLength seg3W = new GridLength(0);
             Brush seg3B = TransparentRowBrush;
+            GridLength gap3W = new GridLength(0);
+            GridLength seg4W = new GridLength(0);
+            Brush seg4B = TransparentRowBrush;
             GridLength emptyW = new GridLength(1, GridUnitType.Star);
             object? breakdownTooltip = null;
 
             if (useStacked)
             {
                 double totalRatio = Math.Clamp(w.TotalTokens / (double)maxWsTokens, 0.04, 1.0);
-                double sumSliceTok = Math.Max(1.0, slices.Take(3).Sum(s => (double)s.TotalTokens));
+                double sumSliceTok = Math.Max(1.0, slices.Take(4).Sum(s => (double)s.TotalTokens));
 
                 if (slices.Count >= 1 && slices[0].TotalTokens > 0)
                 {
@@ -2919,6 +3022,12 @@ public partial class TokenUsageWindow : Window
                     gap2W = new GridLength(1.0);
                     seg3W = new GridLength(totalRatio * (slices[2].TotalTokens / sumSliceTok), GridUnitType.Star);
                     seg3B = GetProviderAccentBrush(slices[2].Provider);
+                }
+                if (slices.Count >= 4 && slices[3].TotalTokens > 0)
+                {
+                    gap3W = new GridLength(1.0);
+                    seg4W = new GridLength(totalRatio * (slices[3].TotalTokens / sumSliceTok), GridUnitType.Star);
+                    seg4B = GetProviderAccentBrush(slices[3].Provider);
                 }
                 double emptyRatio = Math.Max(0.0, 1.0 - totalRatio);
                 emptyW = emptyRatio > 0.001 ? new GridLength(emptyRatio, GridUnitType.Star) : new GridLength(0);
@@ -2959,6 +3068,9 @@ public partial class TokenUsageWindow : Window
                 SegGap2Width: gap2W,
                 Seg3Width: seg3W,
                 Seg3Brush: seg3B,
+                SegGap3Width: gap3W,
+                Seg4Width: seg4W,
+                Seg4Brush: seg4B,
                 EmptyTrackWidth: emptyW,
                 ProviderBreakdownTooltip: breakdownTooltip);
         }).ToList();
@@ -3087,8 +3199,15 @@ public partial class TokenUsageWindow : Window
                 };
                 if (hasSpeed)
                 {
-                    metaParts.Add($"Стриминг: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
-                    metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
+                    if (s.AvgTtftSeconds > 0)
+                    {
+                        metaParts.Add($"Стриминг: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
+                        metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
+                    }
+                    else
+                    {
+                        metaParts.Add($"Скорость (E2E): {FormatSpeedCompact(s.E2ETokensPerSecond)}");
+                    }
                 }
                 if (selectedProvider is null)
                     metaParts.Add($"Провайдер: {TokenUsageProviderCatalog.GetDescriptor(s.Provider).DisplayName}");
@@ -3127,7 +3246,9 @@ public partial class TokenUsageWindow : Window
                             subParts.Add($"агент: {ch.AgentName}");
                         subParts.Add($"Кэш: {TokenPricing.FormatPercent(ch.CacheHitPercent)}");
                         if (ch.TokensPerSecond > 0)
-                            subParts.Add($"{FormatSpeedCompact(ch.TokensPerSecond)} · TTFT {FormatTtftCompact(ch.AvgTtftSeconds)}");
+                            subParts.Add(ch.AvgTtftSeconds > 0
+                                ? $"{FormatSpeedCompact(ch.TokensPerSecond)} · TTFT {FormatTtftCompact(ch.AvgTtftSeconds)}"
+                                : $"{FormatSpeedCompact(ch.TokensPerSecond)} (E2E)");
                         return new SessionChildDetailVM(
                             ConversationId: ch.ConversationId,
                             Title: ch.Title,
@@ -3754,7 +3875,7 @@ public partial class TokenUsageWindow : Window
             .Select(p => p.Provider)
             .ToList();
 
-        foreach (var fallback in new[] { TokenProviderKind.Antigravity, TokenProviderKind.Claude, TokenProviderKind.Codex })
+        foreach (var fallback in new[] { TokenProviderKind.Antigravity, TokenProviderKind.Claude, TokenProviderKind.Codex, TokenProviderKind.Pi })
         {
             if (!list.Contains(fallback))
                 list.Add(fallback);
@@ -5644,6 +5765,7 @@ public partial class TokenUsageWindow : Window
     {
         TokenProviderKind.Codex => ProviderCxColor,
         TokenProviderKind.Claude => ProviderClColor,
+        TokenProviderKind.Pi => ProviderPiColor,
         _ => ProviderAgColor,
     };
 
@@ -5651,6 +5773,7 @@ public partial class TokenUsageWindow : Window
     {
         TokenProviderKind.Codex => ProviderCxBrush,
         TokenProviderKind.Claude => ProviderClBrush,
+        TokenProviderKind.Pi => ProviderPiBrush,
         _ => ProviderAgBrush,
     };
 
@@ -5658,6 +5781,7 @@ public partial class TokenUsageWindow : Window
     {
         TokenProviderKind.Codex => "CX",
         TokenProviderKind.Claude => "CL",
+        TokenProviderKind.Pi => "PI",
         _ => "AG",
     };
 
@@ -5665,6 +5789,7 @@ public partial class TokenUsageWindow : Window
     {
         TokenProviderKind.Codex => (ProviderCxBadgeBg, ProviderCxBadgeBorder, ProviderCxBadgeFg, "CX"),
         TokenProviderKind.Claude => (ProviderClBadgeBg, ProviderClBadgeBorder, ProviderClBadgeFg, "CL"),
+        TokenProviderKind.Pi => (ProviderPiBadgeBg, ProviderPiBadgeBorder, ProviderPiBadgeFg, "PI"),
         _ => (ProviderAgBadgeBg, ProviderAgBadgeBorder, ProviderAgBadgeFg, "AG"),
     };
 
@@ -5672,6 +5797,7 @@ public partial class TokenUsageWindow : Window
     {
         TokenProviderKind.Codex => HeatmapCodexBrushes,
         TokenProviderKind.Claude => HeatmapClaudeBrushes,
+        TokenProviderKind.Pi => HeatmapPiBrushes,
         _ => HeatmapFillBrushes,
     };
 
@@ -6522,6 +6648,31 @@ public partial class TokenUsageWindow : Window
             || combined.Contains("o4-", StringComparison.OrdinalIgnoreCase))
         {
             return (OpenAiHexGeom, null, OpenAiBrandBrush, 1.65);
+        }
+
+        if (combined.Contains("gemini", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("argon", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("neon", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("hydrogen", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("carbon", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("google", StringComparison.OrdinalIgnoreCase))
+        {
+            return (GeminiStarGeom, GeminiStarBrush, null, 0.0);
+        }
+
+        if ((providerName?.StartsWith("Pi", StringComparison.OrdinalIgnoreCase) == true)
+            || combined.Contains("local", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("home", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("work vpn", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("deepseek", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("qwen", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("llama", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("ollama", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("vllm", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("cyber", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("inkling", StringComparison.OrdinalIgnoreCase))
+        {
+            return (PiBrandGeom, null, PiBrandBrush, 1.9);
         }
 
         return (GeminiStarGeom, GeminiStarBrush, null, 0.0);

@@ -54,6 +54,7 @@ public sealed class OverlayConfig
     public const string DashboardProviderAntigravity = "antigravity";
     public const string DashboardProviderCodex = "codex";
     public const string DashboardProviderClaude = "claude";
+    public const string DashboardProviderPi = "pi";
     public const int MinPopupOpacity = 20;
     public const int MaxPopupOpacity = 100;
     public const int DefaultPopupOpacity = 55;
@@ -103,6 +104,7 @@ public sealed class OverlayConfig
     public string? AntigravityCliDataDir { get; set; } = null;
     public string? CodexDataDir { get; set; } = null;
     public string? ClaudeDataDir { get; set; } = null;
+    public string? PiDataDir { get; set; } = null;
     public string DashboardProvider { get; set; } = DashboardProviderAll;
     public double DashboardZoom { get; set; } = 1.0;
     public DashboardPreferences Dashboard { get; set; } = new();
@@ -191,6 +193,8 @@ public sealed class OverlayConfig
             return DashboardProviderCodex;
         if (string.Equals(trimmed, DashboardProviderClaude, StringComparison.OrdinalIgnoreCase))
             return DashboardProviderClaude;
+        if (string.Equals(trimmed, DashboardProviderPi, StringComparison.OrdinalIgnoreCase))
+            return DashboardProviderPi;
         return DashboardProviderAll;
     }
 
@@ -209,6 +213,7 @@ public sealed class OverlayConfig
         DashboardProviderAntigravity => TokenProviderKind.Antigravity,
         DashboardProviderCodex => TokenProviderKind.Codex,
         DashboardProviderClaude => TokenProviderKind.Claude,
+        DashboardProviderPi => TokenProviderKind.Pi,
         _ => null,
     };
 
@@ -217,6 +222,7 @@ public sealed class OverlayConfig
         TokenProviderKind.Antigravity => DashboardProviderAntigravity,
         TokenProviderKind.Codex => DashboardProviderCodex,
         TokenProviderKind.Claude => DashboardProviderClaude,
+        TokenProviderKind.Pi => DashboardProviderPi,
         _ => DashboardProviderAll,
     };
 
@@ -272,6 +278,7 @@ public sealed class OverlayConfig
         AntigravityCliDataDir = string.IsNullOrWhiteSpace(AntigravityCliDataDir) ? null : AntigravityCliDataDir.Trim();
         CodexDataDir = string.IsNullOrWhiteSpace(CodexDataDir) ? null : CodexDataDir.Trim();
         ClaudeDataDir = string.IsNullOrWhiteSpace(ClaudeDataDir) ? null : ClaudeDataDir.Trim();
+        PiDataDir = string.IsNullOrWhiteSpace(PiDataDir) ? null : PiDataDir.Trim();
         DashboardProvider = NormalizeDashboardProvider(DashboardProvider);
         Dashboard ??= new DashboardPreferences();
         Dashboard.Normalize();

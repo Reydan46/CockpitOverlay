@@ -19,7 +19,7 @@
 
 - **Taskbar widget** — displays 1 to 3 provider quota sections (`Antigravity`, `Codex`, `Claude`) in `Classic` or `Bars` style with an active session context bar, multi-monitor support, and automatic Windows light/dark theme & DPI adaptation.
 - **Hover quota popup** — shows the active account, current session context fill, and a collapsible account switcher with two-step confirmation without stealing focus.
-- **Token usage dashboard** — local read-only analytics across `Antigravity` (IDE / CLI / T3 Code, with `message_id` deduplication across forked conversations), `Codex`, and `Claude Code` with KPIs, cache-hit rate, generation speed, date-aware official API cost estimates, activity heatmap, session/model/workspace tables, and a **Quota capacity** calibration card on the `Antigravity` tab (`Hydrogen / Neon / Carbon`, `Active | Pool`, and manual calibration reset).
+- **Token usage dashboard** — local read-only analytics across `Antigravity` (IDE / CLI / T3 Code, with `message_id` deduplication across forked conversations), `Codex`, `Claude Code`, and conditionally **Pi** (shown automatically when `~/.pi/agent` or `pi` is installed on the machine) with KPIs, cache-hit rate, generation speed, date-aware official API cost estimates, activity heatmap, session/model/workspace tables, and a **Quota capacity** calibration card on the `Antigravity` tab (`Hydrogen / Neon / Carbon`, `Active | Pool`, and manual calibration reset).
 - **Auto-updates** — checks GitHub Releases every 2 hours in the background, verifies `SHA-256` against `SHA256SUMS.txt`, and atomically swaps the single-file `.exe` without touching your config (`Auto-install`, `Notify only`, or `Manual only` in the tray menu).
 
 ## Quick Start

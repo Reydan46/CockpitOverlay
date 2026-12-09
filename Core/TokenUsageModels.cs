@@ -9,6 +9,7 @@ public enum TokenProviderKind
     Antigravity = 0,
     Codex = 1,
     Claude = 2,
+    Pi = 3,
 }
 
 public enum TokenProviderAvailability
@@ -66,7 +67,9 @@ public sealed record GenerationTurnBucket(
     long TtftMs = 0,
     long StreamDurationMs = 0,
     int TimedCallCount = 0,
-    long TimedGeneratedTokens = 0)
+    long TimedGeneratedTokens = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedCostUsd = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RecordedCacheSavingsUsd = null)
 {
     [JsonIgnore]
     public long TotalCacheTokens => CacheReadTokens + CacheWriteTokens;

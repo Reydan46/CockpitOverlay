@@ -2159,14 +2159,7 @@
                                                     Orientation="Horizontal"
                                                     VerticalAlignment="Center"
                                                     Visibility="Collapsed"
-                                                    ToolTip="Цвет ячейки — провайдер-лидер дня; яркость — объём токенов">
-                                            <Border Width="8" Height="8" CornerRadius="2" Background="#FF6E8BFF" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="AG" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SubtleBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
-                                            <Border Width="8" Height="8" CornerRadius="2" Background="#FFE08B5A" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="CL" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SubtleBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
-                                            <Border Width="8" Height="8" CornerRadius="2" Background="#FF34D399" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="CX" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SubtleBrush}" VerticalAlignment="Center" />
-                                        </StackPanel>
+                                                    ToolTip="Цвет ячейки — провайдер-лидер дня; яркость — объём токенов" />
                                     </StackPanel>
                                 </DockPanel>
 
@@ -2939,11 +2932,14 @@
                                                                 <ColumnDefinition Width="{Binding Seg2Width}" />
                                                                 <ColumnDefinition Width="{Binding SegGap2Width}" />
                                                                 <ColumnDefinition Width="{Binding Seg3Width}" />
+                                                                <ColumnDefinition Width="{Binding SegGap3Width}" />
+                                                                <ColumnDefinition Width="{Binding Seg4Width}" />
                                                                 <ColumnDefinition Width="{Binding EmptyTrackWidth}" />
                                                             </Grid.ColumnDefinitions>
                                                             <Border Grid.Column="0" Background="{Binding Seg1Brush}" />
                                                             <Border Grid.Column="2" Background="{Binding Seg2Brush}" />
                                                             <Border Grid.Column="4" Background="{Binding Seg3Brush}" />
+                                                            <Border Grid.Column="6" Background="{Binding Seg4Brush}" />
                                                         </Grid>
                                                     </Border>
                                                     <TextBlock Grid.Column="1"

@@ -53,6 +53,7 @@ pub const DASHBOARD_PROVIDER_ALL: &str = "all";
 pub const DASHBOARD_PROVIDER_ANTIGRAVITY: &str = "antigravity";
 pub const DASHBOARD_PROVIDER_CODEX: &str = "codex";
 pub const DASHBOARD_PROVIDER_CLAUDE: &str = "claude";
+pub const DASHBOARD_PROVIDER_PI: &str = "pi";
 pub const MIN_DASHBOARD_WINDOW_WIDTH: i32 = 960;
 pub const MAX_DASHBOARD_WINDOW_WIDTH: i32 = 3840;
 pub const MIN_DASHBOARD_WINDOW_HEIGHT: i32 = 620;
@@ -273,6 +274,8 @@ pub struct OverlayConfig {
     pub codex_data_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_data_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_data_dir: Option<String>,
     pub dashboard_provider: String,
     pub dashboard_zoom: f64,
     pub dashboard: DashboardPreferences,
@@ -327,6 +330,7 @@ impl Default for OverlayConfig {
             antigravity_cli_data_dir: None,
             codex_data_dir: None,
             claude_data_dir: None,
+            pi_data_dir: None,
             dashboard_provider: DASHBOARD_PROVIDER_ALL.to_string(),
             dashboard_zoom: 1.0,
             dashboard: DashboardPreferences::default(),
@@ -421,6 +425,8 @@ impl OverlayConfig {
             DASHBOARD_PROVIDER_CODEX.to_string()
         } else if trimmed.eq_ignore_ascii_case(DASHBOARD_PROVIDER_CLAUDE) {
             DASHBOARD_PROVIDER_CLAUDE.to_string()
+        } else if trimmed.eq_ignore_ascii_case(DASHBOARD_PROVIDER_PI) {
+            DASHBOARD_PROVIDER_PI.to_string()
         } else {
             DASHBOARD_PROVIDER_ALL.to_string()
         }
@@ -532,6 +538,7 @@ impl OverlayConfig {
         self.antigravity_cli_data_dir = normalize_opt_string(self.antigravity_cli_data_dir.take());
         self.codex_data_dir = normalize_opt_string(self.codex_data_dir.take());
         self.claude_data_dir = normalize_opt_string(self.claude_data_dir.take());
+        self.pi_data_dir = normalize_opt_string(self.pi_data_dir.take());
         self.dashboard_provider =
             Self::normalize_dashboard_provider(Some(&self.dashboard_provider));
         self.dashboard.normalize();
@@ -1027,6 +1034,7 @@ mod tests {
             "claudeCliPath": "   ",
             "codexDataDir": "  D:\\data\\codex  ",
             "claudeDataDir": "   ",
+            "piDataDir": "  D:\\data\\pi  ",
             "dashboardProvider": "  CODEX  ",
         }"#;
         fs::write(&path, jsonc).unwrap();
@@ -1062,8 +1070,13 @@ mod tests {
         assert_eq!(cfg.claude_cli_path, None);
         assert_eq!(cfg.codex_data_dir.as_deref(), Some(r"D:\data\codex"));
         assert_eq!(cfg.claude_data_dir, None);
+        assert_eq!(cfg.pi_data_dir.as_deref(), Some(r"D:\data\pi"));
         assert_eq!(cfg.dashboard_provider, DASHBOARD_PROVIDER_CODEX);
 
+        assert_eq!(
+            OverlayConfig::normalize_dashboard_provider(Some("  PI  ")),
+            DASHBOARD_PROVIDER_PI
+        );
         assert_eq!(
             OverlayConfig::normalize_dashboard_provider(Some("invalid")),
             DASHBOARD_PROVIDER_ALL

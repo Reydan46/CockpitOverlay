@@ -45,6 +45,7 @@ public static class TokenPricing
     // OpenAI / Codex reference API rates
     private static readonly ModelRate OpenAiDefaultRate = new(2.50, 10.00, 1.25, 2.50);
     private static readonly ModelRate OpenAiMiniRate = new(0.15, 0.60, 0.075, 0.15);
+    private static readonly ModelRate ZeroRate = new(0.0, 0.0, 0.0, 0.0);
     private static readonly NumberFormatInfo SpaceGroupNumberFormat = CreateSpaceGroupNumberFormat();
 
     private static NumberFormatInfo CreateSpaceGroupNumberFormat()
@@ -107,6 +108,17 @@ public static class TokenPricing
         long? effectiveTs = timestampMs is > 0 ? timestampMs : null;
         string modelNorm = NormalizeForMatch(modelDisplayName);
         string providerNorm = NormalizeForMatch(providerName);
+
+        if (HasToken(providerNorm, " local ")
+            || HasToken(providerNorm, " home ")
+            || HasToken(providerNorm, " work vpn ")
+            || HasToken(providerNorm, " ollama ")
+            || HasToken(providerNorm, " lmstudio ")
+            || HasToken(providerNorm, " vllm ")
+            || HasToken(providerNorm, " llama cpp "))
+        {
+            return ZeroRate;
+        }
 
         if (HasAnyToken(modelNorm, providerNorm, " claude ")
             || HasAnyToken(modelNorm, providerNorm, " anthropic "))
@@ -197,6 +209,9 @@ public static class TokenPricing
 
         if (HasAnyToken(modelNorm, providerNorm, " gemini ") && HasToken(modelNorm, " pro "))
             return GeminiProRate;
+
+        if (HasToken(providerNorm, " pi "))
+            return ZeroRate;
 
         return GeminiDefaultRate;
     }

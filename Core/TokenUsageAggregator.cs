@@ -342,6 +342,7 @@ public static class TokenUsageAggregator
             TokenProviderKind.Antigravity => "CLI (agy)",
             TokenProviderKind.Codex => "CLI (codex)",
             TokenProviderKind.Claude => "CLI (claude)",
+            TokenProviderKind.Pi => "CLI (pi)",
             _ => "CLI",
         },
         SessionSurfaceKind.T3 => "T3 Code",
@@ -518,15 +519,17 @@ public static class TokenUsageAggregator
                 }
 
                 long effectiveTs = b.TimestampMs > 0 ? b.TimestampMs : s.LastModifiedAtMs;
-                var (bCost, bCacheSavings) = TokenPricing.EstimateCostAndSavingsUsd(
-                    b.ModelDisplayName,
-                    b.ProviderName,
-                    b.InputTokens,
-                    b.ThinkingTokens,
-                    b.OutputTokens,
-                    b.CacheReadTokens,
-                    b.CacheWriteTokens,
-                    timestampMs: effectiveTs > 0 ? effectiveTs : null);
+                var (bCost, bCacheSavings) = b.RecordedCostUsd.HasValue
+                    ? (Math.Max(0.0, b.RecordedCostUsd.Value), Math.Max(0.0, b.RecordedCacheSavingsUsd ?? 0.0))
+                    : TokenPricing.EstimateCostAndSavingsUsd(
+                        b.ModelDisplayName,
+                        b.ProviderName,
+                        b.InputTokens,
+                        b.ThinkingTokens,
+                        b.OutputTokens,
+                        b.CacheReadTokens,
+                        b.CacheWriteTokens,
+                        timestampMs: effectiveTs > 0 ? effectiveTs : null);
 
                 // Always feed 365-day heatmap (independent of PeriodDays / SpecificDayLocal)
                 if (effectiveTs >= heatmapCutoffMs)
@@ -1549,7 +1552,7 @@ public static class TokenUsageAggregator
             int turns,
             double costUsd)
         {
-            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(3);
+            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(4);
             if (!ProviderMap.TryGetValue(provider, out var acc))
             {
                 acc = new ProviderSliceAcc();
@@ -1636,7 +1639,7 @@ public static class TokenUsageAggregator
             int turns,
             double costUsd)
         {
-            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(3);
+            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(4);
             if (!ProviderMap.TryGetValue(provider, out var acc))
             {
                 acc = new ProviderSliceAcc();
@@ -1685,7 +1688,7 @@ public static class TokenUsageAggregator
             int turns,
             double costUsd)
         {
-            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(3);
+            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(4);
             if (!ProviderMap.TryGetValue(provider, out var acc))
             {
                 acc = new ProviderSliceAcc();

@@ -20,6 +20,7 @@ public sealed class UiHostController : IDisposable
     private readonly TokenUsageScanner tokenScanner = new(ResolveStableTokenCachePath("token-usage-cache.json"));
     private readonly CodexTokenUsageScanner codexTokenScanner = new(ResolveStableTokenCachePath("token-usage-cache-codex.json"));
     private readonly ClaudeTokenUsageScanner claudeTokenScanner = new(ResolveStableTokenCachePath("token-usage-cache-claude.json"));
+    private readonly PiTokenUsageScanner piTokenScanner = new(ResolveStableTokenCachePath("token-usage-cache-pi.json"));
     private readonly DispatcherTimer idleExitTimer;
     private readonly DispatcherTimer configSaveTimer;
     private readonly CancellationTokenSource cts = new();
@@ -285,7 +286,9 @@ public sealed class UiHostController : IDisposable
             codexTokenScanner,
             () => config.CodexDataDir,
             claudeTokenScanner,
-            () => config.ClaudeDataDir);
+            () => config.ClaudeDataDir,
+            piTokenScanner,
+            () => config.PiDataDir);
 
         tokenWindow = new TokenUsageWindow(
             dashboardProviders,
@@ -333,6 +336,7 @@ public sealed class UiHostController : IDisposable
         tokenScanner.ReleaseMemoryCache();
         codexTokenScanner.ReleaseMemoryCache();
         claudeTokenScanner.ReleaseMemoryCache();
+        piTokenScanner.ReleaseMemoryCache();
     }
 
     private void OpenAppearance(AnchorRectDto? anchor)

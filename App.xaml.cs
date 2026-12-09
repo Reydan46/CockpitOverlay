@@ -36,6 +36,7 @@ public partial class App : Application
     private readonly TokenUsageScanner tokenScanner = new();
     private readonly CodexTokenUsageScanner codexTokenScanner = new();
     private readonly ClaudeTokenUsageScanner claudeTokenScanner = new();
+    private readonly PiTokenUsageScanner piTokenScanner = new();
     private TrayIcon? tray;
     private UiHostController? uiHostController;
 
@@ -536,7 +537,9 @@ public partial class App : Application
             codexTokenScanner,
             () => config.CodexDataDir,
             claudeTokenScanner,
-            () => config.ClaudeDataDir);
+            () => config.ClaudeDataDir,
+            piTokenScanner,
+            () => config.PiDataDir);
 
         tokenWindow = new TokenUsageWindow(
             dashboardProviders,
@@ -574,6 +577,7 @@ public partial class App : Application
         tokenScanner.ReleaseMemoryCache();
         codexTokenScanner.ReleaseMemoryCache();
         claudeTokenScanner.ReleaseMemoryCache();
+        piTokenScanner.ReleaseMemoryCache();
         Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
         {
             if (tokenWindow is not null)

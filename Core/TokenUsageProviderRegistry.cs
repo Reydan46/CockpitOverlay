@@ -5,7 +5,7 @@ using System.Linq;
 namespace CockpitOverlay.Core;
 
 /// <summary>
-/// Abstraction for a local token-usage provider (Antigravity, Codex, Claude).
+/// Abstraction for a local token-usage provider (Antigravity, Codex, Claude, Pi).
 /// </summary>
 public interface ITokenUsageProvider
 {
@@ -99,6 +99,32 @@ public sealed class ClaudeTokenUsageProvider : ITokenUsageProvider
 }
 
 /// <summary>
+/// Pi coding agent provider backed by <see cref="PiTokenUsageScanner"/> across ~/.pi/agent/sessions transcripts.
+/// </summary>
+public sealed class PiTokenUsageProvider : ITokenUsageProvider
+{
+    private readonly PiTokenUsageScanner scanner;
+    private readonly Func<string?> getCustomPiDir;
+
+    public PiTokenUsageProvider(
+        PiTokenUsageScanner scanner,
+        Func<string?>? getCustomPiDir = null)
+    {
+        this.scanner = scanner;
+        this.getCustomPiDir = getCustomPiDir ?? (() => null);
+    }
+
+    public TokenProviderDescriptor Descriptor { get; } =
+        TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Pi);
+
+    public TokenScanReport Scan(bool forceRescan) =>
+        scanner.Scan(getCustomPiDir(), forceRescan);
+
+    public void ReleaseMemoryCache() =>
+        scanner.ReleaseMemoryCache();
+}
+
+/// <summary>
 /// Placeholder provider descriptor for disabled/unimplemented providers in tests or future integrations.
 /// </summary>
 public sealed class PlannedTokenUsageProvider : ITokenUsageProvider
@@ -176,10 +202,26 @@ public static class TokenUsageProviderCatalog
             SupportsSubagentGrouping: true,
             SupportsSurfaces: true));
 
+    private static readonly TokenProviderDescriptor PiDescriptor = new(
+        Kind: TokenProviderKind.Pi,
+        Id: "pi",
+        DisplayName: "Pi",
+        AccentHex: "#C084FC",
+        Availability: TokenProviderAvailability.Ready,
+        SummaryDescription: "Локальные сессии Pi (~/.pi/agent/sessions/**/*.jsonl)",
+        ExpectedDataSourceHint: "~/.pi/agent/sessions",
+        Capabilities: new TokenProviderCapabilities(
+            SupportsCacheMetrics: true,
+            SupportsThinkingTokens: true,
+            SupportsSpeedMetrics: true,
+            SupportsSubagentGrouping: false,
+            SupportsSurfaces: true));
+
     public static TokenProviderDescriptor GetDescriptor(TokenProviderKind kind) => kind switch
     {
         TokenProviderKind.Codex => CodexDescriptor,
         TokenProviderKind.Claude => ClaudeDescriptor,
+        TokenProviderKind.Pi => PiDescriptor,
         _ => AntigravityDescriptor,
     };
 
@@ -190,12 +232,24 @@ public static class TokenUsageProviderCatalog
         CodexTokenUsageScanner? codexScanner = null,
         Func<string?>? getCustomCodexDir = null,
         ClaudeTokenUsageScanner? claudeScanner = null,
-        Func<string?>? getCustomClaudeDir = null) =>
-    [
-        new AntigravityTokenUsageProvider(antigravityScanner, getCustomIdeDir, getCustomCliDir),
-        new CodexTokenUsageProvider(codexScanner ?? new CodexTokenUsageScanner(), getCustomCodexDir),
-        new ClaudeTokenUsageProvider(claudeScanner ?? new ClaudeTokenUsageScanner(), getCustomClaudeDir),
-    ];
+        Func<string?>? getCustomClaudeDir = null,
+        PiTokenUsageScanner? piScanner = null,
+        Func<string?>? getCustomPiDir = null,
+        bool? includePi = null)
+    {
+        var list = new List<ITokenUsageProvider>(4)
+        {
+            new AntigravityTokenUsageProvider(antigravityScanner, getCustomIdeDir, getCustomCliDir),
+            new CodexTokenUsageProvider(codexScanner ?? new CodexTokenUsageScanner(), getCustomCodexDir),
+            new ClaudeTokenUsageProvider(claudeScanner ?? new ClaudeTokenUsageScanner(), getCustomClaudeDir),
+        };
+
+        bool shouldIncludePi = includePi ?? PiTokenUsageScanner.IsInstalled(getCustomPiDir?.Invoke());
+        if (shouldIncludePi)
+            list.Add(new PiTokenUsageProvider(piScanner ?? new PiTokenUsageScanner(), getCustomPiDir));
+
+        return list;
+    }
 
     public static int CountImplemented(IEnumerable<ITokenUsageProvider> providers) =>
         providers.Count(p => p.Descriptor.Availability == TokenProviderAvailability.Ready);

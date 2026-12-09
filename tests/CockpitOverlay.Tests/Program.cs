@@ -60,9 +60,11 @@ internal static class Program
         Run("TokenUsageAggregator: мультипровайдерные разбивки (KPI/график/хитмапа/папки и убывающая сортировка)", TestMultiProviderAggregationBreakdowns);
         Run("CodexTokenUsageScanner: state SQLite, token_usage_record/token_count без дублей, субагенты и кэш", TestCodexTokenUsageScanner);
         Run("ClaudeTokenUsageScanner: транскрипты JSONL, дедупликация message.id, thinking, субагенты и кэш", TestClaudeTokenUsageScanner);
+        Run("PiTokenUsageScanner: обнаружение, models.json, JSONL, reasoning/cost/speed и кэш", TestPiTokenUsageScanner);
         Run("TokenUsageScanner: параллельный скан 16 БД с WAL и source-gen кэшем без вычисляемых полей", TestParallelScannerWithWalAndCache);
         Run("TokenUsageWindow: XAML-инициализация в STA, вкладки, провайдеры, фильтры и зум", TestTokenUsageWindowLifecycle);
         Run("TokenUsageWindow: мультипровайдер (Все/Antigravity/Codex/Claude) и запоминание вкладки (STA)", TestTokenUsageWindowMultiProviderPersistence);
+        Run("TokenUsageWindow: условное отображение Pi (скрыт без харнесса / виден при наличии) (STA)", TestTokenUsageWindowPiConditionalVisibility);
         Run("TokenUsageWindow: полное сохранение и восстановление всех настроек при перезапуске (STA)", TestTokenUsageWindowPreferencesPersistence);
         Run("TokenUsageWindow: скелетоны загрузки без сдвига макета и ленивые вкладки (STA)", TestTokenUsageWindowSkeletonLifecycle);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
@@ -487,6 +489,7 @@ internal static class Program
                   "claudeCliPath": "   ",
                   "codexDataDir": "  D:\\data\\codex  ",
                   "claudeDataDir": "   ",
+                  "piDataDir": "  D:\\data\\pi  ",
                   "dashboardProvider": "  CODEX  ",
                   "updateMode": "invalid-mode",
                   "updateCheckIntervalMinutes": 5,
@@ -531,11 +534,15 @@ internal static class Program
             AssertEqual(cfg.ClaudeCliPath, (string?)null, "Whitespace ClaudeCliPath normalized to null");
             AssertEqual(cfg.CodexDataDir, @"D:\data\codex", "CodexDataDir trimmed");
             AssertEqual(cfg.ClaudeDataDir, (string?)null, "Whitespace ClaudeDataDir normalized to null");
+            AssertEqual(cfg.PiDataDir, @"D:\data\pi", "PiDataDir trimmed");
             AssertEqual(cfg.DashboardProvider, OverlayConfig.DashboardProviderCodex, "DashboardProvider normalized");
             AssertEqual(OverlayConfig.NormalizeDashboardProvider("invalid"), OverlayConfig.DashboardProviderAll, "Invalid DashboardProvider falls back to all");
+            AssertEqual(OverlayConfig.NormalizeDashboardProvider("  PI  "), OverlayConfig.DashboardProviderPi, "NormalizeDashboardProvider pi");
             AssertEqual(OverlayConfig.ParseDashboardProvider("claude"), (TokenProviderKind?)TokenProviderKind.Claude, "ParseDashboardProvider claude");
+            AssertEqual(OverlayConfig.ParseDashboardProvider("pi"), (TokenProviderKind?)TokenProviderKind.Pi, "ParseDashboardProvider pi");
             AssertEqual(OverlayConfig.ParseDashboardProvider("all"), (TokenProviderKind?)null, "ParseDashboardProvider all");
             AssertEqual(OverlayConfig.FormatDashboardProvider(TokenProviderKind.Codex), OverlayConfig.DashboardProviderCodex, "FormatDashboardProvider codex");
+            AssertEqual(OverlayConfig.FormatDashboardProvider(TokenProviderKind.Pi), OverlayConfig.DashboardProviderPi, "FormatDashboardProvider pi");
             AssertEqual(OverlayConfig.FormatDashboardProvider(null), OverlayConfig.DashboardProviderAll, "FormatDashboardProvider null");
             AssertEqual(cfg.UpdateMode, OverlayConfig.UpdateModeAuto, "Invalid UpdateMode falls back to auto");
             AssertEqual(cfg.UpdateCheckIntervalMinutes, OverlayConfig.MinUpdateCheckIntervalMinutes, "UpdateCheckIntervalMinutes clamped to min");
@@ -568,6 +575,7 @@ internal static class Program
             cfg.ClaudePollIntervalSeconds = 420;
             cfg.ClaudeCliPath = "  C:\\bin\\claude.exe  ";
             cfg.ClaudeDataDir = "  E:\\claude  ";
+            cfg.PiDataDir = "  E:\\pi-agent  ";
             cfg.DashboardProvider = " claude ";
             cfg.UpdateMode = " NOTIFY ";
             cfg.UpdateCheckIntervalMinutes = 99999;
@@ -583,6 +591,7 @@ internal static class Program
             AssertEqual(reloaded.PopupOthersExpanded, true, "Saved PopupOthersExpanded true");
             AssertEqual(reloaded.DashboardProvider, OverlayConfig.DashboardProviderClaude, "Saved DashboardProvider");
             AssertEqual(reloaded.ClaudeDataDir, @"E:\claude", "Saved ClaudeDataDir");
+            AssertEqual(reloaded.PiDataDir, @"E:\pi-agent", "Saved PiDataDir");
             AssertEqual(reloaded.WidgetOffset, 120, "Saved WidgetOffset");
             AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleBars, "Saved WidgetStyle normalized to bars");
             AssertEqual(reloaded.WidgetShowIcon, true, "Saved WidgetShowIcon");
@@ -2048,8 +2057,8 @@ internal static class Program
     private static void TestTokenUsageProvidersAndFilter()
     {
         var tempScanner = new TokenUsageScanner(null);
-        var defaultProviders = TokenUsageProviderCatalog.CreateDefaultProviders(tempScanner, () => null, () => null);
-        AssertEqual(defaultProviders.Count, 3, "Default providers count (Antigravity, Codex, Claude)");
+        var defaultProviders = TokenUsageProviderCatalog.CreateDefaultProviders(tempScanner, () => null, () => null, includePi: false);
+        AssertEqual(defaultProviders.Count, 3, "Default providers count without Pi (Antigravity, Codex, Claude)");
         AssertEqual(TokenUsageProviderCatalog.CountImplemented(defaultProviders), 3, "All 3 providers are implemented (Ready)");
         AssertEqual(defaultProviders[0].Descriptor.Kind, TokenProviderKind.Antigravity, "Provider 0 is Antigravity");
         AssertEqual(defaultProviders[0].Descriptor.Availability, TokenProviderAvailability.Ready, "Antigravity Ready");
@@ -2057,6 +2066,12 @@ internal static class Program
         AssertEqual(defaultProviders[1].Descriptor.Availability, TokenProviderAvailability.Ready, "Codex Ready");
         AssertEqual(defaultProviders[2].Descriptor.Kind, TokenProviderKind.Claude, "Provider 2 is Claude");
         AssertEqual(defaultProviders[2].Descriptor.Availability, TokenProviderAvailability.Ready, "Claude Ready");
+
+        var withPiProviders = TokenUsageProviderCatalog.CreateDefaultProviders(tempScanner, () => null, () => null, includePi: true);
+        AssertEqual(withPiProviders.Count, 4, "Default providers count with Pi (Antigravity, Codex, Claude, Pi)");
+        AssertEqual(TokenUsageProviderCatalog.CountImplemented(withPiProviders), 4, "All 4 providers are implemented (Ready)");
+        AssertEqual(withPiProviders[3].Descriptor.Kind, TokenProviderKind.Pi, "Provider 3 is Pi");
+        AssertEqual(withPiProviders[3].Descriptor.Availability, TokenProviderAvailability.Ready, "Pi Ready");
 
         // Planned provider Scan must safely remain ComingSoon and return empty report
         var plannedCodex = new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Codex));
@@ -2869,6 +2884,224 @@ internal static class Program
             var warm = scanner.Scan(claudeDir, forceRescan: false);
             AssertEqual(warm.CacheHits, 2, "Claude warm scan hits disk cache");
             AssertEqual(warm.CacheMisses, 0, "Claude warm scan has 0 misses");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestPiTokenUsageScanner()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayPiTest_" + Guid.NewGuid().ToString("N"));
+        var piRoot = Path.Combine(tempRoot, ".pi");
+        var agentDir = Path.Combine(piRoot, "agent");
+        var sessionsDir = Path.Combine(agentDir, "sessions", "--D--Work-RepoPi--");
+        var cacheFile = Path.Combine(tempRoot, "pi-cache.json");
+        var missingDir = Path.Combine(tempRoot, "missing-pi");
+        var emptyBinDir = Path.Combine(tempRoot, "empty-bin");
+        var fakeBinDir = Path.Combine(tempRoot, "fake-bin");
+        var realBinDir = Path.Combine(tempRoot, "real-bin");
+        var bunBinDir = Path.Combine(tempRoot, "bun-bin");
+        Directory.CreateDirectory(emptyBinDir);
+        Directory.CreateDirectory(fakeBinDir);
+        Directory.CreateDirectory(realBinDir);
+        Directory.CreateDirectory(bunBinDir);
+
+        try
+        {
+            // 1. IsInstalled detection checks (negative and positive)
+            AssertEqual(PiTokenUsageScanner.IsInstalled(missingDir, checkPath: true, pathEnvOverride: emptyBinDir), false, "Missing dir + empty PATH -> IsInstalled false");
+
+            File.WriteAllText(Path.Combine(fakeBinDir, "pi.cmd"), "@echo off\r\necho unrelated tool\r\n");
+            AssertEqual(PiTokenUsageScanner.IsInstalled(missingDir, checkPath: true, pathEnvOverride: fakeBinDir), false, "Unrelated pi.cmd without pi-coding-agent -> IsInstalled false");
+
+            File.WriteAllText(Path.Combine(realBinDir, "pi.cmd"), "@echo off\r\nnode \"%~dp0\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js\" %*\r\n");
+            AssertEqual(PiTokenUsageScanner.IsInstalled(missingDir, checkPath: true, pathEnvOverride: realBinDir), true, "pi.cmd referencing pi-coding-agent -> IsInstalled true");
+
+            File.WriteAllBytes(Path.Combine(bunBinDir, "pi.exe"), [0x4D, 0x5A]);
+            AssertEqual(PiTokenUsageScanner.IsInstalled(missingDir, checkPath: true, pathEnvOverride: bunBinDir), true, "pi.exe in PATH -> IsInstalled true");
+
+            var cfgOnlyDir = Path.Combine(tempRoot, "cfg-only");
+            Directory.CreateDirectory(cfgOnlyDir);
+            AssertEqual(PiTokenUsageScanner.IsInstalled(cfgOnlyDir, checkPath: false), false, "Empty directory without sessions or config -> IsInstalled false");
+            File.WriteAllText(Path.Combine(cfgOnlyDir, "settings.json"), """{"defaultProvider":"local"}""");
+            AssertEqual(PiTokenUsageScanner.IsInstalled(cfgOnlyDir, checkPath: false), true, "settings.json in agentDir -> IsInstalled true");
+
+            // 2. ResolveDataDirectories checks
+            var (resRootAgent, resRootSess) = PiTokenUsageScanner.ResolveDataDirectories(piRoot);
+            Directory.CreateDirectory(agentDir);
+            var (resDirectAgent, resDirectSess) = PiTokenUsageScanner.ResolveDataDirectories(agentDir);
+            AssertEqual(resDirectAgent, agentDir, "Direct agentDir kept");
+            AssertEqual(resDirectSess, Path.Combine(agentDir, "sessions"), "Direct agentDir resolves child sessions");
+            var (resRootAgent2, resRootSess2) = PiTokenUsageScanner.ResolveDataDirectories(piRoot);
+            AssertEqual(resRootAgent2, agentDir, "Root .pi dir resolves nested agent");
+            AssertEqual(resRootSess2, Path.Combine(agentDir, "sessions"), "Root .pi dir resolves nested agent/sessions");
+            var sessOnlyPath = Path.Combine(agentDir, "sessions");
+            var (resSessAgent, resSessDir) = PiTokenUsageScanner.ResolveDataDirectories(sessOnlyPath);
+            AssertEqual(resSessAgent, agentDir, "Direct sessions dir resolves parent agent");
+            AssertEqual(resSessDir, sessOnlyPath, "Direct sessions dir kept");
+            var (envAgent, envSess) = PiTokenUsageScanner.ResolveDataDirectories(
+                null,
+                envAgentDirOverride: Path.Combine(tempRoot, "env-agent"),
+                envSessionDirOverride: Path.Combine(tempRoot, "env-sessions"));
+            AssertEqual(envAgent, Path.Combine(tempRoot, "env-agent"), "PI_CODING_AGENT_DIR respected");
+            AssertEqual(envSess, Path.Combine(tempRoot, "env-sessions"), "PI_CODING_AGENT_SESSION_DIR respected");
+
+            // 3. Full JSONL + models.json parsing, deduplication, reasoning separation, cost & speed
+            Directory.CreateDirectory(sessionsDir);
+            File.WriteAllText(Path.Combine(agentDir, "models.json"), """
+                {
+                  "providers": {
+                    "local": {
+                      "name": "Home",
+                      "models": [
+                        { "id": "qwen4-35b-a3b-256k", "name": "Home · Qwen4-35B-A3B · 256k" }
+                      ]
+                    },
+                    "local-tiel": {
+                      "name": "Home · PolyStrata",
+                      "models": [
+                        { "id": "cyber-tiel-coder", "name": "Home · Cyber-Tiel 35B · 128k" }
+                      ]
+                    }
+                  }
+                }
+                """);
+
+            const string sessUuid = "01a24d3d-6c87-77be-8976-1384899dbba3";
+            var sessPath = Path.Combine(sessionsDir, $"2026-12-06T21-23-20-840Z_{sessUuid}.jsonl");
+            File.WriteAllLines(sessPath, new[]
+            {
+                $$$"""{"type":"session","version":3,"id":"{{{sessUuid}}}","timestamp":"2026-12-06T12:00:00.000Z","cwd":"d:\\Work\\RepoPi"}""",
+                """{"type":"session_info","id":"info1","parentId":null,"timestamp":"2026-12-06T12:00:00.500Z","name":"Тестовая сессия Pi"}""",
+                """{"type":"model_change","id":"mc1","parentId":null,"timestamp":"2026-12-06T12:00:01.000Z","provider":"local","modelId":"qwen4-35b-a3b-256k"}""",
+                """{"type":"message","id":"u1","parentId":"mc1","timestamp":"2026-12-06T12:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"Привет от пользователя"}]}}""",
+                // Local assistant call: output=120 includes reasoning=20 -> Output=100, Thinking=20, cost=0, durationMs=2500
+                """{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-06T12:00:05.000Z","message":{"role":"assistant","provider":"local","model":"qwen4-35b-a3b-256k","usage":{"input":1000,"output":120,"cacheRead":2000,"cacheWrite":0,"reasoning":20,"totalTokens":3120,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":false}},"stopReason":"toolUse","responseId":"resp_1","durationMs":2500}}""",
+                // Duplicate responseId must be deduplicated
+                """{"type":"message","id":"a1_dup","parentId":"u1","timestamp":"2026-12-06T12:00:05.500Z","message":{"role":"assistant","provider":"local","model":"qwen4-35b-a3b-256k","usage":{"input":1000,"output":120,"cacheRead":2000,"cacheWrite":0,"reasoning":20,"totalTokens":3120,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","responseId":"resp_1","durationMs":2500}}""",
+                // Zero-token error must be skipped
+                """{"type":"message","id":"a_err","parentId":"a1","timestamp":"2026-12-06T12:00:06.000Z","message":{"role":"assistant","provider":"local","model":"qwen4-35b-a3b-256k","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","errorMessage":"timeout","durationMs":1000}}""",
+                // toolResult must be ignored
+                """{"type":"message","id":"tr1","parentId":"a1","timestamp":"2026-12-06T12:00:06.500Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"assistant user tool output"}]}}""",
+                // Model moved to another provider in models.json (fallback by modelId)
+                """{"type":"message","id":"a2","parentId":"tr1","timestamp":"2026-12-06T12:00:10.000Z","message":{"role":"assistant","provider":"local","model":"cyber-tiel-coder","usage":{"input":500,"output":80,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":580,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","responseId":"resp_2","durationMs":2000}}""",
+                // Cloud DeepSeek call with cost + cache savings + reasoning
+                """{"type":"message","id":"a3","parentId":"a2","timestamp":"2026-12-06T12:00:15.000Z","message":{"role":"assistant","provider":"deepseek","model":"deepseek-flash","usage":{"input":1000,"output":100,"cacheRead":500,"cacheWrite":0,"reasoning":10,"totalTokens":1600,"cost":{"input":0.002,"output":0.0005,"cacheRead":0.0001,"cacheWrite":0,"total":0.0026}},"stopReason":"stop","responseId":"resp_3","durationMs":2000}}""",
+                // Compaction with usage
+                """{"type":"compaction","id":"cmp1","parentId":"a3","timestamp":"2026-12-06T12:00:20.000Z","summary":"summary","firstKeptEntryId":"u1","tokensBefore":4000,"usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":150,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}""",
+                // Usage entry
+                """{"type":"usage","id":"usg1","parentId":"cmp1","timestamp":"2026-12-06T12:00:25.000Z","kind":"cache_warm","provider":"deepseek","model":"deepseek-v4-pro","usage":{"input":200,"output":40,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":240,"cost":{"input":0.004,"output":0.001,"cacheRead":0,"cacheWrite":0,"total":0.005}}}""",
+            });
+
+            var scanner = new PiTokenUsageScanner(cacheFile);
+            var cold = scanner.Scan(piRoot, forceRescan: true);
+
+            AssertEqual(cold.IdeDirExists, true, "Pi sessions dir exists");
+            AssertEqual(cold.CliDirExists, true, "Pi agent dir exists");
+            AssertEqual(cold.DbFilesChecked, 1, "Pi cold checked 1 session file");
+            AssertEqual(cold.CacheMisses, 1, "Pi cold has 1 cache miss");
+            AssertEqual(cold.Sessions.Count, 1, "Pi returns 1 session");
+
+            var sess = cold.Sessions[0];
+            AssertEqual(sess.ConversationId, sessUuid, "Pi session ID parsed");
+            AssertEqual(sess.Provider, TokenProviderKind.Pi, "Pi provider set");
+            AssertEqual(sess.Surface, SessionSurfaceKind.Cli, "Pi surface is Cli");
+            AssertEqual(sess.IsCliBacking, true, "Pi IsCliBacking is true");
+            AssertEqual(sess.Title, "Тестовая сессия Pi", "Pi session_info name used as title");
+            AssertEqual(sess.WorkspacePath, @"D:\Work\RepoPi", "Pi workspace path normalized");
+
+            var qwenBucket = sess.Buckets.Single(b => b.ModelDisplayName == "Qwen4-35B-A3B · 256k");
+            AssertEqual(qwenBucket.ProviderName, "Pi · Home", "Pi provider display name resolved from models.json");
+            AssertEqual(qwenBucket.CallCount, 1, "Duplicate responseId deduplicated");
+            AssertEqual(qwenBucket.InputTokens, 1000L, "Qwen InputTokens");
+            AssertEqual(qwenBucket.ThinkingTokens, 20L, "Qwen ThinkingTokens extracted from reasoning");
+            AssertEqual(qwenBucket.OutputTokens, 100L, "Qwen PureOutput = 120 - 20 = 100");
+            AssertEqual(qwenBucket.CacheReadTokens, 2000L, "Qwen CacheReadTokens");
+            AssertEqual(qwenBucket.StreamDurationMs, 2500L, "Qwen durationMs stored in StreamDurationMs");
+            AssertEqual(qwenBucket.TtftMs, 0L, "Pi TtftMs remains 0");
+            AssertEqual(qwenBucket.TimedCallCount, 0, "Pi TimedCallCount remains 0");
+            AssertEqual(qwenBucket.TimedGeneratedTokens, 120L, "Qwen TimedGeneratedTokens == 120");
+            AssertEqual(qwenBucket.RecordedCostUsd, (double?)0.0, "Local Pi model records exact $0.00 cost");
+
+            var tielBucket = sess.Buckets.Single(b => b.ModelDisplayName == "Cyber-Tiel 35B · 128k");
+            AssertEqual(tielBucket.ProviderName, "Pi · Home", "Moved model keeps call provider display name");
+            AssertEqual(tielBucket.OutputTokens, 80L, "Cyber-Tiel OutputTokens");
+
+            var dsFlashBucket = sess.Buckets.Single(b => b.ModelDisplayName == "DeepSeek Flash");
+            AssertEqual(dsFlashBucket.ProviderName, "Pi · DeepSeek", "Formatted Pi · DeepSeek provider");
+            AssertEqual(dsFlashBucket.CallCount, 2, "DeepSeek Flash merges assistant call + compaction in same minute");
+            AssertEqual(dsFlashBucket.InputTokens, 1100L, "DeepSeek Flash InputTokens (1000 + 100 compaction)");
+            AssertEqual(dsFlashBucket.ThinkingTokens, 10L, "DeepSeek Flash ThinkingTokens");
+            AssertEqual(dsFlashBucket.OutputTokens, 140L, "DeepSeek Flash PureOutput (90 + 50 compaction)");
+            Assert(Math.Abs((dsFlashBucket.RecordedCostUsd ?? 0.0) - 0.0026) < 1e-6, "DeepSeek Flash recorded cost preserved");
+            // inputRate = 0.002 / 1000 = 2e-6; cacheReadRate = 0.0001 / 500 = 2e-7; savings = 500 * (2e-6 - 2e-7) = 0.0009
+            Assert(Math.Abs((dsFlashBucket.RecordedCacheSavingsUsd ?? 0.0) - 0.0009) < 1e-6, "DeepSeek Flash recorded cache savings computed");
+
+            var dsProBucket = sess.Buckets.Single(b => b.ModelDisplayName == "DeepSeek V4 Pro");
+            AssertEqual(dsProBucket.InputTokens, 200L, "Usage entry InputTokens");
+            Assert(Math.Abs((dsProBucket.RecordedCostUsd ?? 0.0) - 0.005) < 1e-6, "Usage entry recorded cost");
+
+            // 4. Aggregator integration: local $0, cloud exact cost, speed works, AG TTFT not diluted
+            var now = new DateTimeOffset(2026, 12, 6, 12, 5, 0, TimeSpan.Zero);
+            long agTs = now.AddMinutes(-2).ToUnixTimeMilliseconds();
+            var agSession = new SessionUsageEntry(
+                ConversationId: "ag-pi-mix",
+                Title: "AG Timed",
+                WorkspaceName: "RepoPi",
+                WorkspacePath: @"D:\Work\RepoPi",
+                Surface: SessionSurfaceKind.VsCode,
+                IsCliBacking: false,
+                DataState: SessionDataState.SqliteExact,
+                AgentName: null,
+                ParentConversationId: null,
+                GroupId: null,
+                StepCount: 1,
+                CreatedAtMs: agTs,
+                LastModifiedAtMs: agTs,
+                Buckets: new[]
+                {
+                    new GenerationTurnBucket(agTs, "Gemini 4 Neon", "Gemini 4 Neon", "Google Gemini", 1, 1000, 100, 100, 0, 0, TtftMs: 2_000, StreamDurationMs: 2_000, TimedCallCount: 1, TimedGeneratedTokens: 200),
+                },
+                Provider: TokenProviderKind.Antigravity);
+
+            var piOnlySnap = TokenUsageAggregator.Build(cold, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Pi }, nowOverride: now);
+            Assert(Math.Abs(piOnlySnap.TotalCostUsd - 0.0076) < 1e-6, $"Pi total cost must equal 0.0026 + 0.005 = 0.0076, got {piOnlySnap.TotalCostUsd}");
+            AssertEqual(piOnlySnap.AvgTtftSeconds, 0.0, "Pi AvgTtftSeconds is 0");
+            // TimedGeneratedTokens = 120 + 80 + 100 = 300; StreamDurationMs = 2500 + 2000 + 2000 = 6500 -> 300*1000/6500 = 46.1538...
+            Assert(Math.Abs(piOnlySnap.AvgTokensPerSecond - (300_000.0 / 6500.0)) < 0.01, $"Pi E2E speed mismatch: {piOnlySnap.AvgTokensPerSecond}");
+            AssertEqual(piOnlySnap.Sessions[0].SurfaceLabel, "CLI (pi)", "Pi session surface label");
+            AssertEqual(piOnlySnap.Surfaces.Single(s => s.Surface == SessionSurfaceKind.Cli).Label, "CLI (pi)", "Pi surface label");
+
+            var combinedReport = new TokenScanReport("ide", "cli", true, true, 2, 0, 2, 1, now, cold.Sessions.Concat(new[] { agSession }).ToList());
+            var combinedSnap = TokenUsageAggregator.Build(combinedReport, new TokenDashboardFilter { PeriodDays = 30 }, nowOverride: now);
+            Assert(Math.Abs(combinedSnap.AvgTtftSeconds - 2.0) < 1e-6, $"Combined AG + Pi AvgTtftSeconds must stay 2.0s (not diluted by Pi), got {combinedSnap.AvgTtftSeconds}");
+
+            // 5. Warm cache hit + dynamic models.json refresh + ReleaseMemoryCache
+            scanner.ReleaseMemoryCache();
+            AssertEqual(scanner.HasMemoryCache, false, "Pi ReleaseMemoryCache clears memory cache");
+            File.WriteAllText(Path.Combine(agentDir, "models.json"), """
+                {
+                  "providers": {
+                    "local": {
+                      "name": "Home Lab",
+                      "models": [
+                        { "id": "qwen4-35b-a3b-256k", "name": "Home Lab · Qwen4-35B-Renamed" }
+                      ]
+                    }
+                  }
+                }
+                """);
+            var warm = scanner.Scan(piRoot, forceRescan: false);
+            AssertEqual(warm.CacheHits, 1, "Pi warm scan hits disk cache");
+            AssertEqual(warm.CacheMisses, 0, "Pi warm scan has 0 misses");
+            Assert(warm.Sessions[0].Buckets.Any(b => b.ModelDisplayName == "Qwen4-35B-Renamed" && b.ProviderName == "Pi · Home Lab"),
+                "Warm cache re-resolves updated models.json display names without rescan");
+
+            // 6. TokenPricing local zero rate guard
+            AssertEqual(TokenPricing.GetRate("GPT OSS 120B", "Pi · Home").InputPerMillion, 0.0, "Local Pi provider prices at $0");
+            AssertEqual(TokenPricing.GetRate("Unknown Model", "Pi · Custom").InputPerMillion, 0.0, "Unknown Pi model defaults to $0");
         }
         finally
         {
@@ -4854,12 +5087,149 @@ internal static class Program
             throw new InvalidOperationException($"STA quota capacity card test failed: {threadError}", threadError);
     }
 
+    private static void TestTokenUsageWindowPiConditionalVisibility()
+    {
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            TokenUsageWindow? win = null;
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                long nowMs = now.ToUnixTimeMilliseconds();
+
+                var agScan = new TokenScanReport("ide", "cli", true, false, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("ag-cond-1", "AG Session", "Repo", @"D:\Repo", SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2, nowMs - 5_000, nowMs - 5_000,
+                        new[] { new GenerationTurnBucket(nowMs - 5_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 100, 10, 20, 500, 0) },
+                        TokenProviderKind.Antigravity),
+                });
+                var cxScan = new TokenScanReport("sess", "codex", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("cx-cond-1", "Codex Session", "Repo", @"D:\Repo", SessionSurfaceKind.Cli, true, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 3_000, nowMs - 3_000,
+                        new[] { new GenerationTurnBucket(nowMs - 3_000, "gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI", 1, 200, 20, 30, 800, 0) },
+                        TokenProviderKind.Codex),
+                });
+                var clScan = new TokenScanReport("proj", "claude", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("cl-cond-1", "Claude Session", "Repo", @"D:\Repo", SessionSurfaceKind.T3, false, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 2_000, nowMs - 2_000,
+                        new[] { new GenerationTurnBucket(nowMs - 2_000, "claude-opus-5-5", "Claude Opus 5.5", "Anthropic Claude", 1, 50, 15, 40, 1_000, 100) },
+                        TokenProviderKind.Claude),
+                });
+                var piScan = new TokenScanReport("pi-sess", "pi-agent", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("pi-cond-1", "Pi Local Session", "Repo", @"D:\Repo", SessionSurfaceKind.Cli, true, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 1_000, nowMs - 1_000,
+                        new[] { new GenerationTurnBucket(nowMs - 1_000, "local/qwen4-35b-a3b-256k", "Qwen4-35B-A3B · 256k", "Pi · Home", 1, 500, 25, 100, 1_500, 0, StreamDurationMs: 2_000, TimedGeneratedTokens: 125, RecordedCostUsd: 0.0, RecordedCacheSavingsUsd: 0.0) },
+                        TokenProviderKind.Pi),
+                });
+
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                void RunScanPump(TokenUsageWindow targetWin)
+                {
+                    targetWin.Show();
+                    var scanTask = targetWin.RunScanAsync(forceRescan: false);
+                    var frame = new DispatcherFrame();
+                    _ = scanTask.ContinueWith(
+                        _ => targetWin.Dispatcher.BeginInvoke(() => frame.Continue = false),
+                        TaskScheduler.Default);
+                    Dispatcher.PushFrame(frame);
+                    scanTask.GetAwaiter().GetResult();
+                    targetWin.UpdateLayout();
+                }
+
+                // Case A: Pi absent -> tab and legend hide PI; saved initialProviderId="pi" falls back to All
+                var withoutPi = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(agScan, TokenProviderKind.Antigravity),
+                    new StubReadyProvider(cxScan, TokenProviderKind.Codex),
+                    new StubReadyProvider(clScan, TokenProviderKind.Claude),
+                };
+
+                win = new TokenUsageWindow(withoutPi, initialZoom: 1.0, initialProviderId: "pi")
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+                RunScanPump(win);
+
+                AssertEqual(win.HasProviderTab(TokenProviderKind.Pi), false, "Without Pi: Pi provider tab must be hidden");
+                AssertEqual(win.HeatmapAllLegendCodes.Contains("PI"), false, "Without Pi: HeatmapAllLegend must omit PI");
+                AssertEqual(win.SelectedProvider, (TokenProviderKind?)null, "Without Pi: initialProviderId='pi' falls back to All");
+                AssertEqual(win.VisibleProvidersBreakdownRowCount, 3, "Without Pi: 3 provider breakdown rows");
+
+                win.Close();
+                win = null;
+
+                // Case B: Pi installed -> tab and legend show PI; initialProviderId="pi" opens Pi tab; 4-segment workspace bar works
+                var withPi = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(agScan, TokenProviderKind.Antigravity),
+                    new StubReadyProvider(cxScan, TokenProviderKind.Codex),
+                    new StubReadyProvider(clScan, TokenProviderKind.Claude),
+                    new StubReadyProvider(piScan, TokenProviderKind.Pi),
+                };
+
+                win = new TokenUsageWindow(withPi, initialZoom: 1.0, initialProviderId: "pi")
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+                RunScanPump(win);
+
+                AssertEqual(win.HasProviderTab(TokenProviderKind.Pi), true, "With Pi: Pi provider tab must be visible");
+                AssertEqual(win.HeatmapAllLegendCodes.Contains("PI"), true, "With Pi: HeatmapAllLegend must contain PI");
+                AssertEqual(win.SelectedProvider, (TokenProviderKind?)TokenProviderKind.Pi, "With Pi: initialProviderId='pi' selects Pi tab");
+
+                win.SelectProvider(null);
+                win.UpdateLayout();
+                AssertEqual(win.VisibleProvidersBreakdownRowCount, 4, "With Pi: All tab displays 4 provider breakdown rows");
+
+                win.SelectDetailTab("Workspaces");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleWorkspacesRowCount, 1, "All tab merges shared workspace across all 4 providers");
+
+                win.SelectDetailTab("Models");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleModelsRowCount, 4, "All tab renders models across all 4 providers");
+
+                win.Close();
+                win = null;
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                try { win?.Close(); } catch { }
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA Pi conditional visibility test failed: {threadError}", threadError);
+    }
+
     private static void RunLocalSmoke()
     {
         Console.OutputEncoding = Encoding.UTF8;
         var tmpAgCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-ag.json");
         var tmpCxCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-codex.json");
         var tmpClCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-claude.json");
+        var tmpPiCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-pi.json");
         try
         {
             void PrintReport(string label, TokenScanReport cold, TokenScanReport warm)
@@ -4883,10 +5253,16 @@ internal static class Program
 
             var cl = new ClaudeTokenUsageScanner(tmpClCache);
             PrintReport("Claude", cl.Scan(forceRescan: true), cl.Scan(forceRescan: false));
+
+            if (PiTokenUsageScanner.IsInstalled())
+            {
+                var pi = new PiTokenUsageScanner(tmpPiCache);
+                PrintReport("Pi", pi.Scan(forceRescan: true), pi.Scan(forceRescan: false));
+            }
         }
         finally
         {
-            foreach (var p in new[] { tmpAgCache, tmpCxCache, tmpClCache })
+            foreach (var p in new[] { tmpAgCache, tmpCxCache, tmpClCache, tmpPiCache })
                 try { File.Delete(p); } catch { }
         }
     }
