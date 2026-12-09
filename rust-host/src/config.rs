@@ -49,6 +49,10 @@ pub const BAR_TIME_ALIGN_RIGHT: &str = "right";
 pub const POPUP_BLUR_ACRYLIC: &str = "acrylic";
 pub const POPUP_BLUR_SIMPLE: &str = "blur";
 pub const POPUP_BLUR_OFF: &str = "off";
+pub const DASHBOARD_PROVIDER_ALL: &str = "all";
+pub const DASHBOARD_PROVIDER_ANTIGRAVITY: &str = "antigravity";
+pub const DASHBOARD_PROVIDER_CODEX: &str = "codex";
+pub const DASHBOARD_PROVIDER_CLAUDE: &str = "claude";
 pub const MIN_POPUP_OPACITY: i32 = 20;
 pub const MAX_POPUP_OPACITY: i32 = 100;
 pub const DEFAULT_POPUP_OPACITY: i32 = 55;
@@ -90,6 +94,11 @@ pub struct OverlayConfig {
     pub antigravity_data_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_cli_data_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_data_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_data_dir: Option<String>,
+    pub dashboard_provider: String,
     pub dashboard_zoom: f64,
     pub popup_blur_mode: String,
     pub popup_opacity: i32,
@@ -135,6 +144,9 @@ impl Default for OverlayConfig {
             switch_platform: ANTIGRAVITY_IDE_PLATFORM.to_string(),
             antigravity_data_dir: None,
             antigravity_cli_data_dir: None,
+            codex_data_dir: None,
+            claude_data_dir: None,
+            dashboard_provider: DASHBOARD_PROVIDER_ALL.to_string(),
             dashboard_zoom: 1.0,
             popup_blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
             popup_opacity: DEFAULT_POPUP_OPACITY,
@@ -212,6 +224,19 @@ impl OverlayConfig {
             POPUP_BLUR_OFF.to_string()
         } else {
             POPUP_BLUR_ACRYLIC.to_string()
+        }
+    }
+
+    pub fn normalize_dashboard_provider(value: Option<&str>) -> String {
+        let trimmed = value.map(str::trim).unwrap_or("");
+        if trimmed.eq_ignore_ascii_case(DASHBOARD_PROVIDER_ANTIGRAVITY) {
+            DASHBOARD_PROVIDER_ANTIGRAVITY.to_string()
+        } else if trimmed.eq_ignore_ascii_case(DASHBOARD_PROVIDER_CODEX) {
+            DASHBOARD_PROVIDER_CODEX.to_string()
+        } else if trimmed.eq_ignore_ascii_case(DASHBOARD_PROVIDER_CLAUDE) {
+            DASHBOARD_PROVIDER_CLAUDE.to_string()
+        } else {
+            DASHBOARD_PROVIDER_ALL.to_string()
         }
     }
 
@@ -308,6 +333,10 @@ impl OverlayConfig {
         self.cockpit_data_dir = normalize_opt_string(self.cockpit_data_dir.take());
         self.antigravity_data_dir = normalize_opt_string(self.antigravity_data_dir.take());
         self.antigravity_cli_data_dir = normalize_opt_string(self.antigravity_cli_data_dir.take());
+        self.codex_data_dir = normalize_opt_string(self.codex_data_dir.take());
+        self.claude_data_dir = normalize_opt_string(self.claude_data_dir.take());
+        self.dashboard_provider =
+            Self::normalize_dashboard_provider(Some(&self.dashboard_provider));
         self.codex_poll_interval_seconds = self.codex_poll_interval_seconds.clamp(
             MIN_CODEX_POLL_INTERVAL_SECONDS,
             MAX_CODEX_POLL_INTERVAL_SECONDS,
@@ -790,6 +819,9 @@ mod tests {
             "claudePollIntervalSeconds": 99999,
             "codexCliPath": "  C:\\bin\\codex.exe  ",
             "claudeCliPath": "   ",
+            "codexDataDir": "  D:\\data\\codex  ",
+            "claudeDataDir": "   ",
+            "dashboardProvider": "  CODEX  ",
         }"#;
         fs::write(&path, jsonc).unwrap();
 
@@ -821,6 +853,14 @@ mod tests {
         assert_eq!(cfg.claude_poll_interval_seconds, MAX_CLAUDE_POLL_INTERVAL_SECONDS);
         assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
         assert_eq!(cfg.claude_cli_path, None);
+        assert_eq!(cfg.codex_data_dir.as_deref(), Some(r"D:\data\codex"));
+        assert_eq!(cfg.claude_data_dir, None);
+        assert_eq!(cfg.dashboard_provider, DASHBOARD_PROVIDER_CODEX);
+
+        assert_eq!(
+            OverlayConfig::normalize_dashboard_provider(Some("invalid")),
+            DASHBOARD_PROVIDER_ALL
+        );
 
         cfg.reset_widget_appearance();
         assert!(cfg.widget_pinned);
@@ -834,6 +874,7 @@ mod tests {
         assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
 
         let def_cfg = OverlayConfig::default();
+        assert_eq!(def_cfg.dashboard_provider, DASHBOARD_PROVIDER_ALL);
         assert!(def_cfg.antigravity_enabled);
         assert!(def_cfg.codex_enabled);
         assert!(def_cfg.claude_enabled);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -23,6 +24,8 @@ namespace CockpitOverlay.UI;
 public partial class TokenUsageWindow : Window
 {
     private const int TablePageSize = 12;
+    private const double MinStackedStrokeHeightPx = 2.5;
+    private const double MinHoverRingSeparationPx = 5.0;
 
     private static readonly SolidColorBrush GoodBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
     private static readonly SolidColorBrush WarnBrush = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
@@ -63,7 +66,28 @@ public partial class TokenUsageWindow : Window
     private static readonly SolidColorBrush SubagentDotBrush = Freeze(Color.FromRgb(0xA7, 0x8B, 0xFA));
     private static readonly SolidColorBrush SwarmDotBrush = Freeze(Color.FromRgb(0x34, 0xD3, 0x99));
 
-    // Heatmap intensity brushes (0..4) — calm minimal palette
+    // Provider brand accent colors & badge palettes
+    private static readonly Color ProviderAgColor = Color.FromRgb(0x6E, 0x8B, 0xFF);
+    private static readonly Color ProviderCxColor = Color.FromRgb(0x34, 0xD3, 0x99);
+    private static readonly Color ProviderClColor = Color.FromRgb(0xE0, 0x8B, 0x5A);
+
+    private static readonly SolidColorBrush ProviderAgBrush = Freeze(ProviderAgColor);
+    private static readonly SolidColorBrush ProviderCxBrush = Freeze(ProviderCxColor);
+    private static readonly SolidColorBrush ProviderClBrush = Freeze(ProviderClColor);
+
+    private static readonly SolidColorBrush ProviderAgBadgeBg = Freeze(Color.FromArgb(0x2E, 0x6E, 0x8B, 0xFF));
+    private static readonly SolidColorBrush ProviderAgBadgeBorder = Freeze(Color.FromArgb(0x59, 0x6E, 0x8B, 0xFF));
+    private static readonly SolidColorBrush ProviderAgBadgeFg = Freeze(Color.FromRgb(0x9B, 0xB0, 0xFF));
+
+    private static readonly SolidColorBrush ProviderCxBadgeBg = Freeze(Color.FromArgb(0x2B, 0x34, 0xD3, 0x99));
+    private static readonly SolidColorBrush ProviderCxBadgeBorder = Freeze(Color.FromArgb(0x59, 0x34, 0xD3, 0x99));
+    private static readonly SolidColorBrush ProviderCxBadgeFg = Freeze(Color.FromRgb(0x6E, 0xE7, 0xB7));
+
+    private static readonly SolidColorBrush ProviderClBadgeBg = Freeze(Color.FromArgb(0x2E, 0xE0, 0x8B, 0x5A));
+    private static readonly SolidColorBrush ProviderClBadgeBorder = Freeze(Color.FromArgb(0x59, 0xE0, 0x8B, 0x5A));
+    private static readonly SolidColorBrush ProviderClBadgeFg = Freeze(Color.FromRgb(0xF5, 0xAA, 0x80));
+
+    // Heatmap intensity brushes (0..4) — calm minimal palettes per provider
     private static readonly SolidColorBrush[] HeatmapFillBrushes =
     {
         Freeze(Color.FromRgb(0x1A, 0x21, 0x30)),
@@ -71,6 +95,24 @@ public partial class TokenUsageWindow : Window
         Freeze(Color.FromRgb(0x31, 0x5B, 0xA8)),
         Freeze(Color.FromRgb(0x4D, 0x7E, 0xE3)),
         Freeze(Color.FromRgb(0x6E, 0x8B, 0xFF)),
+    };
+
+    private static readonly SolidColorBrush[] HeatmapCodexBrushes =
+    {
+        Freeze(Color.FromRgb(0x1A, 0x21, 0x30)),
+        Freeze(Color.FromRgb(0x16, 0x45, 0x38)),
+        Freeze(Color.FromRgb(0x1F, 0x6B, 0x54)),
+        Freeze(Color.FromRgb(0x27, 0x9B, 0x74)),
+        Freeze(Color.FromRgb(0x34, 0xD3, 0x99)),
+    };
+
+    private static readonly SolidColorBrush[] HeatmapClaudeBrushes =
+    {
+        Freeze(Color.FromRgb(0x1A, 0x21, 0x30)),
+        Freeze(Color.FromRgb(0x4D, 0x2C, 0x1D)),
+        Freeze(Color.FromRgb(0x7A, 0x44, 0x2C)),
+        Freeze(Color.FromRgb(0xB3, 0x64, 0x40)),
+        Freeze(Color.FromRgb(0xE0, 0x8B, 0x5A)),
     };
 
     private static readonly SolidColorBrush SelectedHeatmapStroke = Freeze(Color.FromRgb(0xFB, 0xBF, 0x24));
@@ -95,16 +137,30 @@ public partial class TokenUsageWindow : Window
     private double currentZoom = 1.0;
 
     public event Action<double>? ZoomChanged;
+    public event Action<TokenProviderKind?>? ProviderChanged;
 
     private bool isUiReady;
+    private bool suppressProviderEvents;
     private TokenProviderKind? selectedProvider = TokenProviderKind.Antigravity;
     private TokenScanReport? currentScan;
     private TokenDashboardSnapshot? currentSnapshot;
 
+    internal enum ChartDisplayMode
+    {
+        Line = 0,
+        TokenStack = 1,
+        ProviderStack = 2,
+    }
+
     private int? selectedPeriodDays = 30;
     private ChartGranularity selectedGranularity = ChartGranularity.ByDay;
     private ChartMetricKind selectedChartMetric = ChartMetricKind.TotalTokens;
-    private bool isStackedChartMode;
+    private ChartDisplayMode chartMode = ChartDisplayMode.Line;
+    private ChartDisplayMode preferredAllChartMode = ChartDisplayMode.ProviderStack;
+    private ChartDisplayMode preferredSingleChartMode = ChartDisplayMode.Line;
+    private bool mixShowProvidersInAll = true;
+    private bool rightBreakdownShowProvidersInAll = true;
+    private bool suppressModeEvents;
     private bool isHeatmapHalfYear = true;
     private DateTime? selectedSpecificDay;
     private string? expandedSessionId;
@@ -154,12 +210,34 @@ public partial class TokenUsageWindow : Window
 
     // Cached geometry for chart & heatmap hit-testing
     private readonly List<Point> chartPixelPoints = new();
+    private readonly List<(TokenProviderKind Provider, List<Point> CumulativePoints, List<double> SliceValues)> stackedAreaLayers = new();
     private readonly List<(Rect Bounds, HeatmapDayCell Cell)> heatmapHitRects = new();
 
     internal TokenProviderKind? SelectedProvider => selectedProvider;
     internal string ActiveDetailTab => activeDetailTab;
     internal bool IsFilterBarOpen => isFilterDrawerOpen;
     internal bool IsHeatmapHalfYear => isHeatmapHalfYear;
+    internal ChartDisplayMode ActiveChartMode => chartMode;
+    internal bool IsProviderStackOptionVisible => ProviderStackModeRadio.Visibility == Visibility.Visible;
+    internal bool IsMixProvidersMode => IsAllMultiProviderMode() && mixShowProvidersInAll;
+    internal bool IsRightBreakdownProvidersMode => IsAllMultiProviderMode() && rightBreakdownShowProvidersInAll;
+    internal int VisibleProvidersBreakdownRowCount => ProvidersBreakdownItemsControl.Items.Count;
+    internal bool IsLineStackedAreaActive
+    {
+        get
+        {
+            if (currentSnapshot is null)
+                return false;
+            var effectiveMode = GetEffectiveChartMode();
+            var activeMetric = effectiveMode == ChartDisplayMode.TokenStack ? ChartMetricKind.TotalTokens : selectedChartMetric;
+            return ShouldUseProviderStackedArea(effectiveMode, activeMetric);
+        }
+    }
+    internal bool IsProviderLegendVisible => ProviderStackLegendPanel.Visibility == Visibility.Visible;
+    internal bool AreTablePagersCentered =>
+        SessionsPagerControls.HorizontalAlignment == HorizontalAlignment.Center &&
+        ModelsPagerControls.HorizontalAlignment == HorizontalAlignment.Center &&
+        WorkspacesPagerControls.HorizontalAlignment == HorizontalAlignment.Center;
     internal void SetSearchQuery(string query) => SearchBox.Text = query;
     internal int VisibleModelsRowCount => ModelsItemsControl.Items.Count;
     internal int VisibleWorkspacesRowCount => WorkspacesItemsControl.Items.Count;
@@ -218,7 +296,30 @@ public partial class TokenUsageWindow : Window
         Brush CacheHitForeground,
         string Cost,
         double SharePercentValue,
-        string ShareText);
+        string ShareText,
+        Brush SingleBarBrush,
+        Visibility SingleShareBarVisibility,
+        Visibility StackedShareBarVisibility,
+        GridLength Seg1Width,
+        Brush Seg1Brush,
+        GridLength SegGap1Width,
+        GridLength Seg2Width,
+        Brush Seg2Brush,
+        GridLength SegGap2Width,
+        GridLength Seg3Width,
+        Brush Seg3Brush,
+        GridLength EmptyTrackWidth,
+        object? ProviderBreakdownTooltip);
+
+    public sealed record ProviderBreakdownRowVM(
+        TokenProviderKind Provider,
+        Brush DotBrush,
+        string Label,
+        double SharePercentValue,
+        string Total,
+        string Cost,
+        string ShareText,
+        string RowTooltip);
 
     public sealed record SurfaceRowVM(
         SessionSurfaceKind RawSurface,
@@ -279,6 +380,12 @@ public partial class TokenUsageWindow : Window
         Brush RowBackground,
         Brush RowAccentBrush,
         Geometry ChevronPath,
+        Visibility ProviderBadgeVisibility,
+        string ProviderBadgeText,
+        Brush ProviderBadgeBg,
+        Brush ProviderBadgeBorder,
+        Brush ProviderBadgeFg,
+        string? ProviderBadgeTooltip,
         string Title,
         string Subtitle,
         Visibility ChildBadgeVisibility,
@@ -310,24 +417,50 @@ public partial class TokenUsageWindow : Window
         TokenUsageScanner scanner,
         Func<string?> getCustomIdeDir,
         Func<string?> getCustomCliDir,
-        double initialZoom = 1.0)
+        double initialZoom = 1.0,
+        string? initialProviderId = null,
+        CodexTokenUsageScanner? codexScanner = null,
+        Func<string?>? getCustomCodexDir = null,
+        ClaudeTokenUsageScanner? claudeScanner = null,
+        Func<string?>? getCustomClaudeDir = null)
         : this(
-            TokenUsageProviderCatalog.CreateDefaultProviders(scanner, getCustomIdeDir, getCustomCliDir),
-            initialZoom)
+            TokenUsageProviderCatalog.CreateDefaultProviders(
+                scanner,
+                getCustomIdeDir,
+                getCustomCliDir,
+                codexScanner,
+                getCustomCodexDir,
+                claudeScanner,
+                getCustomClaudeDir),
+            initialZoom,
+            initialProviderId)
     {
     }
 
     public TokenUsageWindow(
         IReadOnlyList<ITokenUsageProvider> providers,
-        double initialZoom = 1.0)
+        double initialZoom = 1.0,
+        string? initialProviderId = null)
     {
         if (providers is null || providers.Count == 0)
             throw new ArgumentException("At least one token usage provider is required.", nameof(providers));
 
         this.providers = providers;
-        selectedProvider = TokenUsageProviderCatalog.CountImplemented(providers) >= 2
-            ? null
-            : providers[0].Descriptor.Kind;
+        bool includeAllTab = TokenUsageProviderCatalog.CountImplemented(providers) >= 2;
+        if (!string.IsNullOrWhiteSpace(initialProviderId))
+        {
+            var parsed = OverlayConfig.ParseDashboardProvider(initialProviderId);
+            if (parsed.HasValue && providers.Any(p => p.Descriptor.Kind == parsed.Value))
+                selectedProvider = parsed.Value;
+            else
+                selectedProvider = includeAllTab ? null : providers[0].Descriptor.Kind;
+        }
+        else
+        {
+            selectedProvider = includeAllTab
+                ? null
+                : providers[0].Descriptor.Kind;
+        }
 
         var initialFilter = new TokenDashboardFilter
         {
@@ -352,8 +485,17 @@ public partial class TokenUsageWindow : Window
         SetInitialLoadingState(true);
 
         ApplyZoom(initialZoom, notify: false);
-        InitProviderTabs();
+        suppressProviderEvents = true;
+        try
+        {
+            InitProviderTabs();
+        }
+        finally
+        {
+            suppressProviderEvents = false;
+        }
         InitStaticControls();
+        SyncProviderDependentModeControls();
         ApplyDetailTabVisibility();
         UpdateProviderViewState();
         Closed += (_, _) =>
@@ -698,9 +840,10 @@ public partial class TokenUsageWindow : Window
                     accent = ParseColorOrDefault(desc.AccentHex, accent);
                 }
 
-                byte bgAlpha = rb.Tag is TokenProviderKind.Codex ? (byte)0x29 : (byte)0x2E;
+                const byte bgAlpha = 0x26;
+                const byte borderAlpha = 0x45;
                 rb.Background = Freeze(Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
-                rb.BorderBrush = Freeze(Color.FromArgb(0x73, accent.R, accent.G, accent.B));
+                rb.BorderBrush = Freeze(Color.FromArgb(borderAlpha, accent.R, accent.G, accent.B));
             }
             else
             {
@@ -721,7 +864,7 @@ public partial class TokenUsageWindow : Window
         {
             new ComboChoice<SessionSurfaceKind?>(null, "Все источники"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.VsCode, "VS Code / IDE"),
-            new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Cli, "CLI (agy)"),
+            new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Cli, "CLI"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.T3, "T3 Code"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Subagent, "Субагенты"),
             new ComboChoice<SessionSurfaceKind?>(SessionSurfaceKind.Swarm, "Рой (Swarm)"),
@@ -756,25 +899,156 @@ public partial class TokenUsageWindow : Window
         if (selectedProvider == kind)
             return;
 
-        selectedProvider = kind;
-        foreach (var child in ProviderTabsPanel.Children)
+        suppressProviderEvents = true;
+        try
         {
-            if (child is RadioButton rb)
+            foreach (var child in ProviderTabsPanel.Children)
             {
-                bool match = kind is null
-                    ? rb.Tag is string s && s == "ALL"
-                    : rb.Tag is TokenProviderKind pk && pk == kind.Value;
-                if (match)
+                if (child is RadioButton rb)
                 {
-                    rb.IsChecked = true;
-                    break;
+                    bool match = kind is null
+                        ? rb.Tag is string s && s == "ALL"
+                        : rb.Tag is TokenProviderKind pk && pk == kind.Value;
+                    if (match)
+                    {
+                        rb.IsChecked = true;
+                        break;
+                    }
                 }
             }
         }
+        finally
+        {
+            suppressProviderEvents = false;
+        }
+
+        ApplySelectedProviderChange(kind, notify: true);
+    }
+
+    private void ApplySelectedProviderChange(TokenProviderKind? next, bool notify)
+    {
+        selectedProvider = next;
         ApplyProviderTabVisuals();
+        SyncProviderDependentModeControls();
         UpdateProviderViewState();
         if (IsActiveProviderAvailable() && currentScan is not null)
             RebuildDashboard(resetPages: true);
+        else if (currentScan is not null)
+            UpdateStoreStatusText(currentScan);
+
+        if (notify)
+            ProviderChanged?.Invoke(selectedProvider);
+    }
+
+    private bool HasMultipleReadyProviders() =>
+        TokenUsageProviderCatalog.CountImplemented(providers) >= 2;
+
+    private bool IsAllMultiProviderMode() =>
+        selectedProvider is null && HasMultipleReadyProviders();
+
+    private void SyncProviderDependentModeControls()
+    {
+        bool isAllMulti = IsAllMultiProviderMode();
+        suppressModeEvents = true;
+        try
+        {
+            // Trend chart mode radios: keep Линия + Стек always, expose Провайдеры in «Все» mode
+            ProviderStackModeRadio.Visibility = isAllMulti ? Visibility.Visible : Visibility.Collapsed;
+            var targetMode = isAllMulti ? preferredAllChartMode : preferredSingleChartMode;
+            if (!isAllMulti && targetMode == ChartDisplayMode.ProviderStack)
+                targetMode = ChartDisplayMode.Line;
+            if (targetMode == ChartDisplayMode.ProviderStack && !IsSummableChartMetric(selectedChartMetric))
+            {
+                selectedChartMetric = ChartMetricKind.TotalTokens;
+                suppressFilterEvents = true;
+                MetricCombo.SelectedIndex = 0;
+                suppressFilterEvents = false;
+            }
+
+            chartMode = targetMode;
+            LineModeRadio.IsChecked = targetMode == ChartDisplayMode.Line;
+            StackModeRadio.IsChecked = targetMode == ChartDisplayMode.TokenStack;
+            ProviderStackModeRadio.IsChecked = targetMode == ChartDisplayMode.ProviderStack;
+
+            // Row 1b Mix bar toggle
+            MixModeToggleBorder.Visibility = isAllMulti ? Visibility.Visible : Visibility.Collapsed;
+            MixModeProvidersRadio.IsChecked = mixShowProvidersInAll;
+            MixModeTypesRadio.IsChecked = !mixShowProvidersInAll;
+
+            // Heatmap top-right legend
+            HeatmapAllLegendPanel.Visibility = isAllMulti ? Visibility.Visible : Visibility.Collapsed;
+            HeatmapSingleLegendPanel.Visibility = isAllMulti ? Visibility.Collapsed : Visibility.Visible;
+            if (!isAllMulti)
+            {
+                var palette = GetHeatmapPalette(selectedProvider ?? TokenProviderKind.Antigravity);
+                HeatmapLegendSq0.Background = palette[0];
+                HeatmapLegendSq1.Background = palette[1];
+                HeatmapLegendSq2.Background = palette[2];
+                HeatmapLegendSq3.Background = palette[3];
+                HeatmapLegendSq4.Background = palette[4];
+            }
+
+            // Right breakdown card (Провайдеры | Источники)
+            RightBreakdownToggleBorder.Visibility = isAllMulti ? Visibility.Visible : Visibility.Collapsed;
+            SurfacesCardTitleText.Visibility = isAllMulti ? Visibility.Collapsed : Visibility.Visible;
+            RightBreakdownProvidersRadio.IsChecked = rightBreakdownShowProvidersInAll;
+            RightBreakdownSurfacesRadio.IsChecked = !rightBreakdownShowProvidersInAll;
+            SurfacesCardHintText.Text = isAllMulti && rightBreakdownShowProvidersInAll
+                ? "Клик — вкладка"
+                : "Клик — фильтр";
+
+            if (!isInitialLoading)
+            {
+                bool showProviders = isAllMulti && rightBreakdownShowProvidersInAll;
+                ProvidersBreakdownItemsControl.Visibility = showProviders ? Visibility.Visible : Visibility.Collapsed;
+                SurfacesItemsControl.Visibility = showProviders ? Visibility.Collapsed : Visibility.Visible;
+            }
+        }
+        finally
+        {
+            suppressModeEvents = false;
+        }
+    }
+
+    internal void SetChartDisplayMode(ChartDisplayMode mode)
+    {
+        if (mode == ChartDisplayMode.ProviderStack && !IsAllMultiProviderMode())
+            return;
+
+        switch (mode)
+        {
+            case ChartDisplayMode.Line:
+                LineModeRadio.IsChecked = true;
+                break;
+            case ChartDisplayMode.TokenStack:
+                StackModeRadio.IsChecked = true;
+                break;
+            case ChartDisplayMode.ProviderStack:
+                ProviderStackModeRadio.IsChecked = true;
+                break;
+        }
+    }
+
+    internal void SetMixBarProviders(bool showProviders)
+    {
+        if (!IsAllMultiProviderMode())
+            return;
+
+        if (showProviders)
+            MixModeProvidersRadio.IsChecked = true;
+        else
+            MixModeTypesRadio.IsChecked = true;
+    }
+
+    internal void SetRightBreakdownProviders(bool showProviders)
+    {
+        if (!IsAllMultiProviderMode())
+            return;
+
+        if (showProviders)
+            RightBreakdownProvidersRadio.IsChecked = true;
+        else
+            RightBreakdownSurfacesRadio.IsChecked = true;
     }
 
     internal void SelectDetailTab(string tabTag)
@@ -883,15 +1157,14 @@ public partial class TokenUsageWindow : Window
 
     private void ProviderTabRadio_Checked(object sender, RoutedEventArgs e)
     {
-        if (!isUiReady || sender is not RadioButton rb)
+        if (!isUiReady || suppressProviderEvents || sender is not RadioButton rb)
             return;
 
-        selectedProvider = rb.Tag is TokenProviderKind pk ? pk : null;
+        TokenProviderKind? next = rb.Tag is TokenProviderKind pk ? pk : null;
+        if (selectedProvider == next)
+            return;
 
-        ApplyProviderTabVisuals();
-        UpdateProviderViewState();
-        if (IsActiveProviderAvailable() && currentScan is not null)
-            RebuildDashboard(resetPages: true);
+        ApplySelectedProviderChange(next, notify: true);
     }
 
     private void BackToAntigravityBtn_Click(object sender, RoutedEventArgs e) =>
@@ -918,11 +1191,25 @@ public partial class TokenUsageWindow : Window
 
         return Task.Run(() =>
         {
-            var dict = new Dictionary<TokenProviderKind, TokenScanReport>();
-            foreach (var p in readyProviders)
-                dict[p.Descriptor.Kind] = p.Scan(forceRescan);
+            var sw = Stopwatch.StartNew();
+            var concurrent = new ConcurrentDictionary<TokenProviderKind, TokenScanReport>();
+            if (readyProviders.Count == 1)
+            {
+                var p = readyProviders[0];
+                concurrent[p.Descriptor.Kind] = p.Scan(forceRescan);
+            }
+            else if (readyProviders.Count > 1)
+            {
+                Parallel.ForEach(readyProviders, p =>
+                {
+                    concurrent[p.Descriptor.Kind] = p.Scan(forceRescan);
+                });
+            }
 
-            var merged = MergeReports(dict);
+            var dict = new Dictionary<TokenProviderKind, TokenScanReport>(concurrent);
+            sw.Stop();
+
+            var merged = MergeReports(dict, sw.ElapsedMilliseconds);
             TokenDashboardSnapshot? prebuilt = null;
             if (IsProviderAvailable(providers, filter.Provider))
                 prebuilt = TokenUsageAggregator.Build(merged, filter);
@@ -992,7 +1279,9 @@ public partial class TokenUsageWindow : Window
         }
     }
 
-    private static TokenScanReport MergeReports(IReadOnlyDictionary<TokenProviderKind, TokenScanReport> reports)
+    private static TokenScanReport MergeReports(
+        IReadOnlyDictionary<TokenProviderKind, TokenScanReport> reports,
+        long? wallElapsedMs = null)
     {
         if (reports.TryGetValue(TokenProviderKind.Antigravity, out var agReport) && reports.Count == 1)
             return agReport;
@@ -1011,7 +1300,7 @@ public partial class TokenUsageWindow : Window
             DbFilesChecked: reports.Values.Sum(r => r.DbFilesChecked),
             CacheHits: reports.Values.Sum(r => r.CacheHits),
             CacheMisses: reports.Values.Sum(r => r.CacheMisses),
-            DurationMs: reports.Values.Sum(r => r.DurationMs),
+            DurationMs: wallElapsedMs ?? (reports.Count > 0 ? reports.Values.Max(r => r.DurationMs) : 0),
             SyncedAt: reports.Count > 0 ? reports.Values.Max(r => r.SyncedAt) : DateTimeOffset.Now,
             Sessions: allSessions,
             T3DataDirs: first?.T3DataDirs,
@@ -1090,7 +1379,7 @@ public partial class TokenUsageWindow : Window
             ? $"Динамика · {selectedSpecificDay.Value:dd.MM}"
             : "Динамика";
 
-        BindSurfacesTable(snap);
+        BindRightBreakdownCard(snap);
         UpdateDetailTabHeaders(snap);
 
         sessionsTabDirty = true;
@@ -1104,14 +1393,77 @@ public partial class TokenUsageWindow : Window
 
     private void UpdateStoreStatusText(TokenScanReport report)
     {
-        var storeParts = new List<string>(3);
-        if (report.IdeDirExists) storeParts.Add("IDE");
-        if (report.CliDirExists) storeParts.Add("CLI");
-        if (report.T3DirExists) storeParts.Add("T3");
-        bool anyOk = storeParts.Count > 0;
-        StoresStatusDot.Fill = anyOk ? GoodBrush : WarnBrush;
-        var storesLabel = anyOk ? string.Join("+", storeParts) : "Нет БД";
-        ScanStatsText.Text = $"{storesLabel} · {report.DbFilesChecked} БД · {report.DurationMs} мс";
+        if (selectedProvider == TokenProviderKind.Antigravity)
+        {
+            var ag = providerReports.TryGetValue(TokenProviderKind.Antigravity, out var agRep) ? agRep : report;
+            var storeParts = new List<string>(3);
+            if (ag.IdeDirExists) storeParts.Add("IDE");
+            if (ag.CliDirExists) storeParts.Add("CLI");
+            if (ag.T3DirExists) storeParts.Add("T3");
+            bool anyOk = storeParts.Count > 0;
+            StoresStatusDot.Fill = anyOk ? GoodBrush : WarnBrush;
+            var storesLabel = anyOk ? string.Join("+", storeParts) : "Нет БД";
+            ScanStatsText.Text = $"{storesLabel} · {ag.DbFilesChecked} БД · {ag.DurationMs} мс";
+            ScanSubStatsText.Text = $"Кэш: {ag.CacheHits}/{ag.DbFilesChecked} · {ag.SyncedAt.ToLocalTime():HH:mm:ss}";
+            return;
+        }
+
+        if (selectedProvider == TokenProviderKind.Codex)
+        {
+            if (providerReports.TryGetValue(TokenProviderKind.Codex, out var cx))
+            {
+                bool anyOk = cx.IdeDirExists || cx.CliDirExists || cx.DbFilesChecked > 0;
+                StoresStatusDot.Fill = anyOk ? GoodBrush : WarnBrush;
+                ScanStatsText.Text = anyOk
+                    ? $"Codex · {cx.DbFilesChecked} сесс. · {cx.DurationMs} мс"
+                    : "Codex не найден";
+                ScanSubStatsText.Text = $"Кэш: {cx.CacheHits}/{cx.DbFilesChecked} · {cx.SyncedAt.ToLocalTime():HH:mm:ss}";
+            }
+            else
+            {
+                StoresStatusDot.Fill = WarnBrush;
+                ScanStatsText.Text = "Codex · нет данных";
+                ScanSubStatsText.Text = "—";
+            }
+            return;
+        }
+
+        if (selectedProvider == TokenProviderKind.Claude)
+        {
+            if (providerReports.TryGetValue(TokenProviderKind.Claude, out var cl))
+            {
+                bool anyOk = cl.IdeDirExists || cl.DbFilesChecked > 0;
+                StoresStatusDot.Fill = anyOk ? GoodBrush : WarnBrush;
+                ScanStatsText.Text = anyOk
+                    ? $"Claude · {cl.DbFilesChecked} сесс. · {cl.DurationMs} мс"
+                    : "Claude не найден";
+                ScanSubStatsText.Text = $"Кэш: {cl.CacheHits}/{cl.DbFilesChecked} · {cl.SyncedAt.ToLocalTime():HH:mm:ss}";
+            }
+            else
+            {
+                StoresStatusDot.Fill = WarnBrush;
+                ScanStatsText.Text = "Claude · нет данных";
+                ScanSubStatsText.Text = "—";
+            }
+            return;
+        }
+
+        var foundProviders = new List<string>(3);
+        if (providerReports.TryGetValue(TokenProviderKind.Antigravity, out var agAll)
+            && (agAll.IdeDirExists || agAll.CliDirExists || agAll.T3DirExists))
+            foundProviders.Add("AG");
+        if (providerReports.TryGetValue(TokenProviderKind.Codex, out var cxAll)
+            && (cxAll.IdeDirExists || cxAll.CliDirExists || cxAll.DbFilesChecked > 0))
+            foundProviders.Add("Codex");
+        if (providerReports.TryGetValue(TokenProviderKind.Claude, out var clAll)
+            && (clAll.IdeDirExists || clAll.DbFilesChecked > 0))
+            foundProviders.Add("Claude");
+
+        bool anyFound = foundProviders.Count > 0;
+        StoresStatusDot.Fill = anyFound ? GoodBrush : WarnBrush;
+        ScanStatsText.Text = anyFound
+            ? $"{string.Join("+", foundProviders)} · {report.DbFilesChecked} ист. · {report.DurationMs} мс"
+            : "Нет данных";
         ScanSubStatsText.Text = $"Кэш: {report.CacheHits}/{report.DbFilesChecked} · {report.SyncedAt.ToLocalTime():HH:mm:ss}";
     }
 
@@ -1135,10 +1487,36 @@ public partial class TokenUsageWindow : Window
 
     private void BindKpiCards(TokenDashboardSnapshot snap)
     {
+        bool isAllMulti = IsAllMultiProviderMode();
+        var provsByTok = snap.Providers;
+        var provsByCost = provsByTok.Count > 1
+            ? provsByTok.OrderByDescending(p => p.CostUsd).ThenByDescending(p => p.TotalTokens).ToList()
+            : provsByTok;
+
         HeroTotalCompactText.Text = TokenPricing.FormatCompactTokens(snap.TotalTokens);
-        KpiTokensSubText.Text = snap.ActiveDaysCount > 0
-            ? $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сессий · ~{TokenPricing.FormatCompactTokens(snap.AvgTokensPerActiveDay)}/дн."
-            : $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сесс. · {TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ход.";
+        if (isAllMulti && provsByTok.Count > 1 && snap.TotalTokens > 0)
+        {
+            KpiTokensSubText.Text =
+                $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сесс. · {FormatCompactProviderShares(provsByTok, byCost: false)}";
+            PopulateProviderMicroBar(
+                KpiTokensProviderBarGrid,
+                provsByTok.Select(p => (p.Provider, (double)p.TotalTokens)).ToList(),
+                gapPx: 1.5,
+                minSegmentPx: 3.0);
+            KpiTokensProviderBar.Visibility = Visibility.Visible;
+            string? avgNote = snap.ActiveDaysCount > 0
+                ? $"~{TokenPricing.FormatCompactTokens(snap.AvgTokensPerActiveDay)}/акт. дн. · {TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ходов"
+                : $"{TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ходов";
+            KpiTokensCardBorder.ToolTip = BuildKpiProviderTooltip("Токены по провайдерам", provsByTok, byCost: false, avgNote);
+        }
+        else
+        {
+            KpiTokensSubText.Text = snap.ActiveDaysCount > 0
+                ? $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сессий · ~{TokenPricing.FormatCompactTokens(snap.AvgTokensPerActiveDay)}/дн."
+                : $"{TokenPricing.FormatGroupedInt(snap.MatchingSessionCount)} сесс. · {TokenPricing.FormatGroupedInt(snap.TotalTurnCount)} ход.";
+            KpiTokensProviderBar.Visibility = Visibility.Collapsed;
+            KpiTokensCardBorder.ToolTip = null;
+        }
 
         CardCacheHitValueText.Text = TokenPricing.FormatPercent(snap.CacheHitPercent);
         CardCacheHitValueText.Foreground = snap.CacheHitPercent >= 70.0
@@ -1152,24 +1530,61 @@ public partial class TokenUsageWindow : Window
             : snap.CacheWriteTokens > 0
                 ? $"R {TokenPricing.FormatCompactTokens(snap.CacheReadTokens)} · W {TokenPricing.FormatCompactTokens(snap.CacheWriteTokens)}"
                 : $"{TokenPricing.FormatCompactTokens(snap.CacheReadTokens)} из {TokenPricing.FormatCompactTokens(cachePromptDenom)} промпта";
+        KpiCacheCardBorder.ToolTip = isAllMulti && provsByTok.Count > 1 && cachePromptDenom > 0
+            ? BuildKpiCacheTooltip(provsByTok)
+            : null;
 
         bool hasGlobalSpeed = snap.AvgTokensPerSecond > 0;
         KpiSpeedValueText.Text = hasGlobalSpeed ? FormatSpeedCompact(snap.AvgTokensPerSecond) : "—";
         KpiSpeedValueText.Foreground = hasGlobalSpeed ? GetSpeedBrush(snap.AvgTokensPerSecond) : TextDimBrush;
-        KpiSpeedSubText.Text = hasGlobalSpeed
-            ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · E2E {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}"
-            : "нет данных тайминга";
+        var timedProviders = provsByTok.Where(p => p.HasSpeedData).ToList();
+        if (isAllMulti && hasGlobalSpeed && provsByTok.Count > 1 && timedProviders.Count == 1)
+        {
+            var onlyTimed = timedProviders[0];
+            KpiSpeedSubText.Text = $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · только {GetProviderShortCode(onlyTimed.Provider)}";
+            KpiSpeedProviderFill.Background = GetProviderAccentBrush(onlyTimed.Provider);
+            KpiSpeedProviderBar.Visibility = Visibility.Visible;
+            KpiSpeedCardBorder.ToolTip =
+                $"Тайминг генерации доступен только у {onlyTimed.DisplayName}\nE2E: {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)} · TTFT: {FormatTtftCompact(snap.AvgTtftSeconds)}";
+        }
+        else
+        {
+            KpiSpeedSubText.Text = hasGlobalSpeed
+                ? $"TTFT {FormatTtftCompact(snap.AvgTtftSeconds)} · E2E {FormatSpeedCompact(snap.AvgE2ETokensPerSecond)}"
+                : "нет данных тайминга";
+            KpiSpeedProviderBar.Visibility = Visibility.Collapsed;
+            KpiSpeedCardBorder.ToolTip = null;
+        }
 
         KpiCostText.Text = TokenPricing.FormatApproxUsd(snap.TotalCostUsd);
-        if (snap.CacheSavingsUsd >= 0.005)
+        if (isAllMulti && provsByCost.Count > 1 && snap.TotalCostUsd > 0)
+        {
+            KpiCacheSavingsText.Text = FormatCompactProviderShares(provsByCost, byCost: true);
+            KpiCacheSavingsText.Foreground = TextSubtleBrush;
+            PopulateProviderMicroBar(
+                KpiCostProviderBarGrid,
+                provsByCost.Select(p => (p.Provider, p.CostUsd)).ToList(),
+                gapPx: 1.5,
+                minSegmentPx: 3.0);
+            KpiCostProviderBar.Visibility = Visibility.Visible;
+            string? savingsNote = snap.CacheSavingsUsd >= 0.005
+                ? $"Экономия кэша: {TokenPricing.FormatApproxUsd(snap.CacheSavingsUsd)}"
+                : null;
+            KpiCostCardBorder.ToolTip = BuildKpiProviderTooltip("Эквивалент API по провайдерам", provsByCost, byCost: true, savingsNote);
+        }
+        else if (snap.CacheSavingsUsd >= 0.005)
         {
             KpiCacheSavingsText.Text = $"экономия кэша {TokenPricing.FormatApproxUsd(snap.CacheSavingsUsd)}";
             KpiCacheSavingsText.Foreground = GoodBrush;
+            KpiCostProviderBar.Visibility = Visibility.Collapsed;
+            KpiCostCardBorder.ToolTip = null;
         }
         else
         {
             KpiCacheSavingsText.Text = "по тарифам API";
             KpiCacheSavingsText.Foreground = TextDimBrush;
+            KpiCostProviderBar.Visibility = Visibility.Collapsed;
+            KpiCostCardBorder.ToolTip = null;
         }
     }
 
@@ -1204,22 +1619,116 @@ public partial class TokenUsageWindow : Window
             MixOutputCol.Width = new GridLength(0);
             MixGap3Col.Width = new GridLength(0);
             MixThinkCol.Width = new GridLength(0);
-            return;
+        }
+        else
+        {
+            MixCacheCol.MinWidth = totalCache > 0 ? 4.0 : 0.0;
+            MixInputCol.MinWidth = snap.InputTokens > 0 ? 4.0 : 0.0;
+            MixOutputCol.MinWidth = snap.OutputTokens > 0 ? 4.0 : 0.0;
+            MixThinkCol.MinWidth = snap.ThinkingTokens > 0 ? 4.0 : 0.0;
+
+            MixCacheCol.Width = new GridLength(Math.Max(0, totalCache), GridUnitType.Star);
+            MixInputCol.Width = new GridLength(Math.Max(0, snap.InputTokens), GridUnitType.Star);
+            MixOutputCol.Width = new GridLength(Math.Max(0, snap.OutputTokens), GridUnitType.Star);
+            MixThinkCol.Width = new GridLength(Math.Max(0, snap.ThinkingTokens), GridUnitType.Star);
+
+            MixGap1Col.Width = new GridLength(totalCache > 0 && (snap.InputTokens > 0 || snap.OutputTokens > 0 || snap.ThinkingTokens > 0) ? 2 : 0);
+            MixGap2Col.Width = new GridLength(snap.InputTokens > 0 && (snap.OutputTokens > 0 || snap.ThinkingTokens > 0) ? 2 : 0);
+            MixGap3Col.Width = new GridLength(snap.OutputTokens > 0 && snap.ThinkingTokens > 0 ? 2 : 0);
         }
 
-        MixCacheCol.MinWidth = totalCache > 0 ? 4.0 : 0.0;
-        MixInputCol.MinWidth = snap.InputTokens > 0 ? 4.0 : 0.0;
-        MixOutputCol.MinWidth = snap.OutputTokens > 0 ? 4.0 : 0.0;
-        MixThinkCol.MinWidth = snap.ThinkingTokens > 0 ? 4.0 : 0.0;
+        bool showProviders = IsAllMultiProviderMode() && mixShowProvidersInAll && snap.Providers.Count > 0;
+        if (showProviders)
+        {
+            PopulateProviderMicroBar(
+                MixProvidersBarGrid,
+                snap.Providers.Select(p => (p.Provider, (double)p.TotalTokens)).ToList(),
+                gapPx: 2.0,
+                minSegmentPx: 4.0);
 
-        MixCacheCol.Width = new GridLength(Math.Max(0, totalCache), GridUnitType.Star);
-        MixInputCol.Width = new GridLength(Math.Max(0, snap.InputTokens), GridUnitType.Star);
-        MixOutputCol.Width = new GridLength(Math.Max(0, snap.OutputTokens), GridUnitType.Star);
-        MixThinkCol.Width = new GridLength(Math.Max(0, snap.ThinkingTokens), GridUnitType.Star);
+            MixProvidersLegendPanel.Children.Clear();
+            var btnStyle = (Style)FindResource("MixLegendBtnStyle");
+            foreach (var p in snap.Providers)
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                row.Children.Add(new Ellipse
+                {
+                    Width = 7,
+                    Height = 7,
+                    Fill = GetProviderAccentBrush(p.Provider),
+                    Margin = new Thickness(0, 0, 7, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                row.Children.Add(new TextBlock
+                {
+                    Text = p.DisplayName,
+                    FontSize = 12,
+                    Foreground = TextSubtleBrush,
+                    Margin = new Thickness(0, 0, 7, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                var tokTxt = new TextBlock
+                {
+                    Text = TokenPricing.FormatCompactTokens(p.TotalTokens),
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = TextPrimaryBrush,
+                    Margin = new Thickness(0, 0, 5, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                tokTxt.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
+                row.Children.Add(tokTxt);
 
-        MixGap1Col.Width = new GridLength(totalCache > 0 && (snap.InputTokens > 0 || snap.OutputTokens > 0 || snap.ThinkingTokens > 0) ? 2 : 0);
-        MixGap2Col.Width = new GridLength(snap.InputTokens > 0 && (snap.OutputTokens > 0 || snap.ThinkingTokens > 0) ? 2 : 0);
-        MixGap3Col.Width = new GridLength(snap.OutputTokens > 0 && snap.ThinkingTokens > 0 ? 2 : 0);
+                var pctCostTxt = new TextBlock
+                {
+                    Text = $"{TokenPricing.FormatPercent(p.SharePercent)} · {TokenPricing.FormatApproxUsd(p.CostUsd)}",
+                    FontSize = 11.5,
+                    Foreground = TextDimBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                pctCostTxt.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
+                row.Children.Add(pctCostTxt);
+
+                var btn = new Button
+                {
+                    Style = btnStyle,
+                    Tag = p.Provider,
+                    Content = row,
+                    Margin = new Thickness(0, 0, 14, 0),
+                    ToolTip = $"Перейти на вкладку {p.DisplayName} ({TokenPricing.FormatGroupedInt(p.SessionCount)} сесс. · кэш {TokenPricing.FormatPercent(p.CacheHitPercent)})",
+                };
+                btn.Click += MixProviderLegendItem_Click;
+                MixProvidersLegendPanel.Children.Add(btn);
+            }
+
+            MixProvidersBarGrid.Visibility = Visibility.Visible;
+            MixProvidersLegendPanel.Visibility = Visibility.Visible;
+            MixBarRealGrid.Visibility = Visibility.Collapsed;
+            MixTypesLegendGrid.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            MixProvidersBarGrid.Visibility = Visibility.Collapsed;
+            MixProvidersLegendPanel.Visibility = Visibility.Collapsed;
+            MixBarRealGrid.Visibility = isInitialLoading ? Visibility.Hidden : Visibility.Visible;
+            MixTypesLegendGrid.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void MixBarMode_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || suppressModeEvents || MixModeProvidersRadio is null)
+            return;
+
+        mixShowProvidersInAll = MixModeProvidersRadio.IsChecked == true;
+        if (currentSnapshot is not null)
+            BindTokenCompositionBar(currentSnapshot);
+    }
+
+    private void MixProviderLegendItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: TokenProviderKind provider })
+            SelectProvider(provider);
     }
 
     private void RenderActiveFilterChips(TokenDashboardFilter f)
@@ -1253,7 +1762,7 @@ public partial class TokenUsageWindow : Window
 
         if (f.Surface.HasValue)
         {
-            AddChip($"Источник: {TokenUsageAggregator.GetSurfaceLabel(f.Surface.Value)}", () =>
+            AddChip($"Источник: {TokenUsageAggregator.GetSurfaceLabel(f.Surface.Value, selectedProvider)}", () =>
             {
                 suppressFilterEvents = true;
                 SurfaceCombo.SelectedIndex = 0;
@@ -1440,7 +1949,49 @@ public partial class TokenUsageWindow : Window
 
     #endregion
 
-    #region Surfaces Compact List (under Heatmap)
+    #region Providers / Surfaces Compact List (under Heatmap)
+
+    private void BindRightBreakdownCard(TokenDashboardSnapshot snap)
+    {
+        BindProvidersBreakdownTable(snap);
+        BindSurfacesTable(snap);
+
+        bool showProviders = IsAllMultiProviderMode() && rightBreakdownShowProvidersInAll;
+        SurfacesCardHintText.Text = showProviders ? "Клик — вкладка" : "Клик — фильтр";
+
+        if (!isInitialLoading)
+        {
+            ProvidersBreakdownItemsControl.Visibility = showProviders ? Visibility.Visible : Visibility.Collapsed;
+            SurfacesItemsControl.Visibility = showProviders ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        int activeRowCount = showProviders
+            ? ProvidersBreakdownItemsControl.Items.Count
+            : SurfacesItemsControl.Items.Count;
+        SurfacesEmptyText.Visibility = activeRowCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void BindProvidersBreakdownTable(TokenDashboardSnapshot snap)
+    {
+        ProvidersBreakdownItemsControl.ItemsSource = snap.Providers.Select(p =>
+        {
+            string tooltip =
+                $"{p.DisplayName}\n" +
+                $"Токены: {TokenPricing.FormatCompactTokens(p.TotalTokens)} ({TokenPricing.FormatPercent(p.SharePercent)})\n" +
+                $"Эквив. API: {TokenPricing.FormatApproxUsd(p.CostUsd)} ({TokenPricing.FormatPercent(p.CostSharePercent)})\n" +
+                $"Сессии: {TokenPricing.FormatGroupedInt(p.SessionCount)} · Ходы: {TokenPricing.FormatGroupedInt(p.TurnCount)} · Кэш-хит: {TokenPricing.FormatPercent(p.CacheHitPercent)}";
+
+            return new ProviderBreakdownRowVM(
+                Provider: p.Provider,
+                DotBrush: GetProviderAccentBrush(p.Provider),
+                Label: p.DisplayName,
+                SharePercentValue: Math.Clamp(p.SharePercent, 0.0, 100.0),
+                Total: TokenPricing.FormatCompactTokens(p.TotalTokens),
+                Cost: TokenPricing.FormatApproxUsd(p.CostUsd),
+                ShareText: TokenPricing.FormatPercent(p.SharePercent),
+                RowTooltip: tooltip);
+        }).ToList();
+    }
 
     private void BindSurfacesTable(TokenDashboardSnapshot snap)
     {
@@ -1465,8 +2016,22 @@ public partial class TokenUsageWindow : Window
                 Total: TokenPricing.FormatCompactTokens(s.TotalTokens),
                 ShareText: TokenPricing.FormatPercent(s.SharePercent));
         }).ToList();
+    }
 
-        SurfacesEmptyText.Visibility = visibleRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    private void RightBreakdownMode_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || suppressModeEvents || RightBreakdownProvidersRadio is null)
+            return;
+
+        rightBreakdownShowProvidersInAll = RightBreakdownProvidersRadio.IsChecked == true;
+        if (currentSnapshot is not null)
+            BindRightBreakdownCard(currentSnapshot);
+    }
+
+    private void ProviderBreakdownRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: TokenProviderKind provider })
+            SelectProvider(provider);
     }
 
     private void SurfaceRow_Click(object sender, RoutedEventArgs e)
@@ -1693,6 +2258,10 @@ public partial class TokenUsageWindow : Window
             WorkspacesNextBtn);
 
         var activeWs = snap.AppliedFilter.WorkspaceKey;
+        bool showStacked = IsAllMultiProviderMode();
+        long maxWsTokens = snap.Workspaces.Count > 0 ? snap.Workspaces.Max(x => x.TotalTokens) : 0;
+        var singleBarBrush = GetProviderAccentBrush(selectedProvider ?? TokenProviderKind.Antigravity);
+
         WorkspacesItemsControl.ItemsSource = pageSlice.Select(w =>
         {
             bool isSelected = string.Equals(activeWs, w.Key, StringComparison.OrdinalIgnoreCase);
@@ -1701,6 +2270,49 @@ public partial class TokenUsageWindow : Window
             string fullPathDisplay = string.IsNullOrWhiteSpace(rawPath) ? "—" : rawPath;
             bool folderExists = CachedDirectoryExists(rawPath);
             bool hasCacheDenom = (w.InputTokens + w.CacheTokens) > 0;
+
+            var slices = showStacked
+                ? TokenUsageAggregator.OrderProviderSlicesDescending(w.Providers, ChartMetricKind.TotalTokens)
+                : Array.Empty<ProviderMetricSlice>();
+            bool useStacked = showStacked && maxWsTokens > 0 && w.TotalTokens > 0 && slices.Count > 0;
+
+            GridLength seg1W = new GridLength(0);
+            Brush seg1B = TransparentRowBrush;
+            GridLength gap1W = new GridLength(0);
+            GridLength seg2W = new GridLength(0);
+            Brush seg2B = TransparentRowBrush;
+            GridLength gap2W = new GridLength(0);
+            GridLength seg3W = new GridLength(0);
+            Brush seg3B = TransparentRowBrush;
+            GridLength emptyW = new GridLength(1, GridUnitType.Star);
+            object? breakdownTooltip = null;
+
+            if (useStacked)
+            {
+                double totalRatio = Math.Clamp(w.TotalTokens / (double)maxWsTokens, 0.04, 1.0);
+                double sumSliceTok = Math.Max(1.0, slices.Take(3).Sum(s => (double)s.TotalTokens));
+
+                if (slices.Count >= 1 && slices[0].TotalTokens > 0)
+                {
+                    seg1W = new GridLength(totalRatio * (slices[0].TotalTokens / sumSliceTok), GridUnitType.Star);
+                    seg1B = GetProviderAccentBrush(slices[0].Provider);
+                }
+                if (slices.Count >= 2 && slices[1].TotalTokens > 0)
+                {
+                    gap1W = new GridLength(1.0);
+                    seg2W = new GridLength(totalRatio * (slices[1].TotalTokens / sumSliceTok), GridUnitType.Star);
+                    seg2B = GetProviderAccentBrush(slices[1].Provider);
+                }
+                if (slices.Count >= 3 && slices[2].TotalTokens > 0)
+                {
+                    gap2W = new GridLength(1.0);
+                    seg3W = new GridLength(totalRatio * (slices[2].TotalTokens / sumSliceTok), GridUnitType.Star);
+                    seg3B = GetProviderAccentBrush(slices[2].Provider);
+                }
+                double emptyRatio = Math.Max(0.0, 1.0 - totalRatio);
+                emptyW = emptyRatio > 0.001 ? new GridLength(emptyRatio, GridUnitType.Star) : new GridLength(0);
+                breakdownTooltip = BuildWorkspaceProviderTooltip(displayName, w.TotalTokens, w.CostUsd, slices);
+            }
 
             return new WorkspaceRowVM(
                 RawKey: w.Key,
@@ -1724,7 +2336,20 @@ public partial class TokenUsageWindow : Window
                             : TextSubtleBrush,
                 Cost: TokenPricing.FormatApproxUsd(w.CostUsd),
                 SharePercentValue: Math.Clamp(w.SharePercent, 0.0, 100.0),
-                ShareText: TokenPricing.FormatPercent(w.SharePercent));
+                ShareText: TokenPricing.FormatPercent(w.SharePercent),
+                SingleBarBrush: singleBarBrush,
+                SingleShareBarVisibility: useStacked ? Visibility.Collapsed : Visibility.Visible,
+                StackedShareBarVisibility: useStacked ? Visibility.Visible : Visibility.Collapsed,
+                Seg1Width: seg1W,
+                Seg1Brush: seg1B,
+                SegGap1Width: gap1W,
+                Seg2Width: seg2W,
+                Seg2Brush: seg2B,
+                SegGap2Width: gap2W,
+                Seg3Width: seg3W,
+                Seg3Brush: seg3B,
+                EmptyTrackWidth: emptyW,
+                ProviderBreakdownTooltip: breakdownTooltip);
         }).ToList();
     }
 
@@ -1853,6 +2478,8 @@ public partial class TokenUsageWindow : Window
                     metaParts.Add($"Стриминг: {FormatSpeedCompact(s.TokensPerSecond)} (E2E {FormatSpeedCompact(s.E2ETokensPerSecond)})");
                     metaParts.Add($"TTFT: {FormatTtftCompact(s.AvgTtftSeconds)}");
                 }
+                if (selectedProvider is null)
+                    metaParts.Add($"Провайдер: {TokenUsageProviderCatalog.GetDescriptor(s.Provider).DisplayName}");
                 if (s.CreatedAtMs > 0)
                     metaParts.Add($"Создана: {FormatUpdatedAt(s.CreatedAtMs)}");
                 if (!string.IsNullOrWhiteSpace(s.AgentName))
@@ -1934,11 +2561,22 @@ public partial class TokenUsageWindow : Window
                     ChildDetails: childVms);
             }
 
+            bool showProviderBadge = selectedProvider is null;
+            var (badgeBg, badgeBorder, badgeFg, badgeText) = GetProviderBadgeStyle(s.Provider);
+
             return new SessionRowVM(
                 ConversationId: s.ConversationId,
                 RowBackground: isExpanded ? SelectedRowBrush : TransparentRowBrush,
                 RowAccentBrush: isExpanded ? RowAccentActiveBrush : TransparentRowBrush,
                 ChevronPath: isExpanded ? ChevronDownGeom : ChevronRightGeom,
+                ProviderBadgeVisibility: showProviderBadge ? Visibility.Visible : Visibility.Collapsed,
+                ProviderBadgeText: badgeText,
+                ProviderBadgeBg: badgeBg,
+                ProviderBadgeBorder: badgeBorder,
+                ProviderBadgeFg: badgeFg,
+                ProviderBadgeTooltip: showProviderBadge
+                    ? TokenUsageProviderCatalog.GetDescriptor(s.Provider).DisplayName
+                    : null,
                 Title: s.Title,
                 Subtitle: $"{wsDisplay} · #{s.ShortId}",
                 ChildBadgeVisibility: hasChildren ? Visibility.Visible : Visibility.Collapsed,
@@ -2042,27 +2680,63 @@ public partial class TokenUsageWindow : Window
 
     #endregion
 
-    #region Trend Chart (Line + Stacked Bars)
+    #region Trend Chart (Line + Token Stack + Provider Stack)
+
+    private static bool IsSummableChartMetric(ChartMetricKind metric) =>
+        metric is not (ChartMetricKind.TokensPerSecond or ChartMetricKind.AvgTtftSeconds);
+
+    private bool ShouldUseProviderStackedArea(ChartDisplayMode effectiveMode, ChartMetricKind activeMetric) =>
+        effectiveMode == ChartDisplayMode.Line &&
+        IsAllMultiProviderMode() &&
+        IsSummableChartMetric(activeMetric) &&
+        currentSnapshot is not null &&
+        currentSnapshot.Providers.Count > 0;
+
+    private ChartDisplayMode GetEffectiveChartMode()
+    {
+        if (chartMode == ChartDisplayMode.ProviderStack)
+        {
+            if (!IsAllMultiProviderMode() || !IsSummableChartMetric(selectedChartMetric))
+                return ChartDisplayMode.Line;
+        }
+        return chartMode;
+    }
+
+    private Color GetChartHeadlineColor(ChartMetricKind activeMetric)
+    {
+        if (selectedProvider.HasValue && activeMetric == ChartMetricKind.TotalTokens)
+            return GetProviderAccentColor(selectedProvider.Value);
+        return GetMetricColor(activeMetric);
+    }
 
     private void RenderChart()
     {
         TrendChartCanvas.Children.Clear();
         TrendOverlayCanvas.Children.Clear();
         chartPixelPoints.Clear();
+        stackedAreaLayers.Clear();
 
         if (currentSnapshot is null)
             return;
 
-        MetricCombo.Visibility = isStackedChartMode ? Visibility.Collapsed : Visibility.Visible;
-        StackLegendPanel.Visibility = isStackedChartMode ? Visibility.Visible : Visibility.Collapsed;
+        var effectiveMode = GetEffectiveChartMode();
+        var activeMetric = effectiveMode == ChartDisplayMode.TokenStack ? ChartMetricKind.TotalTokens : selectedChartMetric;
+        bool useStackedArea = ShouldUseProviderStackedArea(effectiveMode, activeMetric);
+        bool showProviderLegend = effectiveMode == ChartDisplayMode.ProviderStack || useStackedArea;
+
+        MetricCombo.Visibility = effectiveMode == ChartDisplayMode.TokenStack ? Visibility.Collapsed : Visibility.Visible;
+        StackLegendPanel.Visibility = effectiveMode == ChartDisplayMode.TokenStack ? Visibility.Visible : Visibility.Collapsed;
+        ProviderStackLegendPanel.Visibility = showProviderLegend ? Visibility.Visible : Visibility.Collapsed;
 
         var pts = currentSnapshot.ChartPoints;
-        var activeMetric = isStackedChartMode ? ChartMetricKind.TotalTokens : selectedChartMetric;
-        var strokeColor = GetMetricColor(activeMetric);
+        var strokeColor = GetChartHeadlineColor(activeMetric);
         var strokeBrush = Freeze(strokeColor);
 
         ChartHeadlineValueText.Foreground = strokeBrush;
         ChartHeadlineValueText.Text = FormatChartHeadline(currentSnapshot, activeMetric);
+
+        if (showProviderLegend)
+            PopulateProviderStackLegend(currentSnapshot, activeMetric);
 
         double w = TrendChartCanvas.ActualWidth;
         double h = TrendChartCanvas.ActualHeight;
@@ -2121,7 +2795,7 @@ public partial class TokenUsageWindow : Window
             TrendChartCanvas.Children.Add(yLbl);
         }
 
-        if (isStackedChartMode)
+        if (effectiveMode == ChartDisplayMode.TokenStack)
         {
             double slotW = plotW / pts.Count;
             double barW = Math.Clamp(slotW * 0.64, 3.0, 26.0);
@@ -2153,59 +2827,259 @@ public partial class TokenUsageWindow : Window
             AddBatchedGeometryPath(TrendChartCanvas, outputGroup, StackOutputBrush);
             AddBatchedGeometryPath(TrendChartCanvas, thinkGroup, StackThinkBrush);
         }
-        else
+        else if (effectiveMode == ChartDisplayMode.ProviderStack)
         {
+            double slotW = plotW / pts.Count;
+            double barW = Math.Clamp(slotW * 0.64, 3.0, 26.0);
+
+            var stackOrder = BuildProviderStackOrder(currentSnapshot, activeMetric);
+            var provGroups = new Dictionary<TokenProviderKind, GeometryGroup>(stackOrder.Count);
+            foreach (var pk in stackOrder)
+                provGroups[pk] = new GeometryGroup();
+
             for (int i = 0; i < pts.Count; i++)
             {
-                double x = pts.Count == 1
-                    ? padLeft + plotW / 2
-                    : padLeft + (i / (double)(pts.Count - 1)) * plotW;
-                double v = pts[i].GetMetricValue(activeMetric);
-                double y = baselineY - (v / yCeiling) * plotH;
-                chartPixelPoints.Add(new Point(x, Math.Clamp(y, padTop, baselineY)));
-            }
+                double cx = padLeft + (i + 0.5) * slotW;
+                double totV = pts[i].GetMetricValue(activeMetric);
+                double topY = baselineY - (totV / yCeiling) * plotH;
+                chartPixelPoints.Add(new Point(cx, Math.Clamp(topY, padTop, baselineY)));
 
-            if (chartPixelPoints.Count >= 2)
-            {
-                var areaGeom = BuildMonotoneCurveGeometry(chartPixelPoints, closeArea: true, baselineY: baselineY);
-                var areaFill = new LinearGradientBrush(
-                    Color.FromArgb(0x3E, strokeColor.R, strokeColor.G, strokeColor.B),
-                    Color.FromArgb(0x02, strokeColor.R, strokeColor.G, strokeColor.B),
-                    new Point(0, 0),
-                    new Point(0, 1));
-                areaFill.Freeze();
-
-                TrendChartCanvas.Children.Add(new System.Windows.Shapes.Path { Data = areaGeom, Fill = areaFill });
-
-                var lineGeom = BuildMonotoneCurveGeometry(chartPixelPoints, closeArea: false, baselineY: baselineY);
-                TrendChartCanvas.Children.Add(new System.Windows.Shapes.Path
-                {
-                    Data = lineGeom,
-                    Stroke = strokeBrush,
-                    StrokeThickness = 2.0,
-                    StrokeLineJoin = PenLineJoin.Round,
-                });
-            }
-
-            bool showAllDots = chartPixelPoints.Count <= 16;
-            for (int i = 0; i < chartPixelPoints.Count; i++)
-            {
-                bool isPeak = i == peakIdx;
-                if (!showAllDots && !isPeak)
-                    continue;
-                if (pts[i].GetMetricValue(activeMetric) <= 0 && chartPixelPoints.Count > 1)
+                if (totV <= 0 || pts[i].Providers.Count == 0)
                     continue;
 
-                var p = chartPixelPoints[i];
-                var dot = new Ellipse
+                double curBottom = baselineY;
+                foreach (var pk in stackOrder)
                 {
-                    Width = isPeak ? 6.5 : 4.5,
-                    Height = isPeak ? 6.5 : 4.5,
-                    Fill = strokeBrush,
-                };
-                Canvas.SetLeft(dot, p.X - dot.Width / 2);
-                Canvas.SetTop(dot, p.Y - dot.Height / 2);
-                TrendChartCanvas.Children.Add(dot);
+                    double sliceVal = GetSliceMetricValue(pts[i], pk, activeMetric);
+                    if (sliceVal > 0)
+                        AddStackSegmentGeometry(provGroups[pk], cx, barW, sliceVal, yCeiling, plotH, ref curBottom);
+                }
+            }
+
+            foreach (var pk in stackOrder)
+                AddBatchedGeometryPath(TrendChartCanvas, provGroups[pk], GetProviderAccentBrush(pk));
+        }
+        else
+        {
+            var activeLayers = useStackedArea
+                ? BuildProviderStackOrder(currentSnapshot, activeMetric)
+                    .Where(pk => currentSnapshot.Providers.Any(p => p.Provider == pk && GetProviderRowMetricValue(p, activeMetric) > 0))
+                    .ToList()
+                : null;
+
+            if (activeLayers is { Count: > 0 })
+            {
+                int layerCount = activeLayers.Count;
+                for (int k = 0; k < layerCount; k++)
+                    stackedAreaLayers.Add((activeLayers[k], new List<Point>(pts.Count), new List<double>(pts.Count)));
+
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    double x = pts.Count == 1
+                        ? padLeft + plotW / 2
+                        : padLeft + (i / (double)(pts.Count - 1)) * plotW;
+
+                    double runningVal = 0.0;
+                    for (int k = 0; k < layerCount; k++)
+                    {
+                        double sliceVal = GetSliceMetricValue(pts[i], activeLayers[k], activeMetric);
+                        runningVal += sliceVal;
+                        double y = Math.Clamp(baselineY - (runningVal / yCeiling) * plotH, padTop, baselineY);
+                        stackedAreaLayers[k].CumulativePoints.Add(new Point(x, y));
+                        stackedAreaLayers[k].SliceValues.Add(sliceVal);
+                    }
+
+                    double totV = pts[i].GetMetricValue(activeMetric);
+                    double totY = Math.Clamp(baselineY - (Math.Max(totV, runningVal) / yCeiling) * plotH, padTop, baselineY);
+                    chartPixelPoints.Add(new Point(x, totY));
+                }
+
+                double[][] layerHeightsPx = new double[layerCount][];
+                for (int k = 0; k < layerCount; k++)
+                {
+                    layerHeightsPx[k] = new double[pts.Count];
+                    for (int i = 0; i < pts.Count; i++)
+                        layerHeightsPx[k][i] = yCeiling > 0 ? (stackedAreaLayers[k].SliceValues[i] / yCeiling) * plotH : 0.0;
+                }
+
+                if (pts.Count >= 2)
+                {
+                    var ctrlByLayer = new List<(Point C1, Point C2)[]>(layerCount);
+                    for (int k = 0; k < layerCount; k++)
+                    {
+                        var layerPts = stackedAreaLayers[k].CumulativePoints;
+                        var slopes = ComputeMonotoneSlopes(layerPts);
+                        var segs = new (Point C1, Point C2)[pts.Count - 1];
+                        for (int i = 0; i < pts.Count - 1; i++)
+                        {
+                            double dx = (layerPts[i + 1].X - layerPts[i].X) / 3.0;
+                            double c1y = Math.Clamp(layerPts[i].Y + slopes[i] * dx, padTop, baselineY);
+                            double c2y = Math.Clamp(layerPts[i + 1].Y - slopes[i + 1] * dx, padTop, baselineY);
+                            if (k > 0)
+                            {
+                                var lowerSeg = ctrlByLayer[k - 1][i];
+                                c1y = Math.Min(c1y, lowerSeg.C1.Y);
+                                c2y = Math.Min(c2y, lowerSeg.C2.Y);
+                            }
+                            segs[i] = (new Point(layerPts[i].X + dx, c1y), new Point(layerPts[i + 1].X - dx, c2y));
+                        }
+                        ctrlByLayer.Add(segs);
+                    }
+
+                    for (int k = 0; k < layerCount; k++)
+                    {
+                        var provColor = GetProviderAccentColor(stackedAreaLayers[k].Provider);
+                        var areaGeom = BuildMonotoneBandGeometry(
+                            stackedAreaLayers[k].CumulativePoints,
+                            ctrlByLayer[k],
+                            k > 0 ? stackedAreaLayers[k - 1].CumulativePoints : null,
+                            k > 0 ? ctrlByLayer[k - 1] : null,
+                            baselineY);
+
+                        var bandBrush = new LinearGradientBrush(
+                            Color.FromArgb(0x64, provColor.R, provColor.G, provColor.B),
+                            Color.FromArgb(k == 0 ? (byte)0x10 : (byte)0x22, provColor.R, provColor.G, provColor.B),
+                            new Point(0, 0),
+                            new Point(0, 1));
+                        bandBrush.Freeze();
+
+                        TrendChartCanvas.Children.Add(new System.Windows.Shapes.Path
+                        {
+                            Data = areaGeom,
+                            Fill = bandBrush,
+                        });
+                    }
+
+                    int segCount = pts.Count - 1;
+                    var topVisibleBySeg = new int[segCount];
+                    var segHeightsBuf = new double[layerCount];
+                    var segSlicesBuf = new double[layerCount];
+                    for (int i = 0; i < segCount; i++)
+                    {
+                        for (int k = 0; k < layerCount; k++)
+                        {
+                            segHeightsBuf[k] = Math.Max(layerHeightsPx[k][i], layerHeightsPx[k][i + 1]);
+                            segSlicesBuf[k] = stackedAreaLayers[k].SliceValues[i] + stackedAreaLayers[k].SliceValues[i + 1];
+                        }
+                        topVisibleBySeg[i] = ResolveVisibleTopLayerIndex(segHeightsBuf, segSlicesBuf);
+                    }
+
+                    var activeSegs = new bool[segCount];
+                    for (int k = 0; k < layerCount; k++)
+                    {
+                        var layer = stackedAreaLayers[k];
+                        for (int i = 0; i < segCount; i++)
+                        {
+                            bool hasSlice = layer.SliceValues[i] > 0 || layer.SliceValues[i + 1] > 0;
+                            double maxSegH = Math.Max(layerHeightsPx[k][i], layerHeightsPx[k][i + 1]);
+                            activeSegs[i] = hasSlice && (maxSegH >= MinStackedStrokeHeightPx || topVisibleBySeg[i] == k);
+                        }
+
+                        var lineGeom = BuildMonotoneMaskedStrokeGeometry(layer.CumulativePoints, ctrlByLayer[k], activeSegs);
+                        if (lineGeom.IsEmpty())
+                            continue;
+
+                        var provColor = GetProviderAccentColor(layer.Provider);
+                        TrendChartCanvas.Children.Add(new System.Windows.Shapes.Path
+                        {
+                            Data = lineGeom,
+                            Stroke = Freeze(Color.FromArgb(0xEE, provColor.R, provColor.G, provColor.B)),
+                            StrokeThickness = 1.6,
+                            StrokeLineJoin = PenLineJoin.Round,
+                            StrokeStartLineCap = PenLineCap.Round,
+                            StrokeEndLineCap = PenLineCap.Round,
+                        });
+                    }
+                }
+
+                bool showAllDots = chartPixelPoints.Count <= 16;
+                var heightsAtBucket = new double[layerCount];
+                var slicesAtBucket = new double[layerCount];
+                for (int i = 0; i < chartPixelPoints.Count; i++)
+                {
+                    bool isPeak = i == peakIdx;
+                    if (!showAllDots && !isPeak)
+                        continue;
+                    if (pts[i].GetMetricValue(activeMetric) <= 0 && chartPixelPoints.Count > 1)
+                        continue;
+
+                    for (int k = 0; k < layerCount; k++)
+                    {
+                        heightsAtBucket[k] = layerHeightsPx[k][i];
+                        slicesAtBucket[k] = stackedAreaLayers[k].SliceValues[i];
+                    }
+
+                    int visibleTop = ResolveVisibleTopLayerIndex(heightsAtBucket, slicesAtBucket);
+                    Brush dotBrush = visibleTop >= 0
+                        ? GetProviderAccentBrush(stackedAreaLayers[visibleTop].Provider)
+                        : strokeBrush;
+                    Point dotPoint = chartPixelPoints[i];
+
+                    var dot = new Ellipse
+                    {
+                        Width = isPeak ? 6.5 : 4.5,
+                        Height = isPeak ? 6.5 : 4.5,
+                        Fill = dotBrush,
+                    };
+                    Canvas.SetLeft(dot, dotPoint.X - dot.Width / 2);
+                    Canvas.SetTop(dot, dotPoint.Y - dot.Height / 2);
+                    TrendChartCanvas.Children.Add(dot);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    double x = pts.Count == 1
+                        ? padLeft + plotW / 2
+                        : padLeft + (i / (double)(pts.Count - 1)) * plotW;
+                    double v = pts[i].GetMetricValue(activeMetric);
+                    double y = baselineY - (v / yCeiling) * plotH;
+                    chartPixelPoints.Add(new Point(x, Math.Clamp(y, padTop, baselineY)));
+                }
+
+                if (chartPixelPoints.Count >= 2)
+                {
+                    var areaGeom = BuildMonotoneCurveGeometry(chartPixelPoints, closeArea: true, baselineY: baselineY);
+                    var areaFill = new LinearGradientBrush(
+                        Color.FromArgb(0x3E, strokeColor.R, strokeColor.G, strokeColor.B),
+                        Color.FromArgb(0x02, strokeColor.R, strokeColor.G, strokeColor.B),
+                        new Point(0, 0),
+                        new Point(0, 1));
+                    areaFill.Freeze();
+
+                    TrendChartCanvas.Children.Add(new System.Windows.Shapes.Path { Data = areaGeom, Fill = areaFill });
+
+                    var lineGeom = BuildMonotoneCurveGeometry(chartPixelPoints, closeArea: false, baselineY: baselineY);
+                    TrendChartCanvas.Children.Add(new System.Windows.Shapes.Path
+                    {
+                        Data = lineGeom,
+                        Stroke = strokeBrush,
+                        StrokeThickness = 2.0,
+                        StrokeLineJoin = PenLineJoin.Round,
+                    });
+                }
+
+                bool showAllDots = chartPixelPoints.Count <= 16;
+                for (int i = 0; i < chartPixelPoints.Count; i++)
+                {
+                    bool isPeak = i == peakIdx;
+                    if (!showAllDots && !isPeak)
+                        continue;
+                    if (pts[i].GetMetricValue(activeMetric) <= 0 && chartPixelPoints.Count > 1)
+                        continue;
+
+                    var p = chartPixelPoints[i];
+                    var dot = new Ellipse
+                    {
+                        Width = isPeak ? 6.5 : 4.5,
+                        Height = isPeak ? 6.5 : 4.5,
+                        Fill = strokeBrush,
+                    };
+                    Canvas.SetLeft(dot, p.X - dot.Width / 2);
+                    Canvas.SetTop(dot, p.Y - dot.Height / 2);
+                    TrendChartCanvas.Children.Add(dot);
+                }
             }
         }
 
@@ -2247,17 +3121,86 @@ public partial class TokenUsageWindow : Window
         }
     }
 
+    private static double GetProviderRowMetricValue(ProviderUsageRow p, ChartMetricKind metric) => metric switch
+    {
+        ChartMetricKind.InputTokens => p.InputTokens,
+        ChartMetricKind.ThinkingTokens => p.ThinkingTokens,
+        ChartMetricKind.OutputTokens => p.OutputTokens,
+        ChartMetricKind.CacheTokens => p.CacheTokens,
+        ChartMetricKind.TurnCount => p.TurnCount,
+        ChartMetricKind.CostUsd => p.CostUsd,
+        _ => p.TotalTokens,
+    };
+
+    private static List<TokenProviderKind> BuildProviderStackOrder(TokenDashboardSnapshot snap, ChartMetricKind metric)
+    {
+        var list = snap.Providers
+            .OrderByDescending(p => GetProviderRowMetricValue(p, metric))
+            .ThenByDescending(p => p.TotalTokens)
+            .ThenByDescending(p => p.CostUsd)
+            .Select(p => p.Provider)
+            .ToList();
+
+        foreach (var fallback in new[] { TokenProviderKind.Antigravity, TokenProviderKind.Claude, TokenProviderKind.Codex })
+        {
+            if (!list.Contains(fallback))
+                list.Add(fallback);
+        }
+        return list;
+    }
+
+    private void PopulateProviderStackLegend(TokenDashboardSnapshot snap, ChartMetricKind metric)
+    {
+        ProviderStackLegendPanel.Children.Clear();
+        var ordered = snap.Providers
+            .OrderByDescending(p => GetProviderRowMetricValue(p, metric))
+            .ThenByDescending(p => p.TotalTokens)
+            .ThenByDescending(p => p.CostUsd)
+            .ToList();
+
+        double denom = ordered.Sum(p => GetProviderRowMetricValue(p, metric));
+        if (denom <= 0)
+            denom = 1.0;
+
+        foreach (var p in ordered)
+        {
+            var item = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0),
+            };
+            item.Children.Add(new Ellipse
+            {
+                Width = 6.5,
+                Height = 6.5,
+                Fill = GetProviderAccentBrush(p.Provider),
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            double pct = (GetProviderRowMetricValue(p, metric) * 100.0) / denom;
+            item.Children.Add(new TextBlock
+            {
+                Text = $"{p.DisplayName} ({Math.Round(pct):0}%)",
+                FontSize = 11.5,
+                Foreground = TextSubtleBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            ProviderStackLegendPanel.Children.Add(item);
+        }
+    }
+
     private static void AddStackSegmentGeometry(
         GeometryGroup group,
         double centerX,
         double barWidth,
-        long tokens,
+        double value,
         double yCeiling,
         double plotH,
         ref double curBottomY)
     {
-        if (tokens <= 0) return;
-        double segH = Math.Max(1.2, (tokens / yCeiling) * plotH);
+        if (value <= 0 || yCeiling <= 0) return;
+        double segH = Math.Max(1.2, (value / yCeiling) * plotH);
         double topY = Math.Max(24, curBottomY - segH);
         double actualH = Math.Max(0, curBottomY - topY);
         if (actualH <= 0) return;
@@ -2320,8 +3263,9 @@ public partial class TokenUsageWindow : Window
 
         var pt = chartPixelPoints[nearest];
         var bucket = currentSnapshot.ChartPoints[nearest];
-        var activeMetric = isStackedChartMode ? ChartMetricKind.TotalTokens : selectedChartMetric;
-        var strokeColor = GetMetricColor(activeMetric);
+        var effectiveMode = GetEffectiveChartMode();
+        var activeMetric = effectiveMode == ChartDisplayMode.TokenStack ? ChartMetricKind.TotalTokens : selectedChartMetric;
+        var strokeColor = GetChartHeadlineColor(activeMetric);
         var strokeBrush = Freeze(strokeColor);
 
         double h = TrendChartCanvas.ActualHeight;
@@ -2338,19 +3282,56 @@ public partial class TokenUsageWindow : Window
             StrokeDashArray = new DoubleCollection { 3, 3 },
         });
 
-        var ring = new Ellipse
+        var dotBg = Freeze(Color.FromRgb(0x12, 0x16, 0x1F));
+        bool drewStackedRings = false;
+        if (stackedAreaLayers.Count > 0)
         {
-            Width = 8.5,
-            Height = 8.5,
-            Fill = Freeze(Color.FromRgb(0x12, 0x16, 0x1F)),
-            Stroke = strokeBrush,
-            StrokeThickness = 2.0,
-        };
-        Canvas.SetLeft(ring, pt.X - 4.25);
-        Canvas.SetTop(ring, pt.Y - 4.25);
-        TrendOverlayCanvas.Children.Add(ring);
+            int count = stackedAreaLayers.Count;
+            var slicesAtHover = new double[count];
+            var ysAtHover = new double[count];
+            for (int k = 0; k < count; k++)
+            {
+                if (nearest < stackedAreaLayers[k].CumulativePoints.Count)
+                {
+                    slicesAtHover[k] = stackedAreaLayers[k].SliceValues[nearest];
+                    ysAtHover[k] = stackedAreaLayers[k].CumulativePoints[nearest].Y;
+                }
+            }
 
-        var tipBox = BuildChartTooltipCard(bucket, activeMetric, strokeBrush);
+            foreach (int k in SelectNonOverlappingHoverLayerIndices(slicesAtHover, ysAtHover))
+            {
+                var lp = stackedAreaLayers[k].CumulativePoints[nearest];
+                var ring = new Ellipse
+                {
+                    Width = 8.0,
+                    Height = 8.0,
+                    Fill = dotBg,
+                    Stroke = GetProviderAccentBrush(stackedAreaLayers[k].Provider),
+                    StrokeThickness = 2.0,
+                };
+                Canvas.SetLeft(ring, lp.X - 4.0);
+                Canvas.SetTop(ring, lp.Y - 4.0);
+                TrendOverlayCanvas.Children.Add(ring);
+                drewStackedRings = true;
+            }
+        }
+
+        if (!drewStackedRings)
+        {
+            var ring = new Ellipse
+            {
+                Width = 8.5,
+                Height = 8.5,
+                Fill = dotBg,
+                Stroke = strokeBrush,
+                StrokeThickness = 2.0,
+            };
+            Canvas.SetLeft(ring, pt.X - 4.25);
+            Canvas.SetTop(ring, pt.Y - 4.25);
+            TrendOverlayCanvas.Children.Add(ring);
+        }
+
+        var tipBox = BuildChartTooltipCard(bucket, activeMetric, strokeBrush, showProviderBreakdown: IsAllMultiProviderMode());
         tipBox.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
 
         double tx = pt.X + 14;
@@ -2363,7 +3344,11 @@ public partial class TokenUsageWindow : Window
         TrendOverlayCanvas.Children.Add(tipBox);
     }
 
-    private static FrameworkElement BuildChartTooltipCard(ChartBucketPoint bucket, ChartMetricKind activeMetric, Brush accentBrush)
+    private static FrameworkElement BuildChartTooltipCard(
+        ChartBucketPoint bucket,
+        ChartMetricKind activeMetric,
+        Brush accentBrush,
+        bool showProviderBreakdown)
     {
         var content = new StackPanel { Margin = new Thickness(11, 8, 11, 9) };
 
@@ -2416,6 +3401,45 @@ public partial class TokenUsageWindow : Window
         content.Children.Add(heroRow);
 
         var dividerBrush = Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
+
+        if (showProviderBreakdown && bucket.Providers.Count > 0)
+        {
+            var sortMetric = IsSummableChartMetric(activeMetric) ? activeMetric : ChartMetricKind.TotalTokens;
+            var orderedProviders = TokenUsageAggregator.OrderProviderSlicesDescending(bucket.Providers, sortMetric)
+                .Where(s => s.GetMetricValue(sortMetric) > 0 || s.TotalTokens > 0)
+                .ToList();
+
+            if (orderedProviders.Count > 0)
+            {
+                content.Children.Add(new Border
+                {
+                    Height = 1,
+                    Background = dividerBrush,
+                    Margin = new Thickness(0, 6, 0, 5),
+                });
+
+                double denom = orderedProviders.Sum(s => s.GetMetricValue(sortMetric));
+                if (denom <= 0)
+                    denom = 1.0;
+
+                foreach (var slice in orderedProviders)
+                {
+                    double val = slice.GetMetricValue(sortMetric);
+                    double pct = (val * 100.0) / denom;
+                    string rightVal = sortMetric switch
+                    {
+                        ChartMetricKind.CostUsd =>
+                            $"{TokenPricing.FormatApproxUsd(slice.CostUsd)} ({Math.Round(pct):0}%) · {TokenPricing.FormatCompactTokens(slice.TotalTokens)}",
+                        ChartMetricKind.TurnCount =>
+                            $"{TokenPricing.FormatGroupedInt(slice.TurnCount)} ({Math.Round(pct):0}%) · {TokenPricing.FormatApproxUsd(slice.CostUsd)}",
+                        _ =>
+                            $"{TokenPricing.FormatCompactTokens((long)Math.Round(val))} ({Math.Round(pct):0}%) · {TokenPricing.FormatApproxUsd(slice.CostUsd)}",
+                    };
+                    AddProviderTooltipRow(content, slice.Provider, rightVal);
+                }
+            }
+        }
+
         content.Children.Add(new Border
         {
             Height = 1,
@@ -2457,7 +3481,7 @@ public partial class TokenUsageWindow : Window
             content.Children.Add(speedGrid);
         }
 
-        return WrapTooltipCard(content, minWidth: 224, shadowBlur: 14);
+        return WrapTooltipCard(content, minWidth: showProviderBreakdown && bucket.Providers.Count > 0 ? 252 : 224, shadowBlur: 14);
     }
 
     private static Grid WrapTooltipCard(UIElement content, double minWidth, double shadowBlur)
@@ -2580,10 +3604,29 @@ public partial class TokenUsageWindow : Window
 
     private void ChartMode_Checked(object sender, RoutedEventArgs e)
     {
-        if (!isUiReady || StackModeRadio is null)
+        if (!isUiReady || suppressModeEvents || StackModeRadio is null || ProviderStackModeRadio is null)
             return;
 
-        isStackedChartMode = StackModeRadio.IsChecked == true;
+        if (ProviderStackModeRadio.IsChecked == true)
+            chartMode = ChartDisplayMode.ProviderStack;
+        else if (StackModeRadio.IsChecked == true)
+            chartMode = ChartDisplayMode.TokenStack;
+        else
+            chartMode = ChartDisplayMode.Line;
+
+        if (IsAllMultiProviderMode())
+            preferredAllChartMode = chartMode;
+        else if (chartMode != ChartDisplayMode.ProviderStack)
+            preferredSingleChartMode = chartMode;
+
+        if (chartMode == ChartDisplayMode.ProviderStack && !IsSummableChartMetric(selectedChartMetric))
+        {
+            selectedChartMetric = ChartMetricKind.TotalTokens;
+            suppressFilterEvents = true;
+            MetricCombo.SelectedIndex = 0;
+            suppressFilterEvents = false;
+        }
+
         if (currentSnapshot is not null)
             RenderChart();
     }
@@ -2596,6 +3639,15 @@ public partial class TokenUsageWindow : Window
         if (MetricCombo.SelectedItem is MetricChoice mc)
         {
             selectedChartMetric = mc.Metric;
+            if (chartMode == ChartDisplayMode.ProviderStack && !IsSummableChartMetric(mc.Metric))
+            {
+                suppressModeEvents = true;
+                chartMode = ChartDisplayMode.Line;
+                if (IsAllMultiProviderMode())
+                    preferredAllChartMode = ChartDisplayMode.Line;
+                LineModeRadio.IsChecked = true;
+                suppressModeEvents = false;
+            }
             if (currentSnapshot is not null)
                 RenderChart();
         }
@@ -2609,7 +3661,7 @@ public partial class TokenUsageWindow : Window
             return;
         }
 
-        if (isStackedChartMode)
+        if (chartMode == ChartDisplayMode.TokenStack)
             LineModeRadio.IsChecked = true;
 
         if (MetricCombo.ItemsSource is IList<MetricChoice> choices)
@@ -2765,7 +3817,10 @@ public partial class TokenUsageWindow : Window
         }
 
         GeometryGroup? outOfRangeGroup = null;
-        var levelGroups = new GeometryGroup?[5];
+        GeometryGroup? emptyGroup = null;
+        var activeGroups = new Dictionary<(TokenProviderKind Provider, int Level), GeometryGroup>();
+        bool isAllMulti = IsAllMultiProviderMode();
+        var fallbackProvider = selectedProvider ?? TokenProviderKind.Antigravity;
         Rect? selectedRect = null;
 
         foreach (var cell in hm.Cells)
@@ -2783,8 +3838,24 @@ public partial class TokenUsageWindow : Window
             }
 
             int lvl = Math.Clamp(cell.IntensityLevel, 0, 4);
-            var grp = levelGroups[lvl] ??= new GeometryGroup();
-            grp.Children.Add(geom);
+            if (lvl == 0)
+            {
+                emptyGroup ??= new GeometryGroup();
+                emptyGroup.Children.Add(geom);
+            }
+            else
+            {
+                var cellProvider = isAllMulti
+                    ? (cell.DominantProvider ?? fallbackProvider)
+                    : fallbackProvider;
+                var key = (cellProvider, lvl);
+                if (!activeGroups.TryGetValue(key, out var grp))
+                {
+                    grp = new GeometryGroup();
+                    activeGroups[key] = grp;
+                }
+                grp.Children.Add(geom);
+            }
 
             if (selectedSpecificDay.HasValue && selectedSpecificDay.Value.Date == cell.DateLocal.Date)
                 selectedRect = rect;
@@ -2795,10 +3866,13 @@ public partial class TokenUsageWindow : Window
         if (outOfRangeGroup is not null)
             AddBatchedGeometryPath(HeatmapCanvas, outOfRangeGroup, HeatmapOutOfRangeBrush);
 
-        for (int lvl = 0; lvl < levelGroups.Length; lvl++)
+        if (emptyGroup is not null)
+            AddBatchedGeometryPath(HeatmapCanvas, emptyGroup, HeatmapFillBrushes[0]);
+
+        foreach (var kv in activeGroups)
         {
-            if (levelGroups[lvl] is { } grp)
-                AddBatchedGeometryPath(HeatmapCanvas, grp, HeatmapFillBrushes[lvl]);
+            var palette = GetHeatmapPalette(kv.Key.Provider);
+            AddBatchedGeometryPath(HeatmapCanvas, kv.Value, palette[kv.Key.Level]);
         }
 
         if (selectedRect is { } sel)
@@ -2858,7 +3932,10 @@ public partial class TokenUsageWindow : Window
         Canvas.SetTop(highlight, rect.Y - 1);
         HeatmapOverlayCanvas.Children.Add(highlight);
 
-        var tipBox = BuildHeatmapTooltipCard(hit);
+        var tipBox = BuildHeatmapTooltipCard(
+            hit,
+            showProviderBreakdown: IsAllMultiProviderMode(),
+            heroBrush: selectedProvider.HasValue ? GetProviderAccentBrush(selectedProvider.Value) : AccentTextBrush);
         tipBox.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
 
         double w = HeatmapCanvas.ActualWidth;
@@ -2872,11 +3949,15 @@ public partial class TokenUsageWindow : Window
         HeatmapOverlayCanvas.Children.Add(tipBox);
     }
 
-    private static FrameworkElement BuildHeatmapTooltipCard(HeatmapDayCell hit)
+    private static FrameworkElement BuildHeatmapTooltipCard(
+        HeatmapDayCell hit,
+        bool showProviderBreakdown,
+        Brush? heroBrush = null)
     {
         string dowName = RuDayNamesShort[(int)hit.DateLocal.DayOfWeek];
         string dateLabel = $"{hit.DateLocal:dd.MM.yyyy} ({dowName})";
         bool hasActivity = hit.TotalTokens > 0;
+        var dividerBrush = Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
 
         var content = new StackPanel { Margin = new Thickness(10, 7, 10, 8) };
 
@@ -2933,7 +4014,7 @@ public partial class TokenUsageWindow : Window
                 Text = TokenPricing.FormatCompactTokens(hit.TotalTokens),
                 FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = AccentTextBrush,
+                Foreground = heroBrush ?? AccentTextBrush,
                 VerticalAlignment = VerticalAlignment.Bottom,
             });
             heroRow.Children.Add(new TextBlock
@@ -2946,12 +4027,55 @@ public partial class TokenUsageWindow : Window
             });
             content.Children.Add(heroRow);
 
+            if (showProviderBreakdown && hit.Providers.Count > 0)
+            {
+                var ordered = TokenUsageAggregator.OrderProviderSlicesDescending(hit.Providers, ChartMetricKind.TotalTokens)
+                    .Where(s => s.TotalTokens > 0)
+                    .ToList();
+
+                if (ordered.Count > 0)
+                {
+                    content.Children.Add(new Border
+                    {
+                        Height = 1,
+                        Background = dividerBrush,
+                        Margin = new Thickness(0, 5, 0, 5),
+                    });
+
+                    var barBorder = new Border
+                    {
+                        Height = 4,
+                        CornerRadius = new CornerRadius(2),
+                        ClipToBounds = true,
+                        Background = Freeze(Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF)),
+                        Margin = new Thickness(0, 0, 0, 5),
+                    };
+                    var barGrid = new Grid();
+                    PopulateProviderMicroBar(
+                        barGrid,
+                        ordered.Select(s => (s.Provider, (double)s.TotalTokens)).ToList(),
+                        gapPx: 1.5,
+                        minSegmentPx: 3.0);
+                    barBorder.Child = barGrid;
+                    content.Children.Add(barBorder);
+
+                    double denom = Math.Max(1.0, ordered.Sum(s => (double)s.TotalTokens));
+                    foreach (var slice in ordered)
+                    {
+                        double pct = (slice.TotalTokens * 100.0) / denom;
+                        string rightText =
+                            $"{TokenPricing.FormatCompactTokens(slice.TotalTokens)} ({Math.Round(pct):0}%) · {TokenPricing.FormatApproxUsd(slice.CostUsd)}";
+                        AddProviderTooltipRow(content, slice.Provider, rightText);
+                    }
+                }
+            }
+
             if (hit.TokensPerSecond > 0)
             {
                 content.Children.Add(new Border
                 {
                     Height = 1,
-                    Background = Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)),
+                    Background = dividerBrush,
                     Margin = new Thickness(0, 5, 0, 5),
                 });
 
@@ -2965,7 +4089,10 @@ public partial class TokenUsageWindow : Window
             }
         }
 
-        return WrapTooltipCard(content, minWidth: hasActivity ? 196 : 178, shadowBlur: 12);
+        return WrapTooltipCard(
+            content,
+            minWidth: hasActivity ? (showProviderBreakdown && hit.Providers.Count > 0 ? 236 : 196) : 178,
+            shadowBlur: 12);
     }
 
     private void HeatmapHost_MouseLeave(object sender, MouseEventArgs e) =>
@@ -3023,6 +4150,17 @@ public partial class TokenUsageWindow : Window
         KpiSubSkeleton3.Visibility = skelVis;
         KpiSubSkeleton4.Visibility = skelVis;
 
+        if (loading)
+        {
+            KpiTokensProviderBar.Visibility = Visibility.Collapsed;
+            KpiSpeedProviderBar.Visibility = Visibility.Collapsed;
+            KpiCostProviderBar.Visibility = Visibility.Collapsed;
+            MixProvidersBarGrid.Visibility = Visibility.Collapsed;
+            MixProvidersLegendPanel.Visibility = Visibility.Collapsed;
+            MixTypesLegendGrid.Visibility = Visibility.Visible;
+            ProviderStackLegendPanel.Visibility = Visibility.Collapsed;
+        }
+
         MixBarRealGrid.Visibility = realTextVis;
         MixBarSkeleton.Visibility = skelVis;
         MixCacheValuesPanel.Visibility = realTextVis;
@@ -3042,7 +4180,9 @@ public partial class TokenUsageWindow : Window
         HeatmapSubtitleSkeleton.Visibility = skelVis;
 
         SurfacesSkeletonPanel.Visibility = skelVis;
-        SurfacesItemsControl.Visibility = realCtrlVis;
+        bool showProvBreakdown = !loading && IsAllMultiProviderMode() && rightBreakdownShowProvidersInAll;
+        ProvidersBreakdownItemsControl.Visibility = showProvBreakdown ? Visibility.Visible : Visibility.Collapsed;
+        SurfacesItemsControl.Visibility = !loading && !showProvBreakdown ? Visibility.Visible : Visibility.Collapsed;
 
         SessionsSkeletonPanel.Visibility = skelVis;
         SessionsItemsControl.Visibility = realCtrlVis;
@@ -3340,7 +4480,7 @@ public partial class TokenUsageWindow : Window
                 new GridLength(94),
                 new GridLength(82),
                 new GridLength(88),
-                new GridLength(122));
+                new GridLength(140));
 
             var nameCol = CreateColumnGrid(new GridLength(1, GridUnitType.Auto), new GridLength(1, GridUnitType.Star));
             nameCol.Margin = new Thickness(0, 0, 10, 0);
@@ -3657,7 +4797,17 @@ public partial class TokenUsageWindow : Window
         }
     }
 
-    private static StreamGeometry BuildMonotoneCurveGeometry(IReadOnlyList<Point> pts, bool closeArea, double baselineY)
+    private static double GetSliceMetricValue(ChartBucketPoint bucket, TokenProviderKind provider, ChartMetricKind metric)
+    {
+        foreach (var sl in bucket.Providers)
+        {
+            if (sl.Provider == provider)
+                return sl.GetMetricValue(metric);
+        }
+        return 0.0;
+    }
+
+    private static double[] ComputeMonotoneSlopes(IReadOnlyList<Point> pts)
     {
         int n = pts.Count;
         var slopes = new double[n];
@@ -3699,6 +4849,14 @@ public partial class TokenUsageWindow : Window
             }
         }
 
+        return slopes;
+    }
+
+    private static StreamGeometry BuildMonotoneCurveGeometry(IReadOnlyList<Point> pts, bool closeArea, double baselineY)
+    {
+        int n = pts.Count;
+        var slopes = ComputeMonotoneSlopes(pts);
+
         var geom = new StreamGeometry();
         using (var ctx = geom.Open())
         {
@@ -3715,8 +4873,8 @@ public partial class TokenUsageWindow : Window
             for (int i = 0; i < n - 1; i++)
             {
                 double dx = (pts[i + 1].X - pts[i].X) / 3.0;
-                var c1 = new Point(pts[i].X + dx, pts[i].Y + slopes[i] * dx);
-                var c2 = new Point(pts[i + 1].X - dx, pts[i + 1].Y - slopes[i + 1] * dx);
+                var c1 = new Point(pts[i].X + dx, Math.Min(baselineY, pts[i].Y + slopes[i] * dx));
+                var c2 = new Point(pts[i + 1].X - dx, Math.Min(baselineY, pts[i + 1].Y - slopes[i + 1] * dx));
                 ctx.BezierTo(c1, c2, pts[i + 1], isStroked: !closeArea, isSmoothJoin: true);
             }
 
@@ -3726,6 +4884,356 @@ public partial class TokenUsageWindow : Window
 
         geom.Freeze();
         return geom;
+    }
+
+    private static StreamGeometry BuildMonotoneBandGeometry(
+        IReadOnlyList<Point> upperPts,
+        IReadOnlyList<(Point C1, Point C2)> upperCtrl,
+        IReadOnlyList<Point>? lowerPts,
+        IReadOnlyList<(Point C1, Point C2)>? lowerCtrl,
+        double baselineY)
+    {
+        int n = upperPts.Count;
+        var geom = new StreamGeometry();
+        using (var ctx = geom.Open())
+        {
+            ctx.BeginFigure(upperPts[0], isFilled: true, isClosed: true);
+            for (int i = 0; i < n - 1; i++)
+                ctx.BezierTo(upperCtrl[i].C1, upperCtrl[i].C2, upperPts[i + 1], isStroked: false, isSmoothJoin: true);
+
+            if (lowerPts is null || lowerCtrl is null)
+            {
+                ctx.LineTo(new Point(upperPts[n - 1].X, baselineY), isStroked: false, isSmoothJoin: false);
+                ctx.LineTo(new Point(upperPts[0].X, baselineY), isStroked: false, isSmoothJoin: false);
+            }
+            else
+            {
+                ctx.LineTo(lowerPts[n - 1], isStroked: false, isSmoothJoin: false);
+                for (int i = n - 2; i >= 0; i--)
+                    ctx.BezierTo(lowerCtrl[i].C2, lowerCtrl[i].C1, lowerPts[i], isStroked: false, isSmoothJoin: true);
+            }
+        }
+
+        geom.Freeze();
+        return geom;
+    }
+
+    internal static int ResolveVisibleTopLayerIndex(
+        IReadOnlyList<double> layerHeightsPx,
+        IReadOnlyList<double> sliceValues,
+        double minVisiblePx = MinStackedStrokeHeightPx)
+    {
+        for (int k = layerHeightsPx.Count - 1; k >= 0; k--)
+        {
+            if (sliceValues[k] > 0 && layerHeightsPx[k] >= minVisiblePx)
+                return k;
+        }
+
+        int bestIdx = -1;
+        double bestSlice = 0.0;
+        for (int k = 0; k < sliceValues.Count; k++)
+        {
+            if (sliceValues[k] > bestSlice)
+            {
+                bestSlice = sliceValues[k];
+                bestIdx = k;
+            }
+        }
+        return bestIdx;
+    }
+
+    internal static List<int> SelectNonOverlappingHoverLayerIndices(
+        IReadOnlyList<double> sliceValues,
+        IReadOnlyList<double> layerYs,
+        double minSeparationPx = MinHoverRingSeparationPx)
+    {
+        var candidates = new List<int>(sliceValues.Count);
+        for (int k = 0; k < sliceValues.Count; k++)
+        {
+            if (sliceValues[k] > 0)
+                candidates.Add(k);
+        }
+
+        candidates.Sort((a, b) =>
+        {
+            int cmp = sliceValues[b].CompareTo(sliceValues[a]);
+            return cmp != 0 ? cmp : a.CompareTo(b);
+        });
+
+        var selected = new List<int>(candidates.Count);
+        foreach (int k in candidates)
+        {
+            bool tooClose = false;
+            foreach (int existing in selected)
+            {
+                if (Math.Abs(layerYs[k] - layerYs[existing]) < minSeparationPx)
+                {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose)
+                selected.Add(k);
+        }
+
+        selected.Sort();
+        return selected;
+    }
+
+    private static StreamGeometry BuildMonotoneMaskedStrokeGeometry(
+        IReadOnlyList<Point> pts,
+        IReadOnlyList<(Point C1, Point C2)> ctrl,
+        IReadOnlyList<bool> activeSegments)
+    {
+        int n = pts.Count;
+        var geom = new StreamGeometry();
+        using (var ctx = geom.Open())
+        {
+            bool inRun = false;
+            for (int i = 0; i < n - 1; i++)
+            {
+                if (!activeSegments[i])
+                {
+                    inRun = false;
+                    continue;
+                }
+
+                if (!inRun)
+                {
+                    ctx.BeginFigure(pts[i], isFilled: false, isClosed: false);
+                    inRun = true;
+                }
+
+                ctx.BezierTo(ctrl[i].C1, ctrl[i].C2, pts[i + 1], isStroked: true, isSmoothJoin: true);
+            }
+        }
+
+        geom.Freeze();
+        return geom;
+    }
+
+    private static Color GetProviderAccentColor(TokenProviderKind provider) => provider switch
+    {
+        TokenProviderKind.Codex => ProviderCxColor,
+        TokenProviderKind.Claude => ProviderClColor,
+        _ => ProviderAgColor,
+    };
+
+    private static SolidColorBrush GetProviderAccentBrush(TokenProviderKind provider) => provider switch
+    {
+        TokenProviderKind.Codex => ProviderCxBrush,
+        TokenProviderKind.Claude => ProviderClBrush,
+        _ => ProviderAgBrush,
+    };
+
+    private static string GetProviderShortCode(TokenProviderKind provider) => provider switch
+    {
+        TokenProviderKind.Codex => "CX",
+        TokenProviderKind.Claude => "CL",
+        _ => "AG",
+    };
+
+    private static (Brush Bg, Brush Border, Brush Fg, string Code) GetProviderBadgeStyle(TokenProviderKind provider) => provider switch
+    {
+        TokenProviderKind.Codex => (ProviderCxBadgeBg, ProviderCxBadgeBorder, ProviderCxBadgeFg, "CX"),
+        TokenProviderKind.Claude => (ProviderClBadgeBg, ProviderClBadgeBorder, ProviderClBadgeFg, "CL"),
+        _ => (ProviderAgBadgeBg, ProviderAgBadgeBorder, ProviderAgBadgeFg, "AG"),
+    };
+
+    private static SolidColorBrush[] GetHeatmapPalette(TokenProviderKind provider) => provider switch
+    {
+        TokenProviderKind.Codex => HeatmapCodexBrushes,
+        TokenProviderKind.Claude => HeatmapClaudeBrushes,
+        _ => HeatmapFillBrushes,
+    };
+
+    private static string FormatCompactProviderShares(IReadOnlyList<ProviderUsageRow> orderedProviders, bool byCost)
+    {
+        var parts = new List<string>(orderedProviders.Count);
+        foreach (var p in orderedProviders)
+        {
+            double pct = byCost ? p.CostSharePercent : p.SharePercent;
+            if (pct < 0.05)
+                continue;
+            int rounded = (int)Math.Round(pct);
+            string pctText = rounded == 0 ? "<1%" : $"{rounded}%";
+            parts.Add($"{GetProviderShortCode(p.Provider)} {pctText}");
+        }
+        return string.Join(" · ", parts);
+    }
+
+    private static void PopulateProviderMicroBar(
+        Grid targetGrid,
+        IReadOnlyList<(TokenProviderKind Provider, double Value)> segments,
+        double gapPx,
+        double minSegmentPx)
+    {
+        targetGrid.Children.Clear();
+        targetGrid.ColumnDefinitions.Clear();
+
+        var active = segments.Where(s => s.Value > 0).ToList();
+        if (active.Count == 0)
+            return;
+
+        int colIndex = 0;
+        for (int i = 0; i < active.Count; i++)
+        {
+            if (i > 0 && gapPx > 0)
+            {
+                targetGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gapPx) });
+                colIndex++;
+            }
+
+            targetGrid.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(active[i].Value, GridUnitType.Star),
+                MinWidth = minSegmentPx,
+            });
+            var seg = new Border { Background = GetProviderAccentBrush(active[i].Provider) };
+            Grid.SetColumn(seg, colIndex);
+            targetGrid.Children.Add(seg);
+            colIndex++;
+        }
+    }
+
+    private static void AddProviderTooltipRow(StackPanel container, TokenProviderKind provider, string rightValue)
+    {
+        var dp = new DockPanel { Margin = new Thickness(0, 2, 0, 0) };
+        var valTxt = new TextBlock
+        {
+            Text = rightValue,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 0, 0, 0),
+        };
+        valTxt.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
+        DockPanel.SetDock(valTxt, Dock.Right);
+        dp.Children.Add(valTxt);
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(new Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = GetProviderAccentBrush(provider),
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        left.Children.Add(new TextBlock
+        {
+            Text = TokenUsageProviderCatalog.GetDescriptor(provider).DisplayName,
+            FontSize = 11.5,
+            Foreground = TextSubtleBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        dp.Children.Add(left);
+        container.Children.Add(dp);
+    }
+
+    private static StackPanel BuildKpiProviderTooltip(
+        string title,
+        IReadOnlyList<ProviderUsageRow> orderedProviders,
+        bool byCost,
+        string? footerNote)
+    {
+        var panel = new StackPanel { MinWidth = 220 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 4),
+        });
+
+        foreach (var p in orderedProviders)
+        {
+            string val = byCost
+                ? $"{TokenPricing.FormatApproxUsd(p.CostUsd)} ({TokenPricing.FormatPercent(p.CostSharePercent)}) · {TokenPricing.FormatCompactTokens(p.TotalTokens)}"
+                : $"{TokenPricing.FormatCompactTokens(p.TotalTokens)} ({TokenPricing.FormatPercent(p.SharePercent)}) · {TokenPricing.FormatApproxUsd(p.CostUsd)}";
+            AddProviderTooltipRow(panel, p.Provider, val);
+        }
+
+        if (!string.IsNullOrWhiteSpace(footerNote))
+        {
+            panel.Children.Add(new Border
+            {
+                Height = 1,
+                Background = Freeze(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF)),
+                Margin = new Thickness(0, 6, 0, 4),
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = footerNote,
+                FontSize = 11,
+                Foreground = GoodBrush,
+            });
+        }
+
+        return panel;
+    }
+
+    private static StackPanel BuildKpiCacheTooltip(IReadOnlyList<ProviderUsageRow> orderedProviders)
+    {
+        var panel = new StackPanel { MinWidth = 210 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Кэш-хит по провайдерам",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 4),
+        });
+
+        foreach (var p in orderedProviders)
+        {
+            string val = $"{TokenPricing.FormatPercent(p.CacheHitPercent)} · R {TokenPricing.FormatCompactTokens(p.CacheReadTokens)}";
+            AddProviderTooltipRow(panel, p.Provider, val);
+        }
+
+        return panel;
+    }
+
+    private static StackPanel BuildWorkspaceProviderTooltip(
+        string workspaceName,
+        long totalTokens,
+        double totalCostUsd,
+        IReadOnlyList<ProviderMetricSlice> orderedSlices)
+    {
+        var panel = new StackPanel { MinWidth = 215 };
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var sumTxt = new TextBlock
+        {
+            Text = $"{TokenPricing.FormatCompactTokens(totalTokens)} · {TokenPricing.FormatApproxUsd(totalCostUsd)}",
+            FontSize = 11,
+            Foreground = TextSubtleBrush,
+            Margin = new Thickness(10, 0, 0, 0),
+        };
+        sumTxt.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
+        DockPanel.SetDock(sumTxt, Dock.Right);
+        head.Children.Add(sumTxt);
+        head.Children.Add(new TextBlock
+        {
+            Text = workspaceName,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+        });
+        panel.Children.Add(head);
+
+        double denom = Math.Max(1.0, orderedSlices.Sum(s => (double)s.TotalTokens));
+        foreach (var s in orderedSlices)
+        {
+            if (s.TotalTokens <= 0)
+                continue;
+            double pct = (s.TotalTokens * 100.0) / denom;
+            string right = $"{TokenPricing.FormatCompactTokens(s.TotalTokens)} ({Math.Round(pct):0}%) · {TokenPricing.FormatApproxUsd(s.CostUsd)}";
+            AddProviderTooltipRow(panel, s.Provider, right);
+        }
+
+        return panel;
     }
 
     private static Brush GetSurfaceDotBrush(SessionSurfaceKind surface) => surface switch

@@ -5,7 +5,7 @@ using System.Linq;
 namespace CockpitOverlay.Core;
 
 /// <summary>
-/// Abstraction for a local token-usage provider (Antigravity now, Codex / Claude in future).
+/// Abstraction for a local token-usage provider (Antigravity, Codex, Claude).
 /// </summary>
 public interface ITokenUsageProvider
 {
@@ -47,13 +47,65 @@ public sealed class AntigravityTokenUsageProvider : ITokenUsageProvider
 }
 
 /// <summary>
-/// Placeholder provider descriptor for upcoming Codex and Claude Code token analytics.
+/// Codex provider backed by <see cref="CodexTokenUsageScanner"/> across ~/.codex SQLite and rollout JSONL stores.
+/// </summary>
+public sealed class CodexTokenUsageProvider : ITokenUsageProvider
+{
+    private readonly CodexTokenUsageScanner scanner;
+    private readonly Func<string?> getCustomCodexDir;
+
+    public CodexTokenUsageProvider(
+        CodexTokenUsageScanner scanner,
+        Func<string?>? getCustomCodexDir = null)
+    {
+        this.scanner = scanner;
+        this.getCustomCodexDir = getCustomCodexDir ?? (() => null);
+    }
+
+    public TokenProviderDescriptor Descriptor { get; } =
+        TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Codex);
+
+    public TokenScanReport Scan(bool forceRescan) =>
+        scanner.Scan(getCustomCodexDir(), forceRescan);
+
+    public void ReleaseMemoryCache() =>
+        scanner.ReleaseMemoryCache();
+}
+
+/// <summary>
+/// Claude Code provider backed by <see cref="ClaudeTokenUsageScanner"/> across ~/.claude/projects transcripts.
+/// </summary>
+public sealed class ClaudeTokenUsageProvider : ITokenUsageProvider
+{
+    private readonly ClaudeTokenUsageScanner scanner;
+    private readonly Func<string?> getCustomClaudeDir;
+
+    public ClaudeTokenUsageProvider(
+        ClaudeTokenUsageScanner scanner,
+        Func<string?>? getCustomClaudeDir = null)
+    {
+        this.scanner = scanner;
+        this.getCustomClaudeDir = getCustomClaudeDir ?? (() => null);
+    }
+
+    public TokenProviderDescriptor Descriptor { get; } =
+        TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Claude);
+
+    public TokenScanReport Scan(bool forceRescan) =>
+        scanner.Scan(getCustomClaudeDir(), forceRescan);
+
+    public void ReleaseMemoryCache() =>
+        scanner.ReleaseMemoryCache();
+}
+
+/// <summary>
+/// Placeholder provider descriptor for disabled/unimplemented providers in tests or future integrations.
 /// </summary>
 public sealed class PlannedTokenUsageProvider : ITokenUsageProvider
 {
     public PlannedTokenUsageProvider(TokenProviderDescriptor descriptor)
     {
-        Descriptor = descriptor;
+        Descriptor = descriptor with { Availability = TokenProviderAvailability.ComingSoon };
     }
 
     public TokenProviderDescriptor Descriptor { get; }
@@ -99,8 +151,8 @@ public static class TokenUsageProviderCatalog
         Id: "codex",
         DisplayName: "Codex",
         AccentHex: "#34D399",
-        Availability: TokenProviderAvailability.ComingSoon,
-        SummaryDescription: "Разбор локальных сессий Codex CLI и App Server (токены, кэш, стоимость, модели)",
+        Availability: TokenProviderAvailability.Ready,
+        SummaryDescription: "Локальные сессии Codex (~/.codex/state_*.sqlite и sessions/*.jsonl)",
         ExpectedDataSourceHint: "~/.codex/sessions",
         Capabilities: new TokenProviderCapabilities(
             SupportsCacheMetrics: true,
@@ -114,8 +166,8 @@ public static class TokenUsageProviderCatalog
         Id: "claude",
         DisplayName: "Claude",
         AccentHex: "#E08B5A",
-        Availability: TokenProviderAvailability.ComingSoon,
-        SummaryDescription: "Разбор транскриптов Claude Code (input/output, cache read/write, сессии, стоимость)",
+        Availability: TokenProviderAvailability.Ready,
+        SummaryDescription: "Локальные транскрипты Claude Code (~/.claude/projects/**/*.jsonl)",
         ExpectedDataSourceHint: "~/.claude/projects",
         Capabilities: new TokenProviderCapabilities(
             SupportsCacheMetrics: true,
@@ -134,11 +186,15 @@ public static class TokenUsageProviderCatalog
     public static IReadOnlyList<ITokenUsageProvider> CreateDefaultProviders(
         TokenUsageScanner antigravityScanner,
         Func<string?> getCustomIdeDir,
-        Func<string?> getCustomCliDir) =>
+        Func<string?> getCustomCliDir,
+        CodexTokenUsageScanner? codexScanner = null,
+        Func<string?>? getCustomCodexDir = null,
+        ClaudeTokenUsageScanner? claudeScanner = null,
+        Func<string?>? getCustomClaudeDir = null) =>
     [
         new AntigravityTokenUsageProvider(antigravityScanner, getCustomIdeDir, getCustomCliDir),
-        new PlannedTokenUsageProvider(CodexDescriptor),
-        new PlannedTokenUsageProvider(ClaudeDescriptor),
+        new CodexTokenUsageProvider(codexScanner ?? new CodexTokenUsageScanner(), getCustomCodexDir),
+        new ClaudeTokenUsageProvider(claudeScanner ?? new ClaudeTokenUsageScanner(), getCustomClaudeDir),
     ];
 
     public static int CountImplemented(IEnumerable<ITokenUsageProvider> providers) =>

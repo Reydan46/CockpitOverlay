@@ -49,8 +49,10 @@ public static class TokenPricing
 
         if (ContainsIgnoreCase(modelDisplayName, providerName, "gpt")
             || ContainsIgnoreCase(modelDisplayName, providerName, "openai")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "codex")
             || ContainsIgnoreCase(modelDisplayName, providerName, "o1")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "o3"))
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o3")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o4"))
         {
             if (ContainsIgnoreCase(modelDisplayName, providerName, "mini")
                 || ContainsIgnoreCase(modelDisplayName, providerName, "nano"))
@@ -77,8 +79,10 @@ public static class TokenPricing
 
         if (ContainsIgnoreCase(modelDisplayName, providerName, "gpt")
             || ContainsIgnoreCase(modelDisplayName, providerName, "openai")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "codex")
             || ContainsIgnoreCase(modelDisplayName, providerName, "o1")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "o3"))
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o3")
+            || ContainsIgnoreCase(modelDisplayName, providerName, "o4"))
             return OpenAiContextWindowTokens;
 
         return GeminiContextWindowTokens;

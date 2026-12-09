@@ -1096,6 +1096,19 @@ public sealed class TokenUsageScanner
         }
         catch { }
 
+        if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            s = @"\\" + s[@"\\?\UNC\".Length..];
+        else if (s.StartsWith(@"\\?\", StringComparison.Ordinal))
+            s = s[@"\\?\".Length..];
+
+        if (s.StartsWith("/mnt/", StringComparison.OrdinalIgnoreCase)
+            && s.Length >= 6
+            && char.IsAsciiLetter(s[5])
+            && (s.Length == 6 || s[6] == '/'))
+        {
+            s = $"{char.ToUpperInvariant(s[5])}:{s[6..]}";
+        }
+
         s = s.Replace('/', '\\').TrimEnd('\\');
         if (s.Length >= 2 && char.IsLetter(s[0]) && s[1] == ':')
             s = char.ToUpperInvariant(s[0]) + s[1..];
@@ -1143,7 +1156,11 @@ public sealed class TokenUsageScanner
     internal static string ResolveTitle(string conversationId, string? title, string? preview, string? agentName)
     {
         if (!string.IsNullOrWhiteSpace(title))
-            return title!.Trim();
+        {
+            var sanitized = SanitizeSingleLineTitle(title!, maxLength: 96, stripContextPrefix: false);
+            if (!string.IsNullOrEmpty(sanitized))
+                return sanitized;
+        }
 
         if (!string.IsNullOrWhiteSpace(preview))
         {
@@ -1151,14 +1168,9 @@ public sealed class TokenUsageScanner
             if (!p.StartsWith("You did not call any tools", StringComparison.OrdinalIgnoreCase)
                 && !p.StartsWith("This is a system-generated message", StringComparison.OrdinalIgnoreCase))
             {
-                var firstLine = p.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-                if (!string.IsNullOrWhiteSpace(firstLine))
-                {
-                    if (firstLine.StartsWith("Контекст:", StringComparison.OrdinalIgnoreCase))
-                        firstLine = firstLine["Контекст:".Length..].Trim();
-
-                    return firstLine.Length > 68 ? firstLine[..65].TrimEnd() + "…" : firstLine;
-                }
+                var sanitized = SanitizeSingleLineTitle(p, maxLength: 68, stripContextPrefix: true);
+                if (!string.IsNullOrEmpty(sanitized))
+                    return sanitized;
             }
         }
 
@@ -1167,6 +1179,26 @@ public sealed class TokenUsageScanner
             return $"{agentName} #{shortId}";
 
         return $"#{shortId}";
+    }
+
+    private static string SanitizeSingleLineTitle(string raw, int maxLength, bool stripContextPrefix)
+    {
+        var firstLine = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .FirstOrDefault(l => l.Length > 0);
+        if (string.IsNullOrWhiteSpace(firstLine))
+            return string.Empty;
+
+        if (stripContextPrefix && firstLine.StartsWith("Контекст:", StringComparison.OrdinalIgnoreCase))
+            firstLine = firstLine["Контекст:".Length..].Trim();
+
+        var collapsed = string.Join(' ', firstLine.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (string.IsNullOrEmpty(collapsed))
+            return string.Empty;
+
+        return collapsed.Length > maxLength
+            ? collapsed[..Math.Max(1, maxLength - 3)].TrimEnd() + "…"
+            : collapsed;
     }
 
     public static string ShortConversationId(string conversationId)

@@ -50,6 +50,10 @@ public sealed class OverlayConfig
     public const string PopupBlurAcrylic = "acrylic";
     public const string PopupBlurSimple = "blur";
     public const string PopupBlurOff = "off";
+    public const string DashboardProviderAll = "all";
+    public const string DashboardProviderAntigravity = "antigravity";
+    public const string DashboardProviderCodex = "codex";
+    public const string DashboardProviderClaude = "claude";
     public const int MinPopupOpacity = 20;
     public const int MaxPopupOpacity = 100;
     public const int DefaultPopupOpacity = 55;
@@ -91,6 +95,9 @@ public sealed class OverlayConfig
     public string SwitchPlatform { get; set; } = CockpitProtocol.AntigravityIdePlatform;
     public string? AntigravityDataDir { get; set; } = null;
     public string? AntigravityCliDataDir { get; set; } = null;
+    public string? CodexDataDir { get; set; } = null;
+    public string? ClaudeDataDir { get; set; } = null;
+    public string DashboardProvider { get; set; } = DashboardProviderAll;
     public double DashboardZoom { get; set; } = 1.0;
     public string PopupBlurMode { get; set; } = PopupBlurAcrylic;
     public int PopupOpacity { get; set; } = DefaultPopupOpacity;
@@ -164,6 +171,34 @@ public sealed class OverlayConfig
         return PopupBlurAcrylic;
     }
 
+    public static string NormalizeDashboardProvider(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.Equals(trimmed, DashboardProviderAntigravity, StringComparison.OrdinalIgnoreCase))
+            return DashboardProviderAntigravity;
+        if (string.Equals(trimmed, DashboardProviderCodex, StringComparison.OrdinalIgnoreCase))
+            return DashboardProviderCodex;
+        if (string.Equals(trimmed, DashboardProviderClaude, StringComparison.OrdinalIgnoreCase))
+            return DashboardProviderClaude;
+        return DashboardProviderAll;
+    }
+
+    public static TokenProviderKind? ParseDashboardProvider(string? value) => NormalizeDashboardProvider(value) switch
+    {
+        DashboardProviderAntigravity => TokenProviderKind.Antigravity,
+        DashboardProviderCodex => TokenProviderKind.Codex,
+        DashboardProviderClaude => TokenProviderKind.Claude,
+        _ => null,
+    };
+
+    public static string FormatDashboardProvider(TokenProviderKind? provider) => provider switch
+    {
+        TokenProviderKind.Antigravity => DashboardProviderAntigravity,
+        TokenProviderKind.Codex => DashboardProviderCodex,
+        TokenProviderKind.Claude => DashboardProviderClaude,
+        _ => DashboardProviderAll,
+    };
+
     public void Normalize()
     {
         if (WidgetOffset < 0) WidgetOffset = 0;
@@ -214,6 +249,9 @@ public sealed class OverlayConfig
         CockpitDataDir = string.IsNullOrWhiteSpace(CockpitDataDir) ? null : CockpitDataDir.Trim();
         AntigravityDataDir = string.IsNullOrWhiteSpace(AntigravityDataDir) ? null : AntigravityDataDir.Trim();
         AntigravityCliDataDir = string.IsNullOrWhiteSpace(AntigravityCliDataDir) ? null : AntigravityCliDataDir.Trim();
+        CodexDataDir = string.IsNullOrWhiteSpace(CodexDataDir) ? null : CodexDataDir.Trim();
+        ClaudeDataDir = string.IsNullOrWhiteSpace(ClaudeDataDir) ? null : ClaudeDataDir.Trim();
+        DashboardProvider = NormalizeDashboardProvider(DashboardProvider);
         CodexPollIntervalSeconds = Math.Clamp(CodexPollIntervalSeconds, MinCodexPollIntervalSeconds, MaxCodexPollIntervalSeconds);
         ClaudePollIntervalSeconds = Math.Clamp(ClaudePollIntervalSeconds, MinClaudePollIntervalSeconds, MaxClaudePollIntervalSeconds);
         CodexCliPath = string.IsNullOrWhiteSpace(CodexCliPath) ? null : CodexCliPath.Trim();

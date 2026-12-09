@@ -17,7 +17,9 @@ public sealed class UiHostController : IDisposable
 {
     private readonly Application app;
     private readonly UiHostOptions options;
-    private readonly TokenUsageScanner tokenScanner = new(ResolveStableTokenCachePath());
+    private readonly TokenUsageScanner tokenScanner = new(ResolveStableTokenCachePath("token-usage-cache.json"));
+    private readonly CodexTokenUsageScanner codexTokenScanner = new(ResolveStableTokenCachePath("token-usage-cache-codex.json"));
+    private readonly ClaudeTokenUsageScanner claudeTokenScanner = new(ResolveStableTokenCachePath("token-usage-cache-claude.json"));
     private readonly DispatcherTimer idleExitTimer;
     private readonly DispatcherTimer configSaveTimer;
     private readonly CancellationTokenSource cts = new();
@@ -244,13 +246,13 @@ public sealed class UiHostController : IDisposable
         CheckExitOrIdle();
     }
 
-    private static string? ResolveStableTokenCachePath()
+    private static string? ResolveStableTokenCachePath(string fileName)
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(localAppData))
             return null;
 
-        return Path.Combine(localAppData, "CockpitOverlay", "token-usage-cache.json");
+        return Path.Combine(localAppData, "CockpitOverlay", fileName);
     }
 
     private void OpenDashboard(bool reloadConfig = true)
@@ -274,24 +276,50 @@ public sealed class UiHostController : IDisposable
             config = OverlayConfig.Load(options.ConfigPath);
 
         lastDashboardOpenedTick = Environment.TickCount64;
-        tokenWindow = new TokenUsageWindow(
+        var dashboardProviders = TokenUsageProviderCatalog.CreateDefaultProviders(
             tokenScanner,
             () => config.AntigravityDataDir,
             () => config.AntigravityCliDataDir,
-            config.DashboardZoom);
+            codexTokenScanner,
+            () => config.CodexDataDir,
+            claudeTokenScanner,
+            () => config.ClaudeDataDir);
+
+        tokenWindow = new TokenUsageWindow(
+            dashboardProviders,
+            config.DashboardZoom,
+            config.DashboardProvider);
         tokenWindow.ZoomChanged += z =>
         {
-            config.DashboardZoom = z;
-            config.Save(options.ConfigPath);
+            var latest = OverlayConfig.Load(options.ConfigPath);
+            latest.DashboardZoom = z;
+            latest.Save(options.ConfigPath);
+            config = latest;
+            SendToHost(new UiToHostMessage { Type = "config_changed" });
+        };
+        tokenWindow.ProviderChanged += p =>
+        {
+            var latest = OverlayConfig.Load(options.ConfigPath);
+            latest.DashboardProvider = OverlayConfig.FormatDashboardProvider(p);
+            latest.Save(options.ConfigPath);
+            config = latest;
+            SendToHost(new UiToHostMessage { Type = "config_changed" });
         };
         tokenWindow.Closed += (_, _) =>
         {
             tokenWindow = null;
-            tokenScanner.ReleaseMemoryCache();
+            ReleaseAllTokenScannerCaches();
             CheckExitOrIdle();
         };
         tokenWindow.Show();
         BringWindowToFront(tokenWindow);
+    }
+
+    private void ReleaseAllTokenScannerCaches()
+    {
+        tokenScanner.ReleaseMemoryCache();
+        codexTokenScanner.ReleaseMemoryCache();
+        claudeTokenScanner.ReleaseMemoryCache();
     }
 
     private void OpenAppearance(AnchorRectDto? anchor)
@@ -441,7 +469,7 @@ public sealed class UiHostController : IDisposable
         try { popup?.Close(); } catch { }
         popup = null;
 
-        tokenScanner.ReleaseMemoryCache();
+        ReleaseAllTokenScannerCaches();
 
         try { cts.Cancel(); } catch { }
         pipeClient?.Dispose();

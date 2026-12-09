@@ -40,6 +40,49 @@ public sealed record TokenDashboardFilter
 
 public sealed record WorkspaceOption(string Key, string Label);
 
+public sealed record ProviderMetricSlice(
+    TokenProviderKind Provider,
+    long InputTokens,
+    long ThinkingTokens,
+    long OutputTokens,
+    long CacheTokens,
+    int TurnCount,
+    double CostUsd)
+{
+    public long TotalTokens => InputTokens + ThinkingTokens + OutputTokens + CacheTokens;
+
+    public double GetMetricValue(ChartMetricKind metric) => metric switch
+    {
+        ChartMetricKind.InputTokens => InputTokens,
+        ChartMetricKind.ThinkingTokens => ThinkingTokens,
+        ChartMetricKind.OutputTokens => OutputTokens,
+        ChartMetricKind.CacheTokens => CacheTokens,
+        ChartMetricKind.TurnCount => TurnCount,
+        ChartMetricKind.CostUsd => CostUsd,
+        _ => TotalTokens,
+    };
+}
+
+public sealed record ProviderUsageRow(
+    TokenProviderKind Provider,
+    string DisplayName,
+    int SessionCount,
+    int TurnCount,
+    long InputTokens,
+    long ThinkingTokens,
+    long OutputTokens,
+    long CacheReadTokens,
+    long CacheWriteTokens,
+    long TotalTokens,
+    double CostUsd,
+    double SharePercent,
+    double CostSharePercent,
+    double CacheHitPercent,
+    bool HasSpeedData = false)
+{
+    public long CacheTokens => CacheReadTokens + CacheWriteTokens;
+}
+
 public sealed record ChartBucketPoint(
     DateTime BucketStartLocal,
     string AxisLabel,
@@ -54,12 +97,14 @@ public sealed record ChartBucketPoint(
     long StreamDurationMs = 0,
     int TimedCallCount = 0,
     long TimedGeneratedTokens = 0,
-    TokenProviderKind Provider = TokenProviderKind.Antigravity)
+    TokenProviderKind Provider = TokenProviderKind.Antigravity,
+    IReadOnlyList<ProviderMetricSlice>? ProviderBreakdown = null)
 {
     public long TotalTokens => InputTokens + ThinkingTokens + OutputTokens + CacheTokens;
     public double TokensPerSecond => TokenUsageAggregator.ComputeStreamTokensPerSec(TimedGeneratedTokens, StreamDurationMs);
     public double E2ETokensPerSecond => TokenUsageAggregator.ComputeE2ETokensPerSec(TimedGeneratedTokens, TtftMs, StreamDurationMs);
     public double AvgTtftSeconds => TokenUsageAggregator.ComputeAvgTtftSeconds(TtftMs, TimedCallCount);
+    public IReadOnlyList<ProviderMetricSlice> Providers => ProviderBreakdown ?? Array.Empty<ProviderMetricSlice>();
 
     public double GetMetricValue(ChartMetricKind metric) => metric switch
     {
@@ -85,7 +130,12 @@ public sealed record HeatmapDayCell(
     double CostUsd,
     int IntensityLevel,
     double TokensPerSecond = 0.0,
-    double AvgTtftSeconds = 0.0);
+    double AvgTtftSeconds = 0.0,
+    TokenProviderKind? DominantProvider = null,
+    IReadOnlyList<ProviderMetricSlice>? ProviderBreakdown = null)
+{
+    public IReadOnlyList<ProviderMetricSlice> Providers => ProviderBreakdown ?? Array.Empty<ProviderMetricSlice>();
+}
 
 public sealed record HeatmapSummary(
     int ActiveDaysCount,
@@ -126,7 +176,11 @@ public sealed record WorkspaceUsageRow(
     long TotalTokens,
     double CostUsd,
     double SharePercent,
-    double CacheHitPercent = 0.0);
+    double CacheHitPercent = 0.0,
+    IReadOnlyList<ProviderMetricSlice>? ProviderBreakdown = null)
+{
+    public IReadOnlyList<ProviderMetricSlice> Providers => ProviderBreakdown ?? Array.Empty<ProviderMetricSlice>();
+}
 
 public sealed record SurfaceUsageRow(
     SessionSurfaceKind Surface,
@@ -234,10 +288,32 @@ public sealed record TokenDashboardSnapshot(
     double AvgTtftSeconds = 0.0,
     long TotalStreamDurationMs = 0,
     long TotalTtftMs = 0,
-    double CacheSavingsUsd = 0.0);
+    double CacheSavingsUsd = 0.0,
+    IReadOnlyList<ProviderUsageRow>? ProviderRows = null)
+{
+    public IReadOnlyList<ProviderUsageRow> Providers => ProviderRows ?? Array.Empty<ProviderUsageRow>();
+}
 
 public static class TokenUsageAggregator
 {
+    public static IReadOnlyList<ProviderMetricSlice> OrderProviderSlicesDescending(
+        IReadOnlyList<ProviderMetricSlice> slices,
+        ChartMetricKind metric = ChartMetricKind.TotalTokens)
+    {
+        if (slices.Count <= 1)
+            return slices;
+
+        var sortMetric = metric is ChartMetricKind.TokensPerSecond or ChartMetricKind.AvgTtftSeconds
+            ? ChartMetricKind.TotalTokens
+            : metric;
+
+        return slices
+            .OrderByDescending(s => s.GetMetricValue(sortMetric))
+            .ThenByDescending(s => s.TotalTokens)
+            .ThenByDescending(s => s.CostUsd)
+            .ThenBy(s => (int)s.Provider)
+            .ToList();
+    }
     public static double ComputeStreamTokensPerSec(long timedGeneratedTokens, long streamDurationMs) =>
         streamDurationMs > 0 && timedGeneratedTokens > 0
             ? (timedGeneratedTokens * 1000.0) / streamDurationMs
@@ -255,10 +331,19 @@ public static class TokenUsageAggregator
         timedCallCount > 0 && ttftMs > 0
             ? (ttftMs / 1000.0) / timedCallCount
             : 0.0;
-    public static string GetSurfaceLabel(SessionSurfaceKind surface) => surface switch
+    public static string GetSurfaceLabel(SessionSurfaceKind surface) =>
+        GetSurfaceLabel(surface, provider: null);
+
+    public static string GetSurfaceLabel(SessionSurfaceKind surface, TokenProviderKind? provider) => surface switch
     {
         SessionSurfaceKind.VsCode => "VS Code",
-        SessionSurfaceKind.Cli => "CLI (agy)",
+        SessionSurfaceKind.Cli => provider switch
+        {
+            TokenProviderKind.Antigravity => "CLI (agy)",
+            TokenProviderKind.Codex => "CLI (codex)",
+            TokenProviderKind.Claude => "CLI (claude)",
+            _ => "CLI",
+        },
         SessionSurfaceKind.T3 => "T3 Code",
         SessionSurfaceKind.Subagent => "Субагент",
         SessionSurfaceKind.Swarm => "Рой (Swarm)",
@@ -388,6 +473,7 @@ public static class TokenUsageAggregator
         var activeDays = new HashSet<DateTime>();
         var modelAggs = new Dictionary<string, ModelAccumulator>(StringComparer.OrdinalIgnoreCase);
         var workspaceAggs = new Dictionary<string, WorkspaceAccumulator>(StringComparer.OrdinalIgnoreCase);
+        var providerAggs = new Dictionary<TokenProviderKind, ProviderAccumulator>();
         var surfaceAggs = new Dictionary<SessionSurfaceKind, SurfaceAccumulator>
         {
             [SessionSurfaceKind.VsCode] = new(),
@@ -460,6 +546,7 @@ public static class TokenUsageAggregator
                         curHm.StreamDurationMs += b.StreamDurationMs;
                         curHm.TimedCallCount += b.TimedCallCount;
                         curHm.TimedGeneratedTokens += b.TimedGeneratedTokens;
+                        curHm.AddProvider(s.Provider, b.InputTokens, b.ThinkingTokens, b.OutputTokens, b.TotalCacheTokens, b.CallCount, bCost);
                     }
                 }
 
@@ -546,6 +633,7 @@ public static class TokenUsageAggregator
                     ca.StreamDurationMs += b.StreamDurationMs;
                     ca.TimedCallCount += b.TimedCallCount;
                     ca.TimedGeneratedTokens += b.TimedGeneratedTokens;
+                    ca.AddProvider(s.Provider, b.InputTokens, b.ThinkingTokens, b.OutputTokens, b.TotalCacheTokens, b.CallCount, bCost);
                 }
             }
 
@@ -594,6 +682,24 @@ public static class TokenUsageAggregator
             wa.CacheTokens += sTotalCache;
             wa.CacheReadTokens += sCacheR;
             wa.CostUsd += sCost;
+            wa.AddProvider(s.Provider, sIn, sThink, sOut, sTotalCache, sTurns, sCost);
+
+            // Provider accumulator
+            if (!providerAggs.TryGetValue(s.Provider, out var pa))
+            {
+                pa = new ProviderAccumulator(s.Provider);
+                providerAggs[s.Provider] = pa;
+            }
+            pa.SessionCount++;
+            pa.TurnCount += sTurns;
+            pa.InputTokens += sIn;
+            pa.ThinkingTokens += sThink;
+            pa.OutputTokens += sOut;
+            pa.CacheReadTokens += sCacheR;
+            pa.CacheWriteTokens += sCacheW;
+            pa.CostUsd += sCost;
+            if (sStreamMs > 0 && sTimedGenTokens > 0)
+                pa.HasSpeedData = true;
 
             // Surface accumulator
             var sa = surfaceAggs[s.Surface];
@@ -643,7 +749,7 @@ public static class TokenUsageAggregator
                 WorkspaceName: s.WorkspaceName,
                 WorkspacePath: s.WorkspacePath,
                 Surface: s.Surface,
-                SurfaceLabel: GetSurfaceLabel(s.Surface),
+                SurfaceLabel: GetSurfaceLabel(s.Surface, s.Provider),
                 DataState: s.DataState,
                 AgentName: s.AgentName,
                 ParentConversationId: s.ParentConversationId,
@@ -734,11 +840,45 @@ public static class TokenUsageAggregator
                     TotalTokens: tot,
                     CostUsd: w.CostUsd,
                     SharePercent: pct,
-                    CacheHitPercent: cacheHitPct);
+                    CacheHitPercent: cacheHitPct,
+                    ProviderBreakdown: BuildProviderSlices(w.ProviderMap));
             })
             .OrderByDescending(w => w.TotalTokens)
             .ThenByDescending(w => w.SessionCount)
             .ThenBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var providerRows = providerAggs.Values
+            .Select(p =>
+            {
+                long cacheTot = p.CacheReadTokens + p.CacheWriteTokens;
+                long tot = p.InputTokens + p.ThinkingTokens + p.OutputTokens + cacheTot;
+                double sharePct = grandTotalTokens > 0 ? (tot * 100.0) / grandTotalTokens : 0.0;
+                double costSharePct = totalCost > 0 ? (p.CostUsd * 100.0) / totalCost : 0.0;
+                long promptDenom = p.InputTokens + cacheTot;
+                double cacheHitPct = promptDenom > 0 ? (p.CacheReadTokens * 100.0) / promptDenom : 0.0;
+                return new ProviderUsageRow(
+                    Provider: p.Provider,
+                    DisplayName: TokenUsageProviderCatalog.GetDescriptor(p.Provider).DisplayName,
+                    SessionCount: p.SessionCount,
+                    TurnCount: p.TurnCount,
+                    InputTokens: p.InputTokens,
+                    ThinkingTokens: p.ThinkingTokens,
+                    OutputTokens: p.OutputTokens,
+                    CacheReadTokens: p.CacheReadTokens,
+                    CacheWriteTokens: p.CacheWriteTokens,
+                    TotalTokens: tot,
+                    CostUsd: p.CostUsd,
+                    SharePercent: sharePct,
+                    CostSharePercent: costSharePct,
+                    CacheHitPercent: cacheHitPct,
+                    HasSpeedData: p.HasSpeedData);
+            })
+            .Where(p => p.TotalTokens > 0 || p.SessionCount > 0)
+            .OrderByDescending(p => p.TotalTokens)
+            .ThenByDescending(p => p.CostUsd)
+            .ThenByDescending(p => p.SessionCount)
+            .ThenBy(p => (int)p.Provider)
             .ToList();
 
         var orderedSurfaces = new[]
@@ -757,7 +897,7 @@ public static class TokenUsageAggregator
                 double pct = grandTotalTokens > 0 ? (tot * 100.0) / grandTotalTokens : 0.0;
                 return new SurfaceUsageRow(
                     Surface: sk,
-                    Label: GetSurfaceLabel(sk),
+                    Label: GetSurfaceLabel(sk, filter.Provider),
                     SessionCount: sa.SessionCount,
                     TurnCount: sa.TurnCount,
                     InputTokens: sa.InputTokens,
@@ -832,7 +972,8 @@ public static class TokenUsageAggregator
             AvgTtftSeconds: avgTtftSec,
             TotalStreamDurationMs: totalStreamMs,
             TotalTtftMs: totalTtftMs,
-            CacheSavingsUsd: totalCacheSavingsUsd);
+            CacheSavingsUsd: totalCacheSavingsUsd,
+            ProviderRows: providerRows);
     }
 
     private static bool MatchesSearch(SessionUsageRow r, string q)
@@ -844,6 +985,7 @@ public static class TokenUsageAggregator
             || r.PrimaryModelLabel.Contains(q, StringComparison.OrdinalIgnoreCase)
             || r.ModelsTooltip.Contains(q, StringComparison.OrdinalIgnoreCase)
             || r.SurfaceLabel.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || TokenUsageProviderCatalog.GetDescriptor(r.Provider).DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase)
             || (!string.IsNullOrWhiteSpace(r.AgentName) && r.AgentName!.Contains(q, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -1077,6 +1219,8 @@ public static class TokenUsageAggregator
             double cost = 0.0;
             double tokPerSec = 0.0;
             double avgTtftSec = 0.0;
+            TokenProviderKind? dominantProvider = null;
+            IReadOnlyList<ProviderMetricSlice>? providerBreakdown = null;
             if (!outOfRange && dailyMap.TryGetValue(d, out var entry))
             {
                 tokens = entry.Tokens;
@@ -1084,6 +1228,12 @@ public static class TokenUsageAggregator
                 cost = entry.Cost;
                 tokPerSec = ComputeStreamTokensPerSec(entry.TimedGeneratedTokens, entry.StreamDurationMs);
                 avgTtftSec = ComputeAvgTtftSeconds(entry.TtftMs, entry.TimedCallCount);
+                if (tokens > 0 && entry.ProviderMap is { Count: > 0 })
+                {
+                    providerBreakdown = BuildProviderSlices(entry.ProviderMap);
+                    if (providerBreakdown.Count > 0)
+                        dominantProvider = providerBreakdown[0].Provider;
+                }
             }
 
             int level = ComputeIntensityLevel(tokens, peakTokens);
@@ -1097,7 +1247,9 @@ public static class TokenUsageAggregator
                 CostUsd: cost,
                 IntensityLevel: level,
                 TokensPerSecond: tokPerSec,
-                AvgTtftSeconds: avgTtftSec));
+                AvgTtftSeconds: avgTtftSec,
+                DominantProvider: dominantProvider,
+                ProviderBreakdown: providerBreakdown));
         }
 
         return new HeatmapSummary(
@@ -1218,7 +1370,8 @@ public static class TokenUsageAggregator
                     TtftMs: acc?.TtftMs ?? 0,
                     StreamDurationMs: acc?.StreamDurationMs ?? 0,
                     TimedCallCount: acc?.TimedCallCount ?? 0,
-                    TimedGeneratedTokens: acc?.TimedGeneratedTokens ?? 0));
+                    TimedGeneratedTokens: acc?.TimedGeneratedTokens ?? 0,
+                    ProviderBreakdown: BuildProviderSlices(acc?.ProviderMap)));
             }
             return list;
         }
@@ -1259,7 +1412,8 @@ public static class TokenUsageAggregator
                     TtftMs: acc?.TtftMs ?? 0,
                     StreamDurationMs: acc?.StreamDurationMs ?? 0,
                     TimedCallCount: acc?.TimedCallCount ?? 0,
-                    TimedGeneratedTokens: acc?.TimedGeneratedTokens ?? 0));
+                    TimedGeneratedTokens: acc?.TimedGeneratedTokens ?? 0,
+                    ProviderBreakdown: BuildProviderSlices(acc?.ProviderMap)));
             }
 
             return list;
@@ -1301,10 +1455,78 @@ public static class TokenUsageAggregator
                 TtftMs: acc?.TtftMs ?? 0,
                 StreamDurationMs: acc?.StreamDurationMs ?? 0,
                 TimedCallCount: acc?.TimedCallCount ?? 0,
-                TimedGeneratedTokens: acc?.TimedGeneratedTokens ?? 0));
+                TimedGeneratedTokens: acc?.TimedGeneratedTokens ?? 0,
+                ProviderBreakdown: BuildProviderSlices(acc?.ProviderMap)));
         }
 
         return list;
+    }
+
+    private static IReadOnlyList<ProviderMetricSlice> BuildProviderSlices(
+        Dictionary<TokenProviderKind, ProviderSliceAcc>? map)
+    {
+        if (map is null || map.Count == 0)
+            return Array.Empty<ProviderMetricSlice>();
+
+        var list = new List<ProviderMetricSlice>(map.Count);
+        foreach (var kv in map)
+        {
+            var a = kv.Value;
+            long total = a.InputTokens + a.ThinkingTokens + a.OutputTokens + a.CacheTokens;
+            if (total <= 0 && a.TurnCount <= 0 && a.CostUsd <= 0.0)
+                continue;
+
+            list.Add(new ProviderMetricSlice(
+                Provider: kv.Key,
+                InputTokens: a.InputTokens,
+                ThinkingTokens: a.ThinkingTokens,
+                OutputTokens: a.OutputTokens,
+                CacheTokens: a.CacheTokens,
+                TurnCount: a.TurnCount,
+                CostUsd: a.CostUsd));
+        }
+
+        if (list.Count > 1)
+        {
+            list.Sort(static (x, y) =>
+            {
+                int cmp = y.TotalTokens.CompareTo(x.TotalTokens);
+                if (cmp != 0) return cmp;
+                cmp = y.CostUsd.CompareTo(x.CostUsd);
+                if (cmp != 0) return cmp;
+                cmp = y.TurnCount.CompareTo(x.TurnCount);
+                if (cmp != 0) return cmp;
+                return ((int)x.Provider).CompareTo((int)y.Provider);
+            });
+        }
+
+        return list;
+    }
+
+    private sealed class ProviderSliceAcc
+    {
+        public long InputTokens { get; set; }
+        public long ThinkingTokens { get; set; }
+        public long OutputTokens { get; set; }
+        public long CacheTokens { get; set; }
+        public int TurnCount { get; set; }
+        public double CostUsd { get; set; }
+    }
+
+    private sealed class ProviderAccumulator
+    {
+        public TokenProviderKind Provider { get; }
+        public int SessionCount { get; set; }
+        public int TurnCount { get; set; }
+        public long InputTokens { get; set; }
+        public long ThinkingTokens { get; set; }
+        public long OutputTokens { get; set; }
+        public long CacheReadTokens { get; set; }
+        public long CacheWriteTokens { get; set; }
+        public double CostUsd { get; set; }
+        public bool HasSpeedData { get; set; }
+
+        public ProviderAccumulator(TokenProviderKind provider) => Provider = provider;
     }
 
     private sealed class HeatmapDailyAcc
@@ -1316,6 +1538,30 @@ public static class TokenUsageAggregator
         public long StreamDurationMs { get; set; }
         public int TimedCallCount { get; set; }
         public long TimedGeneratedTokens { get; set; }
+        public Dictionary<TokenProviderKind, ProviderSliceAcc>? ProviderMap { get; private set; }
+
+        public void AddProvider(
+            TokenProviderKind provider,
+            long input,
+            long thinking,
+            long output,
+            long cache,
+            int turns,
+            double costUsd)
+        {
+            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(3);
+            if (!ProviderMap.TryGetValue(provider, out var acc))
+            {
+                acc = new ProviderSliceAcc();
+                ProviderMap[provider] = acc;
+            }
+            acc.InputTokens += input;
+            acc.ThinkingTokens += thinking;
+            acc.OutputTokens += output;
+            acc.CacheTokens += cache;
+            acc.TurnCount += turns;
+            acc.CostUsd += costUsd;
+        }
     }
 
     private sealed class SessionModelAcc
@@ -1372,12 +1618,36 @@ public static class TokenUsageAggregator
         public long CacheTokens { get; set; }
         public long CacheReadTokens { get; set; }
         public double CostUsd { get; set; }
+        public Dictionary<TokenProviderKind, ProviderSliceAcc>? ProviderMap { get; private set; }
 
         public WorkspaceAccumulator(string key, string name, string fullPath)
         {
             Key = key;
             Name = name;
             FullPath = fullPath;
+        }
+
+        public void AddProvider(
+            TokenProviderKind provider,
+            long input,
+            long thinking,
+            long output,
+            long cache,
+            int turns,
+            double costUsd)
+        {
+            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(3);
+            if (!ProviderMap.TryGetValue(provider, out var acc))
+            {
+                acc = new ProviderSliceAcc();
+                ProviderMap[provider] = acc;
+            }
+            acc.InputTokens += input;
+            acc.ThinkingTokens += thinking;
+            acc.OutputTokens += output;
+            acc.CacheTokens += cache;
+            acc.TurnCount += turns;
+            acc.CostUsd += costUsd;
         }
     }
 
@@ -1404,5 +1674,29 @@ public static class TokenUsageAggregator
         public long StreamDurationMs { get; set; }
         public int TimedCallCount { get; set; }
         public long TimedGeneratedTokens { get; set; }
+        public Dictionary<TokenProviderKind, ProviderSliceAcc>? ProviderMap { get; private set; }
+
+        public void AddProvider(
+            TokenProviderKind provider,
+            long input,
+            long thinking,
+            long output,
+            long cache,
+            int turns,
+            double costUsd)
+        {
+            ProviderMap ??= new Dictionary<TokenProviderKind, ProviderSliceAcc>(3);
+            if (!ProviderMap.TryGetValue(provider, out var acc))
+            {
+                acc = new ProviderSliceAcc();
+                ProviderMap[provider] = acc;
+            }
+            acc.InputTokens += input;
+            acc.ThinkingTokens += thinking;
+            acc.OutputTokens += output;
+            acc.CacheTokens += cache;
+            acc.TurnCount += turns;
+            acc.CostUsd += costUsd;
+        }
     }
 }

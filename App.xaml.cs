@@ -34,6 +34,8 @@ public partial class App : Application
     private WidgetAppearanceWindow? appearanceWindow;
     private TokenUsageWindow? tokenWindow;
     private readonly TokenUsageScanner tokenScanner = new();
+    private readonly CodexTokenUsageScanner codexTokenScanner = new();
+    private readonly ClaudeTokenUsageScanner claudeTokenScanner = new();
     private TrayIcon? tray;
     private UiHostController? uiHostController;
 
@@ -517,14 +519,27 @@ public partial class App : Application
             return;
         }
 
-        tokenWindow = new TokenUsageWindow(
+        var dashboardProviders = TokenUsageProviderCatalog.CreateDefaultProviders(
             tokenScanner,
             () => config.AntigravityDataDir,
             () => config.AntigravityCliDataDir,
-            config.DashboardZoom);
+            codexTokenScanner,
+            () => config.CodexDataDir,
+            claudeTokenScanner,
+            () => config.ClaudeDataDir);
+
+        tokenWindow = new TokenUsageWindow(
+            dashboardProviders,
+            config.DashboardZoom,
+            config.DashboardProvider);
         tokenWindow.ZoomChanged += z =>
         {
             config.DashboardZoom = z;
+            config.Save(configPath);
+        };
+        tokenWindow.ProviderChanged += p =>
+        {
+            config.DashboardProvider = OverlayConfig.FormatDashboardProvider(p);
             config.Save(configPath);
         };
         tokenWindow.Closed += (_, _) =>
@@ -539,6 +554,8 @@ public partial class App : Application
     private void ReclaimDashboardMemory()
     {
         tokenScanner.ReleaseMemoryCache();
+        codexTokenScanner.ReleaseMemoryCache();
+        claudeTokenScanner.ReleaseMemoryCache();
         Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
         {
             if (tokenWindow is not null)

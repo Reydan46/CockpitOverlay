@@ -54,8 +54,12 @@ internal static class Program
         Run("TaskbarWidget: фиксированное позиционирование и конвертация offset при изменении трея", TestTaskbarWidgetFixedPosition);
         Run("TokenUsageScanner: ReleaseMemoryCache освобождает кэш в памяти с сохранением дискового кэша", TestTokenUsageScannerReleaseMemoryCache);
         Run("TokenUsageProviderCatalog & Aggregator: провайдеры Antigravity/Codex/Claude, фильтр и CacheSavingsUsd", TestTokenUsageProvidersAndFilter);
+        Run("TokenUsageAggregator: мультипровайдерные разбивки (KPI/график/хитмапа/папки и убывающая сортировка)", TestMultiProviderAggregationBreakdowns);
+        Run("CodexTokenUsageScanner: state SQLite, token_usage_record/token_count без дублей, субагенты и кэш", TestCodexTokenUsageScanner);
+        Run("ClaudeTokenUsageScanner: транскрипты JSONL, дедупликация message.id, thinking, субагенты и кэш", TestClaudeTokenUsageScanner);
         Run("TokenUsageScanner: параллельный скан 16 БД с WAL и source-gen кэшем без вычисляемых полей", TestParallelScannerWithWalAndCache);
         Run("TokenUsageWindow: XAML-инициализация в STA, вкладки, провайдеры, фильтры и зум", TestTokenUsageWindowLifecycle);
+        Run("TokenUsageWindow: мультипровайдер (Все/Antigravity/Codex/Claude) и запоминание вкладки (STA)", TestTokenUsageWindowMultiProviderPersistence);
         Run("TokenUsageWindow: скелетоны загрузки без сдвига макета и ленивые вкладки (STA)", TestTokenUsageWindowSkeletonLifecycle);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
@@ -457,6 +461,9 @@ internal static class Program
                   "claudePollIntervalSeconds": 99999,
                   "codexCliPath": "  C:\\bin\\codex.exe  ",
                   "claudeCliPath": "   ",
+                  "codexDataDir": "  D:\\data\\codex  ",
+                  "claudeDataDir": "   ",
+                  "dashboardProvider": "  CODEX  ",
                 }
                 """);
 
@@ -494,6 +501,14 @@ internal static class Program
             AssertEqual(cfg.ClaudePollIntervalSeconds, OverlayConfig.MaxClaudePollIntervalSeconds, "ClaudePollIntervalSeconds clamped to max");
             AssertEqual(cfg.CodexCliPath, @"C:\bin\codex.exe", "CodexCliPath trimmed");
             AssertEqual(cfg.ClaudeCliPath, (string?)null, "Whitespace ClaudeCliPath normalized to null");
+            AssertEqual(cfg.CodexDataDir, @"D:\data\codex", "CodexDataDir trimmed");
+            AssertEqual(cfg.ClaudeDataDir, (string?)null, "Whitespace ClaudeDataDir normalized to null");
+            AssertEqual(cfg.DashboardProvider, OverlayConfig.DashboardProviderCodex, "DashboardProvider normalized");
+            AssertEqual(OverlayConfig.NormalizeDashboardProvider("invalid"), OverlayConfig.DashboardProviderAll, "Invalid DashboardProvider falls back to all");
+            AssertEqual(OverlayConfig.ParseDashboardProvider("claude"), (TokenProviderKind?)TokenProviderKind.Claude, "ParseDashboardProvider claude");
+            AssertEqual(OverlayConfig.ParseDashboardProvider("all"), (TokenProviderKind?)null, "ParseDashboardProvider all");
+            AssertEqual(OverlayConfig.FormatDashboardProvider(TokenProviderKind.Codex), OverlayConfig.DashboardProviderCodex, "FormatDashboardProvider codex");
+            AssertEqual(OverlayConfig.FormatDashboardProvider(null), OverlayConfig.DashboardProviderAll, "FormatDashboardProvider null");
 
             cfg.WidgetOffset = 120;
             cfg.WidgetStyle = " BARS ";
@@ -521,9 +536,13 @@ internal static class Program
             cfg.CodexPollIntervalSeconds = 180;
             cfg.ClaudePollIntervalSeconds = 420;
             cfg.ClaudeCliPath = "  C:\\bin\\claude.exe  ";
+            cfg.ClaudeDataDir = "  E:\\claude  ";
+            cfg.DashboardProvider = " claude ";
             cfg.Save(path);
 
             var reloaded = OverlayConfig.Load(path);
+            AssertEqual(reloaded.DashboardProvider, OverlayConfig.DashboardProviderClaude, "Saved DashboardProvider");
+            AssertEqual(reloaded.ClaudeDataDir, @"E:\claude", "Saved ClaudeDataDir");
             AssertEqual(reloaded.WidgetOffset, 120, "Saved WidgetOffset");
             AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleBars, "Saved WidgetStyle normalized to bars");
             AssertEqual(reloaded.WidgetShowIcon, true, "Saved WidgetShowIcon");
@@ -812,6 +831,16 @@ internal static class Program
         AssertEqual(wsVsCode.FullPath, @"D:\Programming\Go\BUNKR", "Normalized VS Code path");
         AssertEqual(wsCli.FullPath, @"D:\Programming\Go\BUNKR", "Normalized CLI path");
         AssertEqual(wsVsCode.Name, "BUNKR", "Workspace leaf name");
+
+        var wsWsl = TokenUsageScanner.NormalizeWorkspace("/mnt/d/Programming/Go/BUNKR");
+        var wsUnc = TokenUsageScanner.NormalizeWorkspace(@"\\?\d:\Programming\Go\BUNKR\");
+        AssertEqual(wsWsl.FullPath, @"D:\Programming\Go\BUNKR", "Normalized WSL /mnt/d path");
+        AssertEqual(wsUnc.FullPath, @"D:\Programming\Go\BUNKR", "Normalized UNC \\\\?\\ path");
+
+        var singleLineTitle = TokenUsageScanner.ResolveTitle("id-1", "Первая строка   заголовка\nВторая строка\nТретья", null, null);
+        AssertEqual(singleLineTitle, "Первая строка заголовка", "ResolveTitle strips newlines and collapses whitespace");
+        var cappedTitle = TokenUsageScanner.ResolveTitle("id-2", new string('A', 120), null, null);
+        Assert(cappedTitle.Length <= 96 && cappedTitle.EndsWith('…'), "ResolveTitle truncates oversized titles");
     }
 
     private static void TestTokenPricingAndFormatting()
@@ -1699,17 +1728,24 @@ internal static class Program
         var tempScanner = new TokenUsageScanner(null);
         var defaultProviders = TokenUsageProviderCatalog.CreateDefaultProviders(tempScanner, () => null, () => null);
         AssertEqual(defaultProviders.Count, 3, "Default providers count (Antigravity, Codex, Claude)");
-        AssertEqual(TokenUsageProviderCatalog.CountImplemented(defaultProviders), 1, "Currently 1 implemented provider");
+        AssertEqual(TokenUsageProviderCatalog.CountImplemented(defaultProviders), 3, "All 3 providers are implemented (Ready)");
         AssertEqual(defaultProviders[0].Descriptor.Kind, TokenProviderKind.Antigravity, "Provider 0 is Antigravity");
         AssertEqual(defaultProviders[0].Descriptor.Availability, TokenProviderAvailability.Ready, "Antigravity Ready");
         AssertEqual(defaultProviders[1].Descriptor.Kind, TokenProviderKind.Codex, "Provider 1 is Codex");
-        AssertEqual(defaultProviders[1].Descriptor.Availability, TokenProviderAvailability.ComingSoon, "Codex ComingSoon");
+        AssertEqual(defaultProviders[1].Descriptor.Availability, TokenProviderAvailability.Ready, "Codex Ready");
         AssertEqual(defaultProviders[2].Descriptor.Kind, TokenProviderKind.Claude, "Provider 2 is Claude");
-        AssertEqual(defaultProviders[2].Descriptor.Availability, TokenProviderAvailability.ComingSoon, "Claude ComingSoon");
+        AssertEqual(defaultProviders[2].Descriptor.Availability, TokenProviderAvailability.Ready, "Claude Ready");
 
-        // Planned provider Scan must safely return empty report
-        var codexEmpty = defaultProviders[1].Scan(forceRescan: false);
+        // Planned provider Scan must safely remain ComingSoon and return empty report
+        var plannedCodex = new PlannedTokenUsageProvider(TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Codex));
+        AssertEqual(plannedCodex.Descriptor.Availability, TokenProviderAvailability.ComingSoon, "PlannedTokenUsageProvider forces ComingSoon");
+        var codexEmpty = plannedCodex.Scan(forceRescan: false);
         AssertEqual(codexEmpty.Sessions.Count, 0, "Planned provider scan returns 0 sessions");
+
+        var reviewRate = TokenPricing.GetRate("codex-auto-review", "OpenAI");
+        AssertEqual(reviewRate.InputPerMillion, 2.50, "codex-auto-review priced as OpenAI default");
+        var o4MiniRate = TokenPricing.GetRate("o4-mini", "OpenAI");
+        AssertEqual(o4MiniRate.InputPerMillion, 0.15, "o4-mini priced as OpenAI mini");
 
         // Multi-provider filtering and CacheSavingsUsd aggregation
         var now = new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
@@ -2268,10 +2304,613 @@ internal static class Program
     private sealed class StubReadyProvider : ITokenUsageProvider
     {
         private readonly TokenScanReport report;
-        public StubReadyProvider(TokenScanReport report) => this.report = report;
-        public TokenProviderDescriptor Descriptor { get; } = TokenUsageProviderCatalog.GetDescriptor(TokenProviderKind.Antigravity);
+        public StubReadyProvider(TokenScanReport report, TokenProviderKind kind = TokenProviderKind.Antigravity)
+        {
+            this.report = report;
+            Descriptor = TokenUsageProviderCatalog.GetDescriptor(kind) with { Availability = TokenProviderAvailability.Ready };
+        }
+        public TokenProviderDescriptor Descriptor { get; }
         public TokenScanReport Scan(bool forceRescan) => report;
         public void ReleaseMemoryCache() { }
+    }
+
+    private static void TestCodexTokenUsageScanner()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayCodexTest_" + Guid.NewGuid().ToString("N"));
+        var codexDir = Path.Combine(tempRoot, ".codex");
+        var sessDir = Path.Combine(codexDir, "sessions", "2026", "12", "09");
+        var archDir = Path.Combine(codexDir, "archived_sessions");
+        var cacheFile = Path.Combine(tempRoot, "codex-cache.json");
+        Directory.CreateDirectory(sessDir);
+        Directory.CreateDirectory(archDir);
+
+        try
+        {
+            const string mainId = "01a2579b-2e12-7930-8e12-16105feddc2d";
+            const string subId = "01a2389c-3d40-7d61-b0d0-38aef6e449ca";
+            const string legacyId = "019cd289-cc17-7971-bd0b-db2e78d4a37e";
+
+            string mainPath = Path.Combine(sessDir, $"rollout-2026-12-09T10-00-00-{mainId}.jsonl");
+            string subPath = Path.Combine(sessDir, $"rollout-2026-12-09T10-01-00-{subId}.jsonl");
+            string legacyPath = Path.Combine(archDir, $"rollout-2026-03-09T15-19-32-{legacyId}.jsonl");
+
+            // 1. Modern rollout with token_usage_record + duplicate response_id + redundant token_count + T3 Code originator
+            File.WriteAllLines(mainPath, new[]
+            {
+                """{"timestamp":"2026-12-09T10:00:00.000Z","type":"session_meta","payload":{"id":"__MAIN__","cwd":"/mnt/d/Work/RepoCodex","originator":"T3 Code","source":"vscode","timestamp":"2026-12-09T10:00:00.000Z"}}""".Replace("__MAIN__", mainId),
+                """{"timestamp":"2026-12-09T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/mnt/d/Work/RepoCodex"}}""",
+                """{"timestamp":"2026-12-09T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":"ignored"}}""",
+                """{"timestamp":"2026-12-09T10:00:05.000Z","type":"token_usage_record","payload":{"thread_id":"__MAIN__","response_id":"resp_1","model":"gpt-6.2-sol","usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":20,"total_tokens":1120}}}""".Replace("__MAIN__", mainId),
+                """{"timestamp":"2026-12-09T10:00:05.100Z","type":"token_usage_record","payload":{"thread_id":"__MAIN__","response_id":"resp_1","model":"gpt-6.2-sol","usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":20,"total_tokens":1120}}}""".Replace("__MAIN__", mainId),
+                """{"timestamp":"2026-12-09T10:00:05.200Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":20,"total_tokens":1120},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":20,"total_tokens":1120},"last_usage_includes_reasoning":true}}}""",
+            });
+
+            // 2. Subagent rollout linked via parent_thread_id & guardian role
+            File.WriteAllLines(subPath, new[]
+            {
+                """{"timestamp":"2026-12-09T10:01:00.000Z","type":"session_meta","payload":{"id":"__SUB__","cwd":"D:\\Work\\RepoCodex","originator":"codex_vscode","source":{"subagent":{"other":"guardian"}},"parent_thread_id":"__MAIN__","timestamp":"2026-12-09T10:01:00.000Z"}}""".Replace("__SUB__", subId).Replace("__MAIN__", mainId),
+                """{"timestamp":"2026-12-09T10:01:03.000Z","type":"token_usage_record","payload":{"response_id":"resp_sub_1","model":"codex-auto-review","usage":{"input_tokens":500,"cached_input_tokens":300,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":550}}}""",
+            });
+
+            // 3. Legacy rollout with duplicate token_count emissions, no token_usage_record, and model resolved from state_5.sqlite
+            File.WriteAllLines(legacyPath, new[]
+            {
+                """{"timestamp":"2026-03-09T15:19:32.000Z","type":"session_meta","payload":{"id":"__LEG__","cwd":"\\\\?\\D:\\Work\\RepoCodex","originator":"codex-tui","source":"cli"}}""".Replace("__LEG__", legacyId),
+                """{"timestamp":"2026-03-09T15:19:40.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":5,"total_tokens":230},"last_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":5,"total_tokens":230}}}}""",
+                """{"timestamp":"2026-03-09T15:19:40.050Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":5,"total_tokens":230},"last_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":5,"total_tokens":230}}}}""",
+                """{"timestamp":"2026-03-09T15:21:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":250,"cache_write_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":15,"total_tokens":580},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":350}}}}""",
+            });
+
+            // Create state_5.sqlite
+            string stateDbPath = Path.Combine(codexDir, "state_5.sqlite");
+            using (var db = WinSqlite3.Database.OpenReadWriteCreate(stateDbPath))
+            {
+                db.Execute("""
+                    CREATE TABLE threads (
+                        id TEXT PRIMARY KEY,
+                        rollout_path TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        source TEXT NOT NULL,
+                        model_provider TEXT NOT NULL,
+                        cwd TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        originator TEXT,
+                        model TEXT,
+                        name TEXT,
+                        preview TEXT NOT NULL DEFAULT '',
+                        created_at_ms INTEGER,
+                        updated_at_ms INTEGER
+                    );
+                    CREATE TABLE thread_spawn_edges (
+                        parent_thread_id TEXT NOT NULL,
+                        child_thread_id TEXT NOT NULL PRIMARY KEY,
+                        status TEXT NOT NULL
+                    );
+                    """);
+
+                long tsMain = new DateTimeOffset(2026, 12, 9, 10, 0, 5, TimeSpan.Zero).ToUnixTimeMilliseconds();
+                long tsSub = new DateTimeOffset(2026, 12, 9, 10, 1, 3, TimeSpan.Zero).ToUnixTimeMilliseconds();
+                long tsLegacy = new DateTimeOffset(2026, 3, 9, 15, 21, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+
+                using var ins = db.Prepare(
+                    "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, originator, model, name, preview, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'openai', ?6, ?7, ?8, ?9, ?10, '', ?11, ?12)");
+
+                void AddThread(string id, string rp, long ms, string src, string cwd, string title, string orig, string model, string name)
+                {
+                    ins.Reset();
+                    ins.BindText(1, id);
+                    ins.BindText(2, rp);
+                    ins.BindInt64(3, ms / 1000);
+                    ins.BindInt64(4, ms / 1000);
+                    ins.BindText(5, src);
+                    ins.BindText(6, cwd);
+                    ins.BindText(7, title);
+                    ins.BindText(8, orig);
+                    ins.BindText(9, model);
+                    ins.BindText(10, name);
+                    ins.BindInt64(11, ms);
+                    ins.BindInt64(12, ms);
+                    ins.StepDone();
+                }
+
+                AddThread(mainId, mainPath, tsMain, "vscode", "/mnt/d/Work/RepoCodex", "Codex T3 Task", "T3 Code", "gpt-6.2-sol", "Codex T3 Task");
+                AddThread(subId, subPath, tsSub, """{"subagent":{"other":"guardian"}}""", @"D:\Work\RepoCodex", "Guardian review", "codex_vscode", "codex-auto-review", "Guardian review");
+                AddThread(legacyId, legacyPath, tsLegacy, "cli", @"\\?\D:\Work\RepoCodex", "Контекст: игра BUNKR — рефакторинг " + new string('x', 80) + "\n\nЗадача:\n- пункт 1\n- пункт 2", "codex-tui", "o4-mini", "");
+            }
+
+            var scanner = new CodexTokenUsageScanner(cacheFile);
+            var cold = scanner.Scan(codexDir, forceRescan: true);
+
+            AssertEqual(cold.DbFilesChecked, 3, "Codex cold checked 3 files");
+            AssertEqual(cold.CacheMisses, 3, "Codex cold has 3 cache misses");
+            AssertEqual(cold.CacheHits, 0, "Codex cold has 0 cache hits");
+            AssertEqual(cold.Sessions.Count, 3, "Codex returns 3 sessions");
+
+            var mainSess = cold.Sessions.Single(s => s.ConversationId == mainId);
+            AssertEqual(mainSess.Provider, TokenProviderKind.Codex, "Main Codex Provider");
+            AssertEqual(mainSess.Surface, SessionSurfaceKind.T3, "T3 Code originator maps to Surface.T3");
+            AssertEqual(mainSess.WorkspacePath, @"D:\Work\RepoCodex", "WSL /mnt/d path normalized");
+            AssertEqual(mainSess.Title, "Codex T3 Task", "Main Codex title from SQLite");
+            AssertEqual(mainSess.Buckets.Count, 1, "Main Codex 1 bucket (deduped response_id + ignored redundant token_count)");
+            var mb = mainSess.Buckets[0];
+            AssertEqual(mb.ModelDisplayName, "GPT-6.2 Sol", "Formatted GPT-6.2 Sol");
+            AssertEqual(mb.InputTokens, 300L, "PureInput = 1000 - 600 - 100 = 300");
+            AssertEqual(mb.CacheReadTokens, 600L, "CacheRead = 600");
+            AssertEqual(mb.CacheWriteTokens, 100L, "CacheWrite = 100");
+            AssertEqual(mb.ThinkingTokens, 20L, "Thinking = 20");
+            AssertEqual(mb.OutputTokens, 100L, "PureOutput = 120 - 20 = 100");
+            AssertEqual(mb.TotalTokens, 1120L, "TotalTokens matches original 1120");
+
+            var subSess = cold.Sessions.Single(s => s.ConversationId == subId);
+            AssertEqual(subSess.Surface, SessionSurfaceKind.Subagent, "Guardian subagent surface");
+            AssertEqual(subSess.ParentConversationId, mainId, "Guardian linked to parent session");
+            AssertEqual(subSess.AgentName, "guardian", "Guardian agent name");
+            AssertEqual(subSess.Buckets[0].ModelDisplayName, "Codex Auto Review", "Formatted codex-auto-review");
+
+            var legSess = cold.Sessions.Single(s => s.ConversationId == legacyId);
+            AssertEqual(legSess.Surface, SessionSurfaceKind.Cli, "Legacy codex-tui surface");
+            Assert(!legSess.Title.Contains('\n') && !legSess.Title.Contains('\r'), "Multiline threads.title sanitized to single line");
+            Assert(legSess.Title.StartsWith("игра BUNKR", StringComparison.Ordinal) && legSess.Title.EndsWith('…') && legSess.Title.Length <= 68, $"Raw prompt title compacted cleanly, got '{legSess.Title}'");
+            AssertEqual(legSess.WorkspacePath, @"D:\Work\RepoCodex", "UNC path normalized to match WSL");
+            AssertEqual(legSess.Buckets.Sum(b => b.CallCount), 2, "Duplicate token_count skipped, 2 real turns counted");
+            AssertEqual(legSess.Buckets.Sum(b => b.TotalTokens), 580L, "Legacy delta total == 580");
+            AssertEqual(legSess.Buckets.Sum(b => b.CacheReadTokens), 250L, "Legacy cache read == 250");
+            AssertEqual(legSess.Buckets.Sum(b => b.ThinkingTokens), 15L, "Legacy thinking == 15");
+            AssertEqual(legSess.Buckets.Sum(b => b.OutputTokens), 65L, "Legacy pure output == 65");
+            AssertEqual(legSess.Buckets[0].ModelDisplayName, "o4 Mini", "Model fallback resolved from state_5.sqlite");
+
+            // Disk cache test
+            Assert(File.Exists(cacheFile), "Codex JSON cache file created");
+            string cacheJson = File.ReadAllText(cacheFile);
+            Assert(!cacheJson.Contains("\"totalTokens\"", StringComparison.Ordinal), "Computed TotalTokens omitted in Codex cache");
+
+            scanner.ReleaseMemoryCache();
+            AssertEqual(scanner.HasMemoryCache, false, "Codex memory cache released");
+            var warm = scanner.Scan(codexDir, forceRescan: false);
+            AssertEqual(warm.CacheHits, 3, "Codex warm scan hits disk cache for all 3 files");
+            AssertEqual(warm.CacheMisses, 0, "Codex warm scan has 0 cache misses");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestClaudeTokenUsageScanner()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CockpitOverlayClaudeTest_" + Guid.NewGuid().ToString("N"));
+        var claudeDir = Path.Combine(tempRoot, ".claude");
+        var projDir = Path.Combine(claudeDir, "projects", "d--Work-RepoClaude");
+        const string mainId = "87e7f1b6-de14-46f7-b2d5-a713f84896d8";
+        var subDir = Path.Combine(projDir, mainId, "subagents");
+        var cacheFile = Path.Combine(tempRoot, "claude-cache.json");
+        Directory.CreateDirectory(subDir);
+
+        try
+        {
+            string mainPath = Path.Combine(projDir, $"{mainId}.jsonl");
+            string subPath = Path.Combine(subDir, "agent-abc123.jsonl");
+            string subMetaPath = Path.Combine(subDir, "agent-abc123.meta.json");
+
+            string bigFiller = new string('x', 3500);
+            File.WriteAllLines(mainPath, new[]
+            {
+                """{"type":"user","sessionId":"__MAIN__","cwd":"d:\\Work\\RepoClaude","entrypoint":"t3-code","timestamp":"2026-12-09T11:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"Первый запрос пользователя"}]}}""".Replace("__MAIN__", mainId),
+                // Assistant message where "message" appears BEFORE "type":"assistant" (>3.5KB offset) + duplicate message.id
+                """{"parentUuid":"u1","isSidechain":false,"message":{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"__FILL__"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":500,"cache_read_input_tokens":2000,"output_tokens":50,"output_tokens_details":{"thinking_tokens":30}}},"requestId":"req_1","sessionId":"__MAIN__","cwd":"d:\\Work\\RepoClaude","entrypoint":"t3-code","timestamp":"2026-12-09T11:00:05.000Z","type":"assistant"}""".Replace("__FILL__", bigFiller).Replace("__MAIN__", mainId),
+                """{"parentUuid":"u1","isSidechain":false,"message":{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":500,"cache_read_input_tokens":2000,"output_tokens":150,"output_tokens_details":{"thinking_tokens":30}}},"requestId":"req_1","sessionId":"__MAIN__","cwd":"d:\\Work\\RepoClaude","entrypoint":"t3-code","timestamp":"2026-12-09T11:00:06.000Z","type":"assistant"}""".Replace("__MAIN__", mainId),
+                // Synthetic model must be skipped
+                """{"type":"assistant","sessionId":"__MAIN__","cwd":"d:\\Work\\RepoClaude","entrypoint":"t3-code","timestamp":"2026-12-09T11:00:07.000Z","message":{"id":"msg_syn","model":"<synthetic>","usage":{"input_tokens":999,"output_tokens":999}}}""".Replace("__MAIN__", mainId),
+                """{"type":"ai-title","sessionId":"__MAIN__","aiTitle":"Автозаголовок"}""".Replace("__MAIN__", mainId),
+                """{"type":"custom-title","sessionId":"__MAIN__","customTitle":"Проектный разбор Claude"}""".Replace("__MAIN__", mainId),
+            });
+
+            File.WriteAllText(subMetaPath, """{"agentType":"web-fetch","description":"Fetch API docs","model":"claude-haiku-5-5"}""");
+            File.WriteAllLines(subPath, new[]
+            {
+                // Subagent JSONL carries parent sessionId in sessionId field!
+                """{"type":"assistant","isSidechain":true,"agentId":"abc123","sessionId":"__MAIN__","cwd":"d:\\Work\\RepoClaude","entrypoint":"claude-vscode","timestamp":"2026-12-09T11:00:10.000Z","message":{"id":"msg_sub_1","model":"claude-haiku-4-5-20251001","usage":{"input_tokens":20,"cache_creation_input_tokens":100,"cache_read_input_tokens":400,"output_tokens":80,"output_tokens_details":{"thinking_tokens":15}}}}""".Replace("__MAIN__", mainId),
+            });
+
+            var scanner = new ClaudeTokenUsageScanner(cacheFile);
+            var cold = scanner.Scan(claudeDir, forceRescan: true);
+
+            AssertEqual(cold.DbFilesChecked, 2, "Claude cold checked 2 transcripts");
+            AssertEqual(cold.CacheMisses, 2, "Claude cold has 2 misses");
+            AssertEqual(cold.Sessions.Count, 2, "Claude returns 2 distinct sessions (main + subagent)");
+
+            var mainSess = cold.Sessions.Single(s => s.ConversationId == mainId);
+            AssertEqual(mainSess.Provider, TokenProviderKind.Claude, "Main Claude Provider");
+            AssertEqual(mainSess.Surface, SessionSurfaceKind.T3, "t3-code entrypoint -> Surface.T3");
+            AssertEqual(mainSess.Title, "Проектный разбор Claude", "custom-title overrides ai-title");
+            AssertEqual(mainSess.WorkspacePath, @"D:\Work\RepoClaude", "Workspace drive letter uppercased");
+            AssertEqual(mainSess.Buckets.Count, 1, "Deduplicated message.id into 1 bucket, <synthetic> ignored");
+            var mb = mainSess.Buckets[0];
+            AssertEqual(mb.CallCount, 1, "Deduplicated 2 streaming lines into 1 call");
+            AssertEqual(mb.ModelDisplayName, "Claude Opus 5.5", "Formatted Claude Opus 5.5");
+            AssertEqual(mb.InputTokens, 10L, "Claude InputTokens == 10");
+            AssertEqual(mb.CacheReadTokens, 2000L, "Claude CacheRead == 2000");
+            AssertEqual(mb.CacheWriteTokens, 500L, "Claude CacheWrite == 500");
+            AssertEqual(mb.ThinkingTokens, 30L, "Claude Thinking == 30");
+            AssertEqual(mb.OutputTokens, 120L, "Claude PureOutput = 150 - 30 = 120");
+            AssertEqual(mb.TotalTokens, 2660L, "TotalTokens == 10+2000+500+30+120");
+
+            var subSess = cold.Sessions.Single(s => s.ConversationId == "agent-abc123");
+            AssertEqual(subSess.Surface, SessionSurfaceKind.Subagent, "Subagent surface");
+            AssertEqual(subSess.ParentConversationId, mainId, "Subagent parent linked without ID collision");
+            AssertEqual(subSess.AgentName, "web-fetch", "Subagent AgentName from meta.json");
+            AssertEqual(subSess.Title, "Fetch API docs", "Subagent Title from meta.json description");
+            AssertEqual(subSess.Buckets[0].ModelDisplayName, "Claude Haiku 4.5", "Stripped date suffix on Claude Haiku 4.5");
+
+            scanner.ReleaseMemoryCache();
+            var warm = scanner.Scan(claudeDir, forceRescan: false);
+            AssertEqual(warm.CacheHits, 2, "Claude warm scan hits disk cache");
+            AssertEqual(warm.CacheMisses, 0, "Claude warm scan has 0 misses");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestTokenUsageWindowMultiProviderPersistence()
+    {
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                long nowMs = now.ToUnixTimeMilliseconds();
+
+                var agScan = new TokenScanReport("ide", "cli", true, false, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("ag-mp-1", "AG Session", "Repo", @"D:\Repo", SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2, nowMs - 5_000, nowMs - 5_000,
+                        new[] { new GenerationTurnBucket(nowMs - 5_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 100, 10, 20, 500, 0) },
+                        TokenProviderKind.Antigravity),
+                });
+                var cxScan = new TokenScanReport("sess", "codex", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("cx-mp-1", "Codex Session", "Repo", @"D:\Repo", SessionSurfaceKind.Cli, true, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 3_000, nowMs - 3_000,
+                        new[] { new GenerationTurnBucket(nowMs - 3_000, "gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI", 1, 200, 20, 30, 800, 0) },
+                        TokenProviderKind.Codex),
+                });
+                var clScan = new TokenScanReport("proj", "claude", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("cl-mp-1", "Claude Session", "Repo", @"D:\Repo", SessionSurfaceKind.T3, false, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 1_000, nowMs - 1_000,
+                        new[] { new GenerationTurnBucket(nowMs - 1_000, "claude-opus-5-5", "Claude Opus 5.5", "Anthropic Claude", 1, 50, 15, 40, 1_000, 100) },
+                        TokenProviderKind.Claude),
+                });
+
+                var providers = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(agScan, TokenProviderKind.Antigravity),
+                    new StubReadyProvider(cxScan, TokenProviderKind.Codex),
+                    new StubReadyProvider(clScan, TokenProviderKind.Claude),
+                };
+
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                var win = new TokenUsageWindow(providers, initialZoom: 1.0, initialProviderId: "codex")
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+
+                var providerEvents = new List<TokenProviderKind?>();
+                win.ProviderChanged += p => providerEvents.Add(p);
+
+                win.Show();
+                var scanTask = win.RunScanAsync(forceRescan: false);
+                var frame = new DispatcherFrame();
+                _ = scanTask.ContinueWith(
+                    _ => win.Dispatcher.BeginInvoke(() => frame.Continue = false),
+                    TaskScheduler.Default);
+                Dispatcher.PushFrame(frame);
+                scanTask.GetAwaiter().GetResult();
+                win.UpdateLayout();
+
+                AssertEqual(win.SelectedProvider, (TokenProviderKind?)TokenProviderKind.Codex, "Restores initialProviderId='codex'");
+                AssertEqual(providerEvents.Count, 0, "No spurious ProviderChanged during initial load");
+                AssertEqual(win.VisibleModelsRowCount >= 0, true, "Initial state rendered");
+                AssertEqual(win.AreTablePagersCentered, true, "Table pagers are centered across all 3 tabs");
+                AssertEqual(win.IsProviderStackOptionVisible, false, "Single-provider tab hides ProviderStack chart mode");
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.Line, "Single-provider tab defaults to Line chart mode");
+                AssertEqual(win.IsLineStackedAreaActive, false, "Single-provider Line chart uses single area curve");
+                AssertEqual(win.IsProviderLegendVisible, false, "Single-provider Line chart hides multi-provider legend");
+                AssertEqual(win.IsMixProvidersMode, false, "Single-provider tab keeps Mix bar in token-types mode");
+                AssertEqual(win.IsRightBreakdownProvidersMode, false, "Single-provider tab keeps right card on Surfaces");
+
+                win.SelectProvider(null);
+                win.UpdateLayout();
+                AssertEqual(win.SelectedProvider, (TokenProviderKind?)null, "Switched to All tab");
+                AssertEqual(providerEvents.Count, 1, "ProviderChanged fired exactly once for All");
+                AssertEqual(providerEvents[0], (TokenProviderKind?)null, "ProviderChanged reported null for All");
+                AssertEqual(win.IsProviderStackOptionVisible, true, "All tab exposes ProviderStack chart mode alongside Line & TokenStack");
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.ProviderStack, "All tab defaults to ProviderStack chart mode");
+                AssertEqual(win.IsProviderLegendVisible, true, "All tab ProviderStack mode shows provider legend");
+                AssertEqual(win.IsMixProvidersMode, true, "All tab defaults Mix bar to Providers mode");
+                AssertEqual(win.IsRightBreakdownProvidersMode, true, "All tab defaults right breakdown card to Providers");
+                AssertEqual(win.VisibleProvidersBreakdownRowCount, 3, "All tab populates 3 provider breakdown rows");
+
+                // Verify all 3 chart modes (Line -> Stacked Area, TokenStack, ProviderStack) work cleanly in All mode
+                win.SetChartDisplayMode(TokenUsageWindow.ChartDisplayMode.Line);
+                win.UpdateLayout();
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.Line, "All tab supports Line mode");
+                AssertEqual(win.IsLineStackedAreaActive, true, "All tab Line mode renders multi-provider Stacked Area");
+                AssertEqual(win.IsProviderLegendVisible, true, "All tab Line Stacked Area keeps provider legend visible");
+
+                win.SetChartDisplayMode(TokenUsageWindow.ChartDisplayMode.TokenStack);
+                win.UpdateLayout();
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.TokenStack, "All tab preserves TokenStack mode");
+                AssertEqual(win.IsLineStackedAreaActive, false, "TokenStack disables Stacked Area flag");
+                AssertEqual(win.IsProviderLegendVisible, false, "TokenStack hides provider legend");
+
+                // Verify Mix bar and Right breakdown toggles work cleanly in All mode
+                win.SetMixBarProviders(false);
+                win.UpdateLayout();
+                AssertEqual(win.IsMixProvidersMode, false, "Mix bar switches to token Types in All mode");
+                win.SetMixBarProviders(true);
+                win.UpdateLayout();
+                AssertEqual(win.IsMixProvidersMode, true, "Mix bar switches back to Providers in All mode");
+
+                win.SetRightBreakdownProviders(false);
+                win.UpdateLayout();
+                AssertEqual(win.IsRightBreakdownProvidersMode, false, "Right card switches to Surfaces in All mode");
+                win.SetRightBreakdownProviders(true);
+                win.UpdateLayout();
+                AssertEqual(win.IsRightBreakdownProvidersMode, true, "Right card switches back to Providers in All mode");
+
+                // Exercise Sessions, Models, and Workspaces tabs in All mode (provider badges + stacked workspace bars)
+                win.SelectDetailTab("Sessions");
+                win.UpdateLayout();
+                win.SelectDetailTab("Workspaces");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleWorkspacesRowCount, 1, "All tab merges shared workspace across all 3 providers");
+                win.SelectDetailTab("Models");
+                win.UpdateLayout();
+                AssertEqual(win.VisibleModelsRowCount, 3, "All tab aggregates models across Antigravity, Codex, and Claude");
+
+                // Switching to single-provider tab hides ProviderStack and restores single preference;
+                // returning to All restores user's remembered All chart mode (TokenStack).
+                win.SelectProvider(TokenProviderKind.Claude);
+                win.UpdateLayout();
+                AssertEqual(win.SelectedProvider, (TokenProviderKind?)TokenProviderKind.Claude, "Switched to Claude tab");
+                AssertEqual(providerEvents.Count, 2, "ProviderChanged fired once for Claude");
+                AssertEqual(providerEvents[1], (TokenProviderKind?)TokenProviderKind.Claude, "ProviderChanged reported Claude");
+                AssertEqual(win.VisibleModelsRowCount, 1, "Claude tab shows only Claude model");
+                AssertEqual(win.IsProviderStackOptionVisible, false, "Claude tab hides ProviderStack option");
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.Line, "Claude tab restores single-provider Line preference");
+                AssertEqual(win.IsLineStackedAreaActive, false, "Claude tab Line mode does not use Stacked Area");
+                AssertEqual(win.IsProviderLegendVisible, false, "Claude tab hides provider legend");
+
+                win.SelectProvider(null);
+                win.UpdateLayout();
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.TokenStack, "Returning to All restores remembered All chart mode");
+                win.SetChartDisplayMode(TokenUsageWindow.ChartDisplayMode.ProviderStack);
+                win.UpdateLayout();
+                AssertEqual(win.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.ProviderStack, "Switching back to ProviderStack succeeds");
+
+                win.Close();
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA multi-provider test failed: {threadError}", threadError);
+    }
+
+    private static void TestMultiProviderAggregationBreakdowns()
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 15, 0, 0, TimeSpan.FromHours(3));
+        long day0Ms = now.AddHours(-2).ToUnixTimeMilliseconds();          // today: Claude > Antigravity > Codex
+        long day1Ms = now.AddDays(-2).ToUnixTimeMilliseconds();           // 2 days ago: Codex only
+
+        var report = new TokenScanReport(
+            IdeDataDir: "ide",
+            CliDataDir: "cli",
+            IdeDirExists: true,
+            CliDirExists: true,
+            DbFilesChecked: 4,
+            CacheHits: 4,
+            CacheMisses: 0,
+            DurationMs: 4,
+            SyncedAt: now,
+            Sessions: new[]
+            {
+                // Antigravity: 600K tokens total (with speed timing data), shared workspace
+                new SessionUsageEntry(
+                    ConversationId: "ag-bd-1",
+                    Title: "AG Task",
+                    WorkspaceName: "SharedRepo",
+                    WorkspacePath: @"D:\Work\SharedRepo",
+                    Surface: SessionSurfaceKind.VsCode,
+                    IsCliBacking: false,
+                    DataState: SessionDataState.SqliteExact,
+                    AgentName: null,
+                    ParentConversationId: null,
+                    GroupId: null,
+                    StepCount: 6,
+                    CreatedAtMs: day0Ms,
+                    LastModifiedAtMs: day0Ms,
+                    Buckets: new[]
+                    {
+                        new GenerationTurnBucket(day0Ms, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 4, 100_000, 10_000, 40_000, 450_000, 0, 1_200, 4_000, 4, 50_000),
+                    },
+                    Provider: TokenProviderKind.Antigravity),
+
+                // Claude: 1.5M tokens total (no speed timing), higher cost, shared workspace
+                new SessionUsageEntry(
+                    ConversationId: "cl-bd-1",
+                    Title: "Claude Task",
+                    WorkspaceName: "SharedRepo",
+                    WorkspacePath: @"D:\Work\SharedRepo",
+                    Surface: SessionSurfaceKind.T3,
+                    IsCliBacking: false,
+                    DataState: SessionDataState.SqliteExact,
+                    AgentName: null,
+                    ParentConversationId: null,
+                    GroupId: null,
+                    StepCount: 3,
+                    CreatedAtMs: day0Ms,
+                    LastModifiedAtMs: day0Ms,
+                    Buckets: new[]
+                    {
+                        new GenerationTurnBucket(day0Ms, "claude-opus-5-5", "Claude Opus 5.5", "Anthropic Claude", 3, 200_000, 50_000, 150_000, 1_000_000, 100_000),
+                    },
+                    Provider: TokenProviderKind.Claude),
+
+                // Codex today: 200K tokens in shared workspace
+                new SessionUsageEntry(
+                    ConversationId: "cx-bd-1",
+                    Title: "Codex Today",
+                    WorkspaceName: "SharedRepo",
+                    WorkspacePath: @"D:\Work\SharedRepo",
+                    Surface: SessionSurfaceKind.Cli,
+                    IsCliBacking: true,
+                    DataState: SessionDataState.SqliteExact,
+                    AgentName: null,
+                    ParentConversationId: null,
+                    GroupId: null,
+                    StepCount: 2,
+                    CreatedAtMs: day0Ms,
+                    LastModifiedAtMs: day0Ms,
+                    Buckets: new[]
+                    {
+                        new GenerationTurnBucket(day0Ms, "gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI", 2, 50_000, 5_000, 15_000, 130_000, 0),
+                    },
+                    Provider: TokenProviderKind.Codex),
+
+                // Codex 2 days ago: 100K tokens in second workspace
+                new SessionUsageEntry(
+                    ConversationId: "cx-bd-2",
+                    Title: "Codex Earlier",
+                    WorkspaceName: "CodexOnlyRepo",
+                    WorkspacePath: @"D:\Work\CodexOnlyRepo",
+                    Surface: SessionSurfaceKind.Cli,
+                    IsCliBacking: true,
+                    DataState: SessionDataState.SqliteExact,
+                    AgentName: null,
+                    ParentConversationId: null,
+                    GroupId: null,
+                    StepCount: 5,
+                    CreatedAtMs: day1Ms,
+                    LastModifiedAtMs: day1Ms,
+                    Buckets: new[]
+                    {
+                        new GenerationTurnBucket(day1Ms, "gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI", 5, 20_000, 5_000, 15_000, 60_000, 0),
+                    },
+                    Provider: TokenProviderKind.Codex),
+            });
+
+        var snap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = null }, nowOverride: now);
+
+        // 1. Snapshot.Providers sorted descending by TotalTokens: Claude (1.5M) > Antigravity (600K) > Codex (300K)
+        AssertEqual(snap.Providers.Count, 3, "Snapshot has 3 provider rows");
+        AssertEqual(snap.Providers[0].Provider, TokenProviderKind.Claude, "Top provider by tokens is Claude");
+        AssertEqual(snap.Providers[1].Provider, TokenProviderKind.Antigravity, "2nd provider by tokens is Antigravity");
+        AssertEqual(snap.Providers[2].Provider, TokenProviderKind.Codex, "3rd provider by tokens is Codex");
+        AssertEqual(snap.Providers[0].TotalTokens, 1_500_000L, "Claude total tokens");
+        AssertEqual(snap.Providers[1].TotalTokens, 600_000L, "Antigravity total tokens");
+        AssertEqual(snap.Providers[2].TotalTokens, 300_000L, "Codex total tokens");
+        Assert(Math.Abs(snap.Providers.Sum(p => p.SharePercent) - 100.0) < 0.05, "Provider SharePercent sums to ~100%");
+        Assert(Math.Abs(snap.Providers.Sum(p => p.CostSharePercent) - 100.0) < 0.05, "Provider CostSharePercent sums to ~100%");
+        AssertEqual(snap.Providers[0].HasSpeedData, false, "Claude HasSpeedData=false");
+        AssertEqual(snap.Providers[1].HasSpeedData, true, "Antigravity HasSpeedData=true");
+        AssertEqual(snap.Providers[2].HasSpeedData, false, "Codex HasSpeedData=false");
+
+        // 2. ChartBucketPoint.Providers for today contains all 3 providers sorted descending
+        var todayDate = now.ToLocalTime().Date;
+        var todayBucket = snap.ChartPoints.Single(c => c.BucketStartLocal.Date == todayDate);
+        AssertEqual(todayBucket.Providers.Count, 3, "Today chart bucket has 3 provider slices");
+        AssertEqual(todayBucket.Providers[0].Provider, TokenProviderKind.Claude, "Today chart bucket top slice is Claude");
+        AssertEqual(todayBucket.Providers[1].Provider, TokenProviderKind.Antigravity, "Today chart bucket 2nd slice is Antigravity");
+        AssertEqual(todayBucket.Providers[2].Provider, TokenProviderKind.Codex, "Today chart bucket 3rd slice is Codex");
+        AssertEqual(todayBucket.Providers.Sum(p => p.TotalTokens), todayBucket.TotalTokens, "Chart bucket slices sum to TotalTokens");
+
+        // Verify OrderProviderSlicesDescending sorts strictly descending by requested metric & falls back to TotalTokens for speed
+        var byTurns = TokenUsageAggregator.OrderProviderSlicesDescending(todayBucket.Providers, ChartMetricKind.TurnCount);
+        AssertEqual(byTurns[0].Provider, TokenProviderKind.Antigravity, "Ordered by TurnCount puts AG (4 turns) first");
+        AssertEqual(byTurns[1].Provider, TokenProviderKind.Claude, "Ordered by TurnCount puts Claude (3 turns) second");
+        AssertEqual(byTurns[2].Provider, TokenProviderKind.Codex, "Ordered by TurnCount puts Codex (2 turns) third");
+
+        var bySpeedFallback = TokenUsageAggregator.OrderProviderSlicesDescending(todayBucket.Providers, ChartMetricKind.TokensPerSecond);
+        AssertEqual(bySpeedFallback[0].Provider, TokenProviderKind.Claude, "Non-summable metric falls back to TotalTokens descending");
+
+        // 3. HeatmapDayCell.DominantProvider & ProviderBreakdown + SliceHeatmap preservation
+        var hmToday = snap.Heatmap.Cells.Single(c => !c.IsOutOfRange && c.DateLocal.Date == todayDate);
+        AssertEqual(hmToday.DominantProvider, (TokenProviderKind?)TokenProviderKind.Claude, "Heatmap today dominant provider is Claude");
+        AssertEqual(hmToday.Providers.Count, 3, "Heatmap today carries 3 provider slices");
+        AssertEqual(hmToday.Providers[0].Provider, TokenProviderKind.Claude, "Heatmap today tooltip order starts with Claude");
+        AssertEqual(hmToday.Providers[1].Provider, TokenProviderKind.Antigravity, "Heatmap today tooltip order 2nd is AG");
+        AssertEqual(hmToday.Providers[2].Provider, TokenProviderKind.Codex, "Heatmap today tooltip order 3rd is Codex");
+
+        var earlierDate = now.AddDays(-2).ToLocalTime().Date;
+        var hmEarlier = snap.Heatmap.Cells.Single(c => !c.IsOutOfRange && c.DateLocal.Date == earlierDate);
+        AssertEqual(hmEarlier.DominantProvider, (TokenProviderKind?)TokenProviderKind.Codex, "Heatmap earlier day dominant provider is Codex");
+        AssertEqual(hmEarlier.Providers.Count, 1, "Heatmap earlier day has 1 provider slice");
+
+        var slicedHm = TokenUsageAggregator.SliceHeatmap(snap.Heatmap, 26);
+        var slicedToday = slicedHm.Cells.Single(c => !c.IsOutOfRange && c.DateLocal.Date == todayDate);
+        AssertEqual(slicedToday.DominantProvider, (TokenProviderKind?)TokenProviderKind.Claude, "SliceHeatmap preserves DominantProvider");
+        AssertEqual(slicedToday.Providers.Count, 3, "SliceHeatmap preserves ProviderBreakdown");
+
+        // 4. WorkspaceUsageRow.Providers sorted descending by TotalTokens
+        var sharedWs = snap.Workspaces.Single(w => w.Name == "SharedRepo");
+        AssertEqual(sharedWs.Providers.Count, 3, "SharedRepo workspace tracks all 3 providers");
+        AssertEqual(sharedWs.Providers[0].Provider, TokenProviderKind.Claude, "SharedRepo top provider is Claude");
+        AssertEqual(sharedWs.Providers[1].Provider, TokenProviderKind.Antigravity, "SharedRepo 2nd provider is Antigravity");
+        AssertEqual(sharedWs.Providers[2].Provider, TokenProviderKind.Codex, "SharedRepo 3rd provider is Codex");
+        AssertEqual(sharedWs.Providers.Sum(p => p.TotalTokens), sharedWs.TotalTokens, "SharedRepo provider slices sum to TotalTokens");
+
+        // 5. Stacked Area visibility threshold & non-overlapping hover rings
+        // Scenario 1: Tiny Codex slice (0.366M vs 300M ceiling, ~0.22px) on top of Claude (49.24M) & AG (221.3M)
+        var screenshotHeights = new[] { 132.78, 29.54, 0.22 };
+        var screenshotSlices = new[] { 221_300_000.0, 49_240_000.0, 366_000.0 };
+        var screenshotYs = new[] { 71.22, 41.68, 41.46 };
+        AssertEqual(
+            TokenUsageWindow.ResolveVisibleTopLayerIndex(screenshotHeights, screenshotSlices),
+            1,
+            "Tiny <2.5px Codex layer does not steal top visible outline/dot from Claude");
+        var screenshotRings = TokenUsageWindow.SelectNonOverlappingHoverLayerIndices(screenshotSlices, screenshotYs);
+        AssertEqual(screenshotRings.Count, 2, "Hover rings keep AG and Claude while suppressing overlapping 0.22px Codex");
+        AssertEqual(screenshotRings[0], 0, "1st ring is AG");
+        AssertEqual(screenshotRings[1], 1, "2nd ring is Claude");
+
+        // Scenario 2: Significant Codex contribution (55M, 33px) shows all 3 rings and Codex on top
+        var multiHeights = new[] { 12.0, 51.0, 33.0 };
+        var multiSlices = new[] { 20_000_000.0, 85_000_000.0, 55_000_000.0 };
+        var multiYs = new[] { 192.0, 141.0, 108.0 };
+        AssertEqual(
+            TokenUsageWindow.ResolveVisibleTopLayerIndex(multiHeights, multiSlices),
+            2,
+            "Visible Codex layer (>2.5px) owns top outline/dot");
+        var multiRings = TokenUsageWindow.SelectNonOverlappingHoverLayerIndices(multiSlices, multiYs);
+        AssertEqual(multiRings.Count, 3, "Well-separated layers show all 3 hover rings");
+
+        // Scenario 3: Very small day where every layer is <2.5px picks dominant provider
+        var tinyHeights = new[] { 0.9, 0.18, 0.06 };
+        var tinySlices = new[] { 1_500_000.0, 300_000.0, 100_000.0 };
+        AssertEqual(
+            TokenUsageWindow.ResolveVisibleTopLayerIndex(tinyHeights, tinySlices),
+            0,
+            "Sub-threshold day falls back to largest contributor (AG)");
     }
 
     private static void CreateSummariesDb(
@@ -2800,30 +3439,37 @@ internal static class Program
     private static void RunLocalSmoke()
     {
         Console.OutputEncoding = Encoding.UTF8;
-        var tmpCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-cache.json");
+        var tmpAgCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-ag.json");
+        var tmpCxCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-codex.json");
+        var tmpClCache = Path.Combine(Path.GetTempPath(), "cockpit-overlay-smoke-claude.json");
         try
         {
-            var scanner = new TokenUsageScanner(tmpCache);
-            var cold = scanner.Scan(forceRescan: true);
-            var warm = scanner.Scan(forceRescan: false);
-            var snap = TokenUsageAggregator.Build(warm, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true });
+            void PrintReport(string label, TokenScanReport cold, TokenScanReport warm)
+            {
+                var snap = TokenUsageAggregator.Build(warm, new TokenDashboardFilter { PeriodDays = 30, HideEmptySessions = true });
+                Console.WriteLine($"=== {label} ===");
+                Console.WriteLine($"ColdScan: files={cold.DbFilesChecked}, misses={cold.CacheMisses}, {cold.DurationMs} ms");
+                Console.WriteLine($"WarmScan: files={warm.DbFilesChecked}, hits={warm.CacheHits}, {warm.DurationMs} ms");
+                Console.WriteLine($"30d Totals: sessions={snap.MatchingSessionCount}, turns={snap.TotalTurnCount}, total={TokenPricing.FormatCompactTokens(snap.TotalTokens)} ({snap.TotalTokens:N0}), cacheHit={TokenPricing.FormatPercent(snap.CacheHitPercent)}, cost={TokenPricing.FormatApproxUsd(snap.TotalCostUsd)}");
+                foreach (var m in snap.Models.Take(5))
+                    Console.WriteLine($"  Model {m.ModelDisplayName,-28} | sess={m.SessionCount,3} | turns={m.TurnCount,5} | total={TokenPricing.FormatCompactTokens(m.TotalTokens),8} | hit={TokenPricing.FormatPercent(m.CacheHitPercent)} | {TokenPricing.FormatApproxUsd(m.CostUsd)}");
+                foreach (var w in snap.Workspaces.Take(5))
+                    Console.WriteLine($"  Proj  {w.Name,-28} | sess={w.SessionCount,3} | turns={w.TurnCount,5} | total={TokenPricing.FormatCompactTokens(w.TotalTokens),8} | hit={TokenPricing.FormatPercent(w.CacheHitPercent)} | {TokenPricing.FormatApproxUsd(w.CostUsd)}");
+            }
 
-            Console.WriteLine($"ColdScan: db={cold.DbFilesChecked}, misses={cold.CacheMisses}, {cold.DurationMs} ms");
-            Console.WriteLine($"WarmScan: db={warm.DbFilesChecked}, hits={warm.CacheHits}, {warm.DurationMs} ms");
-            Console.WriteLine($"30d Totals: sessions={snap.MatchingSessionCount}, turns={snap.TotalTurnCount}, total={TokenPricing.FormatCompactTokens(snap.TotalTokens)} ({snap.TotalTokens:N0}), cost={TokenPricing.FormatApproxUsd(snap.TotalCostUsd)}");
-            Console.WriteLine("--- Models ---");
-            foreach (var m in snap.Models)
-                Console.WriteLine($"  {m.ModelDisplayName,-28} | sess={m.SessionCount,2} | turns={m.TurnCount,4} | total={TokenPricing.FormatCompactTokens(m.TotalTokens),8} | {TokenPricing.FormatApproxUsd(m.CostUsd)}");
-            Console.WriteLine("--- Surfaces ---");
-            foreach (var s in snap.Surfaces)
-                Console.WriteLine($"  {s.Label,-14} | sess={s.SessionCount,2} | turns={s.TurnCount,4} | total={TokenPricing.FormatCompactTokens(s.TotalTokens),8} | {TokenPricing.FormatApproxUsd(s.CostUsd)}");
-            Console.WriteLine("--- Sample CLI & Subagent Sessions ---");
-            foreach (var sess in snap.Sessions.Where(x => x.Surface != SessionSurfaceKind.VsCode).Take(8))
-                Console.WriteLine($"  [{sess.SurfaceLabel}] {sess.Title} ({sess.WorkspaceName} #{sess.ShortId}) | {sess.PrimaryModelLabel} | turns={sess.TurnCount} | {TokenPricing.FormatCompactTokens(sess.TotalTokens)}");
+            var ag = new TokenUsageScanner(tmpAgCache);
+            PrintReport("Antigravity", ag.Scan(forceRescan: true), ag.Scan(forceRescan: false));
+
+            var cx = new CodexTokenUsageScanner(tmpCxCache);
+            PrintReport("Codex", cx.Scan(forceRescan: true), cx.Scan(forceRescan: false));
+
+            var cl = new ClaudeTokenUsageScanner(tmpClCache);
+            PrintReport("Claude", cl.Scan(forceRescan: true), cl.Scan(forceRescan: false));
         }
         finally
         {
-            try { File.Delete(tmpCache); } catch { }
+            foreach (var p in new[] { tmpAgCache, tmpCxCache, tmpClCache })
+                try { File.Delete(p); } catch { }
         }
     }
 }

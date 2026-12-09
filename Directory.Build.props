@@ -1,7 +1,7 @@
 <Project>
 
   <PropertyGroup>
-    <VersionPrefix>0.16.0</VersionPrefix>
+    <VersionPrefix>0.17.0</VersionPrefix>
     <Product>CockpitOverlay</Product>
     <Authors>ZarenOFF</Authors>
     <Company>ZarenOFF</Company>
