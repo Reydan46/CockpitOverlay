@@ -20,7 +20,7 @@
 - **Taskbar widget** — displays 1 to 3 provider quota sections (`Antigravity`, `Codex`, `Claude`) in `Classic` or `Bars` style with an active session context bar, multi-monitor support, and automatic Windows light/dark theme & DPI adaptation.
 - **Hover quota popup** — shows the active account, current session context fill, and a collapsible account switcher with two-step confirmation without stealing focus.
 - **Token usage dashboard** — local read-only analytics across `Antigravity` (IDE / CLI / T3 Code, with `message_id` deduplication across forked conversations), `Codex`, `Claude Code`, and conditionally **Pi** (shown automatically when `~/.pi/agent` or `pi` is installed on the machine) with KPIs, cache-hit rate, generation speed, date-aware official API cost estimates, activity heatmap, session/model/workspace tables, and a **Quota capacity** calibration card on the `Antigravity` tab (`Hydrogen / Neon / Carbon`, `Active | Pool`, and manual calibration reset).
-- **Auto-updates** — checks GitHub Releases every 2 hours in the background, verifies `SHA-256` against `SHA256SUMS.txt`, and atomically swaps the single-file `.exe` without touching your config (`Auto-install`, `Notify only`, or `Manual only` in the tray menu).
+- **Auto-updates** — checks GitHub Releases every 2 hours in the background, verifies `SHA-256` against `SHA256SUMS.txt`, and atomically swaps the single-file `.exe` without touching your config (live status & check/install in the right-click Quick Menu; `Auto`, `Notify`, or `Manual` mode in **Settings → App**).
 
 ## Quick Start
 
@@ -28,7 +28,7 @@
 
 1. Download `CockpitOverlay.exe` from the [latest release](https://github.com/ZarenOFF/CockpitOverlay/releases/latest).
 2. Place it in a persistent folder (e.g. `C:\Tools\CockpitOverlay\`) and launch it — `cockpit-overlay.json` will be created alongside the executable.
-3. Optionally enable **Start with Windows** from the tray/widget context menu.
+3. Optionally enable **Start with Windows** under **Settings → App** (opened from the right-click Quick Menu).
 
 ## Controls
 
@@ -37,11 +37,11 @@
 | **Hover** widget / **Left-click** tray icon | Open quota popup |
 | **Left-click** widget | Open token usage dashboard |
 | **Drag** widget | Reposition along the taskbar |
-| **Right-click** widget or tray icon | Toggle providers, displays, appearance, and update settings |
+| **Right-click** widget or tray icon | Open the stay-open Quick Menu (toggle providers, taskbar widget, `Pin`/`Fixed`/`Center`, displays, live update check/install, or open **Settings…**) |
 
 ## Configuration
 
-Most options can be changed directly via the context menu or **Customize widget…** window. Manual overrides live in `cockpit-overlay.json` (JSONC supported: `//` comments and trailing commas).
+Most options can be changed directly via the right-click Quick Menu or **Settings…** window (`Widget`, `Layout`, `Glass`, `App`). Manual overrides live in `cockpit-overlay.json` (JSONC supported: `//` comments and trailing commas).
 
 <details>
 <summary>Example cockpit-overlay.json</summary>

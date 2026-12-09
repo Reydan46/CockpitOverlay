@@ -11,7 +11,7 @@ Technical reference for the architecture, Cockpit Tools integration protocol, bu
 - `Native/Win32.cs` — P/Invoke wrappers for layered taskbar child windows, `Shell_TrayWnd`, DPI helpers, `WS_EX_NOACTIVATE`, dark title bar (`DwmSetWindowAttribute`), and scoped 1 ms multimedia timer (`winmm.dll` `timeBeginPeriod`/`timeEndPeriod`) for smooth 144 Hz+ scrolling.
 - `Native/WinSqlite3.cs` — P/Invoke wrapper over Windows built-in `winsqlite3.dll` (read-only SQLite + `-wal` access without external dependencies).
 - `Core/`:
-  - `AppVersion.cs` — exposes `DisplayVersion` (`0.22.0`) and `FullInformationalVersion`.
+  - `AppVersion.cs` — exposes `DisplayVersion` (`0.23.0`) and `FullInformationalVersion`.
   - `OverlayConfig.cs` — JSONC config reader/writer (`cockpit-overlay.json` next to the executable), parameter normalization (including `DashboardPreferences` with `quotaCalibrationSinceMs`, `popupOthersExpanded`, `piDataDir`, and `update*` settings), and Windows autostart management (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). Must stay field-for-field compatible with `rust-host/src/config.rs`.
   - `ProtobufReader.cs` — zero-allocation `ref struct` Protocol Buffers reader over `ReadOnlySpan<byte>`.
   - `TokenUsageModels.cs` / `TokenUsageProviderRegistry.cs` / `TokenUsageScanner.cs` / `CodexTokenUsageScanner.cs` / `ClaudeTokenUsageScanner.cs` / `PiTokenUsageScanner.cs` — multi-provider `ITokenUsageProvider` scanners (`Antigravity`, `Codex`, `Claude`, and conditional `Pi` when installed):
@@ -29,12 +29,13 @@ Technical reference for the architecture, Cockpit Tools integration protocol, bu
   - `src/d2d_renderer.rs` — Direct2D/DirectWrite software renderer for taskbar widgets, popups, and vector provider icons (`Antigravity`, `Codex`, `Claude`);
   - `src/taskbar_widget.rs` / `src/taskbar_discovery.rs` — multi-monitor `WS_CHILD` non-activating taskbar widget with 1–3 provider sections, `Context bar`, dragging, and `explorer.exe` restart recovery;
   - `src/quota_popup.rs` — native Direct2D hover popup with collapsible `Other accounts` list and guarded two-step account switching;
+  - `src/quick_menu.rs` — native Direct2D/Acrylic stay-open right-click Quick Menu with a `Track | Bar` provider matrix, `Pin` / `Fixed` / `Center` widget controls, multi-display chips, live update status/progress bar, and `Settings…` / `Exit` actions;
   - `src/ws_monitor.rs` — WebSocket quota monitor for **Cockpit Tools** with runtime pause/resume via `antigravityEnabled`;
   - `src/cli_providers.rs` — background monitors for **Codex** (`codex app-server` JSON-RPC) and **Claude** (`claude auth status` + stdio `control_request` without model token consumption), plus `--probe-providers`;
-  - `src/tray_icon.rs` — native Win32 system tray icon and context menu (`Displays`, `Providers`, `Widget providers`, `Updates`);
+  - `src/tray_icon.rs` — native Win32 system tray icon and dynamic tooltip (`Shell_NotifyIconW`, left-click toggles `QuotaPopup`, right-click opens `QuickMenu`);
   - `src/updater.rs` — native HTTPS auto-updater over WinHTTP (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, `ETag`/`304 Not Modified`, GitHub Releases & Forgejo/Gitea API support), Windows CNG (`bcrypt.dll`) SHA-256 verification against `SHA256SUMS.txt`, `--version` smoke check before swap, atomic `MoveFileExW` rename-swap with rollback, `--wait-pid` handoff, and `--check-update`;
-  - `src/ipc.rs` / `src/ipc_server.rs` — Named Pipe JSON IPC between the Rust host and on-demand WPF UI processes (`--ui-host --mode popup|dashboard|appearance`).
-- `UI/` — on-demand WPF windows (`TokenUsageWindow`, `WidgetAppearanceWindow`, `QuotaPopupWindow`, `UiHostController`).
+  - `src/ipc.rs` / `src/ipc_server.rs` — Named Pipe JSON IPC between the Rust host and on-demand WPF UI processes (`--ui-host --mode popup|dashboard|appearance`, including `autostartEnabled` / `set_autostart`).
+- `UI/` — on-demand WPF windows (`TokenUsageWindow`, `WidgetAppearanceWindow` 4-tab **Settings** window with `Widget`, `Layout`, `Glass`, `App`, `QuotaPopupWindow`, `UiHostController`).
 - `tests/CockpitOverlay.Tests/` — standalone console unit test runner (zero external test framework packages).
 
 ## Cockpit Tools Protocol

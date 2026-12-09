@@ -237,7 +237,7 @@ impl D2dRenderer {
         }
     }
 
-    fn render_to_dib<F, A>(
+    pub(crate) fn render_to_dib<F, A>(
         &mut self,
         w: i32,
         h: i32,
@@ -749,6 +749,55 @@ impl<'a> DrawCtx<'a> {
         );
     }
 
+    pub fn draw_bars_chart_icon(&self, x: f32, y: f32, size: f32, stroke_w: f32, color: Rgba) {
+        self.draw_icon_segments(
+            x,
+            y,
+            size,
+            stroke_w,
+            color,
+            &[
+                ((2.0, 8.2), (2.0, 5.4)),
+                ((5.0, 8.2), (5.0, 2.0)),
+                ((8.0, 8.2), (8.0, 3.8)),
+            ],
+        );
+    }
+
+    pub fn draw_sliders_icon(&self, x: f32, y: f32, size: f32, stroke_w: f32, color: Rgba) {
+        self.draw_icon_segments(
+            x,
+            y,
+            size,
+            stroke_w,
+            color,
+            &[((1.4, 3.2), (8.6, 3.2)), ((1.4, 6.8), (8.6, 6.8))],
+        );
+        let scale = size / 10.0;
+        let r = (1.15 * scale).max(1.0);
+        self.fill_ellipse(x + 3.6 * scale, y + 3.2 * scale, r, r, color);
+        self.fill_ellipse(x + 6.4 * scale, y + 6.8 * scale, r, r, color);
+    }
+
+    pub fn draw_external_link_icon(&self, x: f32, y: f32, size: f32, stroke_w: f32, color: Rgba) {
+        self.draw_icon_segments(
+            x,
+            y,
+            size,
+            stroke_w,
+            color,
+            &[
+                ((5.2, 2.0), (2.2, 2.0)),
+                ((2.2, 2.0), (2.2, 7.8)),
+                ((2.2, 7.8), (8.0, 7.8)),
+                ((8.0, 7.8), (8.0, 4.8)),
+                ((5.0, 5.0), (8.2, 1.8)),
+                ((6.2, 1.8), (8.2, 1.8)),
+                ((8.2, 1.8), (8.2, 3.8)),
+            ],
+        );
+    }
+
     pub fn draw_text(
         &mut self,
         font_family: Option<&str>,
@@ -1005,7 +1054,14 @@ mod tests {
     fn draws_popup_action_icons_with_visible_pixels() {
         let mut r = D2dRenderer::new().expect("D2dRenderer::new");
         let color = Rgba::rgb(255, 255, 255);
-        for name in ["switch", "check", "close"] {
+        for name in [
+            "switch",
+            "check",
+            "close",
+            "bars_chart",
+            "sliders",
+            "external_link",
+        ] {
             let mut non_zero_alpha = 0usize;
             r.render_to_dib(
                 20,
@@ -1014,7 +1070,10 @@ mod tests {
                     match name {
                         "switch" => ctx.draw_switch_icon(4.0, 4.0, 12.0, 1.4, color),
                         "check" => ctx.draw_check_icon(4.0, 4.0, 12.0, 1.5, color),
-                        _ => ctx.draw_close_icon(4.0, 4.0, 12.0, 1.4, color),
+                        "close" => ctx.draw_close_icon(4.0, 4.0, 12.0, 1.4, color),
+                        "bars_chart" => ctx.draw_bars_chart_icon(4.0, 4.0, 12.0, 1.6, color),
+                        "sliders" => ctx.draw_sliders_icon(4.0, 4.0, 12.0, 1.3, color),
+                        _ => ctx.draw_external_link_icon(4.0, 4.0, 12.0, 1.3, color),
                     }
                     Ok(())
                 },

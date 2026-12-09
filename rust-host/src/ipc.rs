@@ -202,6 +202,8 @@ pub enum HostToUiMessage {
         show_context_bar: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_context: Option<ActiveSessionContext>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autostart_enabled: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     ShowPopup {
@@ -228,6 +230,8 @@ pub enum HostToUiMessage {
     ShowAppearance {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<AnchorRect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autostart_enabled: Option<bool>,
     },
     Shutdown,
 }
@@ -246,6 +250,8 @@ pub enum UiToHostMessage {
     OpenDashboard,
     ConfigChanged,
     CenterWidget,
+    #[serde(rename_all = "camelCase")]
+    SetAutostart { enabled: bool },
     #[serde(rename_all = "camelCase")]
     PopupHover { inside: bool },
     #[serde(rename_all = "camelCase")]
@@ -303,6 +309,7 @@ mod tests {
                 fill_percent: 1.2,
                 updated_at: "2026-12-08T12:00:00Z".into(),
             }),
+            autostart_enabled: Some(true),
         };
 
         let json = serde_json::to_string(&msg).unwrap();
@@ -311,6 +318,7 @@ mod tests {
         assert!(json.contains(r#""surface":"VsCode""#));
         assert!(json.contains(r#""isRefreshing":false"#));
         assert!(json.contains(r#""showContextBar":true"#));
+        assert!(json.contains(r#""autostartEnabled":true"#));
 
         let back: HostToUiMessage = serde_json::from_str(&json).unwrap();
         assert_eq!(back, msg);
@@ -337,7 +345,10 @@ mod tests {
             },
             HostToUiMessage::HidePopup,
             HostToUiMessage::ShowDashboard,
-            HostToUiMessage::ShowAppearance { anchor: None },
+            HostToUiMessage::ShowAppearance {
+                anchor: None,
+                autostart_enabled: Some(true),
+            },
             HostToUiMessage::Shutdown,
         ];
 
@@ -366,6 +377,10 @@ mod tests {
             ),
             (r#"{"type":"open_dashboard"}"#, UiToHostMessage::OpenDashboard),
             (r#"{"type":"config_changed"}"#, UiToHostMessage::ConfigChanged),
+            (
+                r#"{"type":"set_autostart","enabled":true}"#,
+                UiToHostMessage::SetAutostart { enabled: true },
+            ),
             (
                 r#"{"type":"popup_hover","inside":true}"#,
                 UiToHostMessage::PopupHover { inside: true },

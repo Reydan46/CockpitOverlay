@@ -138,6 +138,7 @@ impl UiHostBridge {
                         color_levels,
                         show_context_bar,
                         session_context,
+                        ..
                     }) => HostToUiMessage::ShowPopup {
                         anchor: anchor.clone(),
                         snapshot: Some(snapshot),
@@ -161,9 +162,23 @@ impl UiHostBridge {
                 }
             }
             UiMode::Dashboard => HostToUiMessage::ShowDashboard,
-            UiMode::Appearance => HostToUiMessage::ShowAppearance {
-                anchor: anchor.clone(),
-            },
+            UiMode::Appearance => {
+                let autostart_enabled = self
+                    .latest_state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .and_then(|msg| match msg {
+                        HostToUiMessage::State {
+                            autostart_enabled, ..
+                        } => autostart_enabled,
+                        _ => None,
+                    });
+                HostToUiMessage::ShowAppearance {
+                    anchor: anchor.clone(),
+                    autostart_enabled,
+                }
+            }
         };
 
         if self.is_connected() && self.send_message(&show_msg) {
@@ -544,6 +559,7 @@ mod tests {
             color_levels: Some(true),
             show_context_bar: Some(true),
             session_context: None,
+            autostart_enabled: Some(false),
         });
 
         let full = to_wide(&format!(r"\\.\pipe\{pipe_name}"));
@@ -646,7 +662,10 @@ mod tests {
         assert!(pending_show_for_cold_spawn(UiMode::Dashboard, HostToUiMessage::ShowDashboard).is_none());
         assert!(pending_show_for_cold_spawn(
             UiMode::Appearance,
-            HostToUiMessage::ShowAppearance { anchor: None }
+            HostToUiMessage::ShowAppearance {
+                anchor: None,
+                autostart_enabled: Some(true),
+            }
         )
         .is_none());
     }

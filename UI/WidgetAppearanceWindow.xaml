@@ -1,7 +1,7 @@
 <Window x:Class="CockpitOverlay.UI.WidgetAppearanceWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Customize Widget"
+        Title="Settings"
         WindowStyle="None"
         AllowsTransparency="False"
         Background="Transparent"
@@ -427,7 +427,7 @@
     </Window.Resources>
 
     <Border x:Name="RootBorder"
-            Width="296"
+            Width="308"
             Background="#0114171E"
             BorderBrush="#22FFFFFF"
             BorderThickness="1"
@@ -459,7 +459,7 @@
                                 <DropShadowEffect BlurRadius="8" ShadowDepth="0" Opacity="0.65" Color="#FF6E8BFF" />
                             </Ellipse.Effect>
                         </Ellipse>
-                        <TextBlock Text="Customize"
+                        <TextBlock Text="Settings"
                                    FontSize="13"
                                    FontWeight="SemiBold"
                                    Foreground="{StaticResource TextBrush}"
@@ -471,7 +471,7 @@
                                 VerticalAlignment="Center">
                         <Button x:Name="ResetButton"
                                 Style="{StaticResource HeaderIconBtnStyle}"
-                                ToolTip="Reset defaults"
+                                ToolTip="Reset widget appearance defaults"
                                 Margin="0,0,2,0"
                                 Click="ResetButton_Click">
                             <TextBlock Text="↺" FontSize="13.5" Margin="0,-1,0,0" />
@@ -486,7 +486,7 @@
                 </Grid>
             </Border>
 
-            <!-- 3-Tab Segmented Bar -->
+            <!-- 4-Tab Segmented Bar -->
             <Border Background="#0DFFFFFF"
                     BorderBrush="#14FFFFFF"
                     BorderThickness="1"
@@ -495,6 +495,7 @@
                     Margin="0,8,0,9">
                 <Grid>
                     <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
@@ -518,6 +519,13 @@
                                  Grid.Column="2"
                                  Content="Glass"
                                  Tag="glass"
+                                 GroupName="AppearanceTab"
+                                 Style="{StaticResource SegmentedBtnStyle}"
+                                 Checked="TabRadio_Checked" />
+                    <RadioButton x:Name="AppTabRadio"
+                                 Grid.Column="3"
+                                 Content="App"
+                                 Tag="app"
                                  GroupName="AppearanceTab"
                                  Style="{StaticResource SegmentedBtnStyle}"
                                  Checked="TabRadio_Checked" />
@@ -898,6 +906,84 @@
                                        FontSize="10.5"
                                        Foreground="{StaticResource SubtleBrush}"
                                        TextWrapping="Wrap" />
+                        </Border>
+                    </StackPanel>
+
+                    <!-- TAB 4: App -->
+                    <StackPanel x:Name="AppTabPanel" Visibility="Collapsed">
+                        <StackPanel.RenderTransform>
+                            <TranslateTransform x:Name="AppTabTranslate" />
+                        </StackPanel.RenderTransform>
+
+                        <CheckBox x:Name="AutostartCheck"
+                                  Content="Start with Windows"
+                                  Style="{StaticResource SwitchCheckBoxStyle}"
+                                  Checked="AutostartCheck_Changed"
+                                  Unchecked="AutostartCheck_Changed" />
+
+                        <Border BorderBrush="{StaticResource DividerBrush}"
+                                BorderThickness="0,1,0,0"
+                                Margin="0,8,0,0"
+                                Padding="0,8,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Update mode"
+                                           FontSize="10.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           Margin="0,0,0,5" />
+                                <Border Background="#0DFFFFFF"
+                                        BorderBrush="#14FFFFFF"
+                                        BorderThickness="1"
+                                        CornerRadius="7"
+                                        Padding="2">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <RadioButton x:Name="UpdateModeAutoRadio"
+                                                     Grid.Column="0"
+                                                     Content="Auto"
+                                                     ToolTip="Check, download, and install updates automatically"
+                                                     GroupName="UpdateMode"
+                                                     Style="{StaticResource SegmentedBtnStyle}"
+                                                     Checked="ControlChanged" />
+                                        <RadioButton x:Name="UpdateModeNotifyRadio"
+                                                     Grid.Column="1"
+                                                     Content="Notify"
+                                                     ToolTip="Check in background and show available update in Quick Menu"
+                                                     GroupName="UpdateMode"
+                                                     Style="{StaticResource SegmentedBtnStyle}"
+                                                     Checked="ControlChanged" />
+                                        <RadioButton x:Name="UpdateModeOffRadio"
+                                                     Grid.Column="2"
+                                                     Content="Manual"
+                                                     ToolTip="Only check for updates manually"
+                                                     GroupName="UpdateMode"
+                                                     Style="{StaticResource SegmentedBtnStyle}"
+                                                     Checked="ControlChanged" />
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <Border BorderBrush="{StaticResource DividerBrush}"
+                                BorderThickness="0,1,0,0"
+                                Margin="0,10,0,0"
+                                Padding="0,8,0,0">
+                            <StackPanel>
+                                <TextBlock x:Name="VersionInfoText"
+                                           Text="Version"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource MutedBrush}" />
+                                <TextBlock Text="Check or install updates from the right-click menu."
+                                           FontSize="10.5"
+                                           Foreground="{StaticResource SubtleBrush}"
+                                           Margin="0,3,0,0"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
                         </Border>
                     </StackPanel>
                 </Grid>

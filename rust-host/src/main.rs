@@ -10,6 +10,7 @@ mod ipc;
 mod ipc_server;
 mod protobuf;
 mod protocol;
+mod quick_menu;
 mod quota_extractor;
 mod quota_popup;
 mod reset_time;
@@ -37,7 +38,8 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
@@ -54,9 +56,13 @@ use crate::ipc::{
     ProviderKind, UiToHostMessage,
 };
 use crate::ipc_server::{UiHostBridge, UiMode};
+use crate::quick_menu::{
+    QuickMenu, QuickMenuDisplayItem, QuickMenuEvent, QuickMenuProviderRow, QuickMenuState,
+    QuickMenuUpdateInfo,
+};
 use crate::quota_popup::{PopupEvent, QuotaPopup};
 use crate::taskbar_widget::{TaskbarWidget, WidgetAppearance, WidgetEvent, WidgetProviderSection};
-use crate::tray_icon::{TrayEvent, TrayIcon, TrayUpdateState};
+use crate::tray_icon::{TrayEvent, TrayIcon};
 use crate::updater::{AutoUpdaterHandle, UpdateSnapshot, UpdateStatus, UpdaterConfig};
 use crate::ws_monitor::{MonitorCommand, MonitorUpdate, QuotaMonitorHandle};
 
@@ -329,6 +335,8 @@ fn run_host(
     let popup = QuotaPopup::new(Rc::clone(&renderer));
     popup.set_backdrop(&cfg.popup_blur_mode, cfg.popup_opacity);
     popup.set_others_expanded(cfg.popup_others_expanded);
+    let quick_menu = QuickMenu::new(Rc::clone(&renderer));
+    quick_menu.set_backdrop(&cfg.popup_blur_mode, cfg.popup_opacity);
 
     let ctx_dirs = Arc::new(Mutex::new((
         cfg.antigravity_data_dir.clone(),
@@ -446,7 +454,7 @@ fn run_host(
     let initial_monitor = initial_antigravity_monitor_update(cfg.antigravity_enabled);
     let initial_update = UpdateSnapshot::initial(&cfg.update_mode, false);
 
-    tray.set_update_state(TrayUpdateState::idle(&cfg.update_mode));
+    tray.set_update_snapshot(&initial_update);
 
     let mut state = HostState {
         config_path: &config_path,
@@ -455,6 +463,7 @@ fn run_host(
         renderer,
         widgets: HashMap::new(),
         popup: &popup,
+        quick_menu: &quick_menu,
         tray: &tray,
         bridge: &mut bridge,
         monitor: &mut monitor,
@@ -563,6 +572,7 @@ struct HostState<'a> {
     renderer: Rc<RefCell<D2dRenderer>>,
     widgets: HashMap<String, TaskbarWidget>,
     popup: &'a QuotaPopup,
+    quick_menu: &'a QuickMenu,
     tray: &'a TrayIcon,
     bridge: &'a mut UiHostBridge,
     monitor: &'a mut QuotaMonitorHandle,
@@ -602,6 +612,11 @@ impl HostState<'_> {
         }
         for tev in tray_icon::drain_tray_events() {
             if self.handle_tray_event(tev) {
+                quit = true;
+            }
+        }
+        for qev in quick_menu::drain_quick_menu_events() {
+            if self.handle_quick_menu_event(qev) {
                 quit = true;
             }
         }
@@ -663,6 +678,7 @@ impl HostState<'_> {
                 false
             }
             AppEvent::Wake => {
+                self.hide_quick_menu();
                 self.toggle_popup(None);
                 false
             }
@@ -714,6 +730,12 @@ impl HostState<'_> {
                         let target = self.appearance_target_device.clone();
                         self.center_widget(target.as_deref());
                     }
+                    UiToHostMessage::SetAutostart { enabled } => {
+                        if config::set_autostart(enabled, None) {
+                            *self.autostart_enabled = config::is_autostart_enabled(None);
+                        }
+                        self.refresh_views();
+                    }
                 }
                 false
             }
@@ -724,18 +746,20 @@ impl HostState<'_> {
         match ev {
             WidgetEvent::Clicked => {
                 self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_quick_menu();
                 self.hide_popup();
                 self.bridge.show_ui(UiMode::Dashboard, None);
             }
             WidgetEvent::RightMouseDown => {
                 self.kill_timer(TIMER_OPEN_HOVER);
+                self.hide_quick_menu();
                 self.hide_popup();
             }
             WidgetEvent::RightClicked { device_name } => {
                 self.open_context_menu(Some(device_name));
             }
             WidgetEvent::HoverEntered { device_name } => {
-                if self.tray.is_menu_open() {
+                if self.quick_menu.is_visible() {
                     return;
                 }
                 self.hover_device = Some(device_name.clone());
@@ -795,24 +819,35 @@ impl HostState<'_> {
     fn handle_tray_event(&mut self, ev: TrayEvent) -> bool {
         match ev {
             TrayEvent::TogglePopup => {
+                self.hide_quick_menu();
                 self.toggle_popup(None);
                 false
             }
-            TrayEvent::OpenTokenUsage => {
+            TrayEvent::MenuOpened => {
+                self.open_context_menu(None);
+                false
+            }
+        }
+    }
+
+    fn handle_quick_menu_event(&mut self, ev: QuickMenuEvent) -> bool {
+        match ev {
+            QuickMenuEvent::OpenTokenUsage => {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 self.hide_popup();
                 self.bridge.show_ui(UiMode::Dashboard, None);
                 false
             }
-            TrayEvent::ForceRefresh => {
+            QuickMenuEvent::ForceRefresh => {
                 if self.cfg.antigravity_enabled {
                     self.monitor.send(MonitorCommand::Refresh { force: true });
                 }
                 self.external_monitor.refresh_all();
                 false
             }
-            TrayEvent::ToggleWidget => {
-                self.cfg.widget_enabled = !self.cfg.widget_enabled;
+            QuickMenuEvent::ToggleWidget => {
+                let currently_on = self.cfg.widget_enabled && !self.widgets.is_empty();
+                self.cfg.widget_enabled = !currently_on;
                 if self.cfg.widget_enabled
                     && self
                         .cfg
@@ -828,7 +863,7 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
-            TrayEvent::TogglePin => {
+            QuickMenuEvent::TogglePin => {
                 self.cfg.widget_pinned = !self.cfg.widget_pinned;
                 let _ = self.cfg.save(self.config_path);
                 let app = WidgetAppearance::from(&*self.cfg);
@@ -838,7 +873,7 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
-            TrayEvent::ToggleFixedPosition => {
+            QuickMenuEvent::ToggleFixedPosition => {
                 let next = !self.cfg.widget_fixed_position;
                 self.convert_widget_offsets_for_mode(next);
                 self.cfg.widget_fixed_position = next;
@@ -850,12 +885,12 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
-            TrayEvent::CenterWidget => {
-                let target = self.menu_target_device.take();
+            QuickMenuEvent::CenterWidget => {
+                let target = self.menu_target_device.clone();
                 self.center_widget(target.as_deref());
                 false
             }
-            TrayEvent::OpenWidgetAppearance => {
+            QuickMenuEvent::OpenSettings => {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 self.hide_popup();
                 let target = self
@@ -867,7 +902,7 @@ impl HostState<'_> {
                 self.bridge.show_ui(UiMode::Appearance, Some(anchor));
                 false
             }
-            TrayEvent::DisplayToggled {
+            QuickMenuEvent::DisplayToggled {
                 device_name,
                 enabled,
             } => {
@@ -887,7 +922,7 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
-            TrayEvent::ProviderToggled { provider, enabled } => {
+            QuickMenuEvent::ProviderToggled { provider, enabled } => {
                 self.cfg.set_provider_enabled(provider, enabled);
                 let _ = self.cfg.save(self.config_path);
                 if provider == ProviderKind::Antigravity {
@@ -923,7 +958,7 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
-            TrayEvent::WidgetProviderToggled { provider, enabled } => {
+            QuickMenuEvent::WidgetProviderToggled { provider, enabled } => {
                 self.cfg.set_widget_provider_enabled(provider, enabled);
                 if enabled && !self.cfg.widget_enabled {
                     self.cfg.widget_enabled = true;
@@ -933,20 +968,12 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
-            TrayEvent::ToggleAutostart => {
-                let next = !*self.autostart_enabled;
-                if config::set_autostart(next, None) {
-                    *self.autostart_enabled = next;
-                }
-                self.refresh_views();
-                false
-            }
-            TrayEvent::CheckForUpdates => {
+            QuickMenuEvent::CheckForUpdates => {
                 self.manual_install_requested = false;
                 self.updater.check_now();
                 false
             }
-            TrayEvent::InstallUpdate => {
+            QuickMenuEvent::InstallUpdate => {
                 self.manual_install_requested = true;
                 if matches!(self.last_update.status, UpdateStatus::ReadyToInstall { .. }) {
                     return self.try_apply_pending_update(false);
@@ -954,7 +981,7 @@ impl HostState<'_> {
                 self.updater.install_now();
                 false
             }
-            TrayEvent::OpenUpdateReleasePage => {
+            QuickMenuEvent::OpenUpdateReleasePage => {
                 let url = match &self.last_update.status {
                     UpdateStatus::Available { release_url, .. }
                     | UpdateStatus::ReadyToInstall { release_url, .. } => {
@@ -968,40 +995,119 @@ impl HostState<'_> {
                 }
                 false
             }
-            TrayEvent::SetUpdateMode(mode) => {
-                let normalized = OverlayConfig::normalize_update_mode(Some(&mode));
-                if self.cfg.update_mode != normalized {
-                    self.cfg.update_mode = normalized;
-                    let _ = self.cfg.save(self.config_path);
-                    self.updater.update_config(UpdaterConfig::from(&*self.cfg));
-                    self.last_update.mode = self.cfg.update_mode.clone();
-                    self.sync_tray_update_state();
+            QuickMenuEvent::Exit => true,
+        }
+    }
+
+    fn build_quick_menu_state(&self) -> QuickMenuState {
+        let any_ext_visible = self.external_providers.iter().any(|p| p.is_visible());
+        let any_ext_refreshing = self.external_providers.iter().any(|p| p.is_refreshing);
+        let ag_refreshing = self.cfg.antigravity_enabled && self.last_monitor.is_refreshing;
+        let is_refreshing = ag_refreshing || any_ext_refreshing;
+        let refresh_enabled = ((self.cfg.antigravity_enabled
+            && self.last_monitor.snapshot.state == ConnectionState::Connected)
+            || any_ext_visible)
+            && !is_refreshing;
+
+        let providers = cli_providers::detect_installed_cli_providers(self.cfg)
+            .into_iter()
+            .map(|p| QuickMenuProviderRow {
+                provider: p.provider,
+                display_name: p.display_name,
+                tracked: p.enabled,
+                widget_shown: p.enabled && self.cfg.is_widget_provider_enabled(p.provider),
+            })
+            .collect();
+
+        let displays = taskbar_discovery::get_taskbars()
+            .into_iter()
+            .map(|t| {
+                let resolution_label =
+                    if t.monitor_rect.width() > 0 && t.monitor_rect.height() > 0 {
+                        format!("{}×{}", t.monitor_rect.width(), t.monitor_rect.height())
+                    } else {
+                        String::new()
+                    };
+                let enabled = self.cfg.is_display_enabled(&t.device_name, t.is_primary);
+                QuickMenuDisplayItem {
+                    device_name: t.device_name,
+                    display_index: t.display_index,
+                    is_primary: t.is_primary,
+                    resolution_label,
+                    enabled,
                 }
-                false
+            })
+            .collect();
+
+        QuickMenuState {
+            app_version: APP_VERSION.to_string(),
+            refresh_enabled,
+            is_refreshing,
+            widget_on: self.cfg.widget_enabled && !self.widgets.is_empty(),
+            widget_pinned: self.cfg.widget_pinned,
+            widget_fixed_position: self.cfg.widget_fixed_position,
+            providers,
+            displays,
+            update: QuickMenuUpdateInfo::from_snapshot(&self.last_update, APP_VERSION),
+        }
+    }
+
+    fn resolve_menu_anchor(&self, preferred_device: Option<&str>) -> AnchorRect {
+        if let Some(dev) = preferred_device {
+            if let Some(w) = self.widgets.get(&dev.to_ascii_lowercase()) {
+                let r = w.screen_rect();
+                if r.width() > 0 && r.height() > 0 {
+                    return AnchorRect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                        scale: w.current_scale(),
+                    };
+                }
             }
-            TrayEvent::MenuOpened => {
-                self.open_context_menu(None);
-                false
-            }
-            TrayEvent::Exit => true,
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        let scale = monitor_scale_at_point(pt)
+            .or_else(|| {
+                monitor_device_at_cursor(pt)
+                    .and_then(|dev| self.widgets.get(&dev.to_ascii_lowercase()))
+                    .map(|w| w.current_scale())
+            })
+            .unwrap_or(1.0);
+
+        AnchorRect {
+            left: pt.x - 10,
+            top: pt.y - 10,
+            right: pt.x + 10,
+            bottom: pt.y + 10,
+            scale,
+        }
+    }
+
+    fn update_quick_menu_if_visible(&self) {
+        if self.quick_menu.is_visible() {
+            self.quick_menu.update_if_visible(self.build_quick_menu_state());
+        }
+    }
+
+    fn hide_quick_menu(&self) {
+        if self.quick_menu.is_visible() {
+            self.quick_menu.hide();
         }
     }
 
     fn open_context_menu(&mut self, device_name: Option<String>) {
         self.kill_timer(TIMER_OPEN_HOVER);
         self.hide_popup();
-        self.menu_target_device = device_name;
-        let cfg = self.cfg.clone();
-        let tray = self.tray;
-        tray.show_menu(|| {
-            let taskbars = taskbar_discovery::get_taskbars();
-            tray.update_displays(&taskbars, |t| {
-                cfg.widget_enabled && cfg.is_display_enabled(&t.device_name, t.is_primary)
-            });
-            let providers = cli_providers::detect_installed_cli_providers(&cfg);
-            tray.update_providers(&providers);
-            tray.update_widget_providers(&providers, |p| cfg.is_widget_provider_enabled(p));
-        });
+        self.menu_target_device = device_name.clone();
+        let anchor = self.resolve_menu_anchor(device_name.as_deref());
+        let state = self.build_quick_menu_state();
+        self.quick_menu.show(anchor, state);
     }
 
     fn center_widget(&mut self, preferred_device: Option<&str>) {
@@ -1129,6 +1235,8 @@ impl HostState<'_> {
         }
         self.popup
             .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
+        self.quick_menu
+            .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
         if self.cfg.popup_others_expanded != prev_others {
             self.popup
                 .set_others_expanded(self.cfg.popup_others_expanded);
@@ -1143,18 +1251,14 @@ impl HostState<'_> {
     }
 
     fn sync_tray_update_state(&mut self) {
-        self.tray
-            .set_update_state(TrayUpdateState::from_snapshot(&self.last_update, APP_VERSION));
+        self.tray.set_update_snapshot(&self.last_update);
         self.tray.update_state(
             self.cfg.antigravity_enabled,
             &self.last_monitor.snapshot,
             &self.external_providers,
             self.last_monitor.is_refreshing,
-            self.cfg.widget_enabled && !self.widgets.is_empty(),
-            self.cfg.widget_pinned,
-            self.cfg.widget_fixed_position,
-            *self.autostart_enabled,
         );
+        self.update_quick_menu_if_visible();
     }
 
     fn try_apply_pending_update(&mut self, require_idle: bool) -> bool {
@@ -1173,7 +1277,7 @@ impl HostState<'_> {
         }
 
         if require_idle
-            && (self.bridge.is_connected() || self.popup_visible || self.tray.is_menu_open())
+            && (self.bridge.is_connected() || self.popup_visible || self.quick_menu.is_visible())
         {
             return false;
         }
@@ -1301,12 +1405,9 @@ impl HostState<'_> {
             &snap,
             &self.external_providers,
             self.last_monitor.is_refreshing,
-            self.cfg.widget_enabled && !self.widgets.is_empty(),
-            self.cfg.widget_pinned,
-            self.cfg.widget_fixed_position,
-            *self.autostart_enabled,
         );
 
+        self.update_quick_menu_if_visible();
         self.push_state_to_bridge();
     }
 
@@ -1319,6 +1420,7 @@ impl HostState<'_> {
             color_levels: Some(self.cfg.color_levels),
             show_context_bar: Some(self.cfg.context_bar),
             session_context: self.last_context.clone(),
+            autostart_enabled: Some(*self.autostart_enabled),
         });
     }
 
@@ -1331,10 +1433,12 @@ impl HostState<'_> {
     }
 
     fn show_popup(&mut self, device: Option<&str>) {
-        if self.tray.is_menu_open() {
+        if self.quick_menu.is_visible() {
             return;
         }
         self.popup
+            .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
+        self.quick_menu
             .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
         let anchor = self.resolve_anchor(device.or(self.hover_device.as_deref()));
         self.popup.show(
@@ -1476,7 +1580,7 @@ impl HostState<'_> {
         match id {
             TIMER_OPEN_HOVER => {
                 self.kill_timer(TIMER_OPEN_HOVER);
-                if self.tray.is_menu_open() {
+                if self.quick_menu.is_visible() {
                     return false;
                 }
                 if self.hover_device.is_some() {
@@ -1698,6 +1802,21 @@ fn initial_external_provider_snapshot(
         }
     };
     ExternalProviderSnapshot::empty(kind, status, None)
+}
+
+fn monitor_scale_at_point(pt: POINT) -> Option<f64> {
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return None;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let hr = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if hr == 0 && dpi_x > 0 {
+        Some(dpi_x as f64 / 96.0)
+    } else {
+        None
+    }
 }
 
 fn monitor_device_at_cursor(pt: POINT) -> Option<String> {

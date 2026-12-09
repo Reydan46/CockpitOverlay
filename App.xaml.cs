@@ -195,6 +195,7 @@ public partial class App : Application
             var next = !autostartEnabled;
             if (OverlayConfig.SetAutostart(next))
                 autostartEnabled = next;
+            appearanceWindow?.SetAutostartState(autostartEnabled);
             RefreshViews();
         };
         tray.MenuOpened += () =>
@@ -388,6 +389,7 @@ public partial class App : Application
         if (appearanceWindow is not null)
         {
             appearanceWindow.LoadFromConfig(config);
+            appearanceWindow.SetAutostartState(autostartEnabled);
             if (appearanceWindow.WindowState == WindowState.Minimized)
                 appearanceWindow.WindowState = WindowState.Normal;
             appearanceWindow.Topmost = true;
@@ -398,6 +400,7 @@ public partial class App : Application
 
         var win = new WidgetAppearanceWindow();
         win.LoadFromConfig(config);
+        win.SetAutostartState(autostartEnabled);
         win.SettingsChanged += () =>
         {
             bool prevFixed = config.WidgetFixedPosition;
@@ -416,6 +419,18 @@ public partial class App : Application
             FlushConfigSave();
         };
         win.CenterRequested += () => CenterWidget(appearanceTargetWidget);
+        win.AutostartToggled += enabled =>
+        {
+            if (OverlayConfig.SetAutostart(enabled))
+            {
+                autostartEnabled = enabled;
+                RefreshViews();
+            }
+            else
+            {
+                win.SetAutostartState(autostartEnabled);
+            }
+        };
         win.Closed += (_, _) =>
         {
             FlushConfigSave();
