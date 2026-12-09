@@ -138,9 +138,19 @@ public partial class TokenUsageWindow : Window
 
     public event Action<double>? ZoomChanged;
     public event Action<TokenProviderKind?>? ProviderChanged;
+    public event Action<DashboardPreferences>? PreferencesChanged;
 
     private bool isUiReady;
     private bool suppressProviderEvents;
+    private bool suppressPreferenceNotifications = true;
+    private DashboardPreferences lastPersistedPreferences = new();
+    private readonly DispatcherTimer windowGeometrySaveTimer;
+    private bool windowGeometryDirty;
+    private int? savedWindowWidth;
+    private int? savedWindowHeight;
+    private bool savedWindowMaximized;
+    private bool initialHideEmptySessions = true;
+    private bool initialGroupSubagents = true;
     private TokenProviderKind? selectedProvider = TokenProviderKind.Antigravity;
     private TokenScanReport? currentScan;
     private TokenDashboardSnapshot? currentSnapshot;
@@ -190,10 +200,17 @@ public partial class TokenUsageWindow : Window
     private readonly Dictionary<string, bool> directoryExistsCache = new(StringComparer.OrdinalIgnoreCase);
 
     // Smooth inertial scrolling state
+    internal const double SmoothScrollDecayRate = 16.0;
+    internal const double SmoothScrollWheelFactor = 0.95;
+    internal const double SmoothScrollStopEpsilon = 0.35;
+
     private double smoothTargetOffset;
     private bool isSmoothScrolling;
     private readonly Stopwatch smoothClock = new();
     private double lastFrameSeconds;
+    private TimeSpan lastSmoothRenderingTime = TimeSpan.MinValue;
+    private bool isApplyingSmoothScrollOffset;
+    private bool highResTimerActive;
 
     // Sort & Pagination states
     private string modelsSortCol = "Total";
@@ -215,6 +232,14 @@ public partial class TokenUsageWindow : Window
 
     internal TokenProviderKind? SelectedProvider => selectedProvider;
     internal string ActiveDetailTab => activeDetailTab;
+    internal int? SelectedPeriodDays => selectedPeriodDays;
+    internal ChartGranularity SelectedGranularity => selectedGranularity;
+    internal ChartMetricKind SelectedChartMetric => selectedChartMetric;
+    internal bool IsHideEmptySessions => HideEmptyCheck.IsChecked == true;
+    internal bool IsGroupSubagents => GroupSubagentsCheck.IsChecked != false;
+    internal (string Col, bool Desc) SessionsSortState => (sessionsSortCol, sessionsSortDesc);
+    internal (string Col, bool Desc) ModelsSortState => (modelsSortCol, modelsSortDesc);
+    internal (string Col, bool Desc) WorkspacesSortState => (workspacesSortCol, workspacesSortDesc);
     internal bool IsFilterBarOpen => isFilterDrawerOpen;
     internal bool IsHeatmapHalfYear => isHeatmapHalfYear;
     internal ChartDisplayMode ActiveChartMode => chartMode;
@@ -422,7 +447,8 @@ public partial class TokenUsageWindow : Window
         CodexTokenUsageScanner? codexScanner = null,
         Func<string?>? getCustomCodexDir = null,
         ClaudeTokenUsageScanner? claudeScanner = null,
-        Func<string?>? getCustomClaudeDir = null)
+        Func<string?>? getCustomClaudeDir = null,
+        DashboardPreferences? initialPreferences = null)
         : this(
             TokenUsageProviderCatalog.CreateDefaultProviders(
                 scanner,
@@ -433,19 +459,24 @@ public partial class TokenUsageWindow : Window
                 claudeScanner,
                 getCustomClaudeDir),
             initialZoom,
-            initialProviderId)
+            initialProviderId,
+            initialPreferences)
     {
     }
 
     public TokenUsageWindow(
         IReadOnlyList<ITokenUsageProvider> providers,
         double initialZoom = 1.0,
-        string? initialProviderId = null)
+        string? initialProviderId = null,
+        DashboardPreferences? initialPreferences = null)
     {
         if (providers is null || providers.Count == 0)
             throw new ArgumentException("At least one token usage provider is required.", nameof(providers));
 
         this.providers = providers;
+        windowGeometrySaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        windowGeometrySaveTimer.Tick += (_, _) => FlushPendingGeometrySave();
+
         bool includeAllTab = TokenUsageProviderCatalog.CountImplemented(providers) >= 2;
         if (!string.IsNullOrWhiteSpace(initialProviderId))
         {
@@ -462,6 +493,9 @@ public partial class TokenUsageWindow : Window
                 : providers[0].Descriptor.Kind;
         }
 
+        if (initialPreferences is not null)
+            ApplyInitialPreferencesState(initialPreferences);
+
         var initialFilter = new TokenDashboardFilter
         {
             Provider = selectedProvider,
@@ -471,14 +505,17 @@ public partial class TokenUsageWindow : Window
             Surface = null,
             ModelDisplayName = null,
             WorkspaceKey = null,
-            HideEmptySessions = true,
-            GroupSubagents = true,
+            HideEmptySessions = initialHideEmptySessions,
+            GroupSubagents = initialGroupSubagents,
             SearchQuery = string.Empty,
         };
         prestartedScanTask = StartScanAndPreAggregateTask(forceRescan: false, initialFilter);
 
         InitializeComponent();
         isUiReady = true;
+
+        if (initialPreferences is not null)
+            RestoreWindowGeometry();
 
         skeletonPulseBrush = TryFindResource("SkeletonPulseBrush") as SolidColorBrush;
         InitSkeletonPanels();
@@ -495,11 +532,18 @@ public partial class TokenUsageWindow : Window
             suppressProviderEvents = false;
         }
         InitStaticControls();
+        SyncRestoredControlsToState();
         SyncProviderDependentModeControls();
         ApplyDetailTabVisibility();
         UpdateProviderViewState();
+        lastPersistedPreferences = ExportPreferences();
+        suppressPreferenceNotifications = false;
+
+        SizeChanged += Window_SizeOrStateChanged;
+        StateChanged += Window_SizeOrStateChanged;
         Closed += (_, _) =>
         {
+            FlushPendingGeometrySave();
             isClosed = true;
             UncloakAfterInitialRender();
             hwndSource?.RemoveHook(WndProcHook);
@@ -516,6 +560,207 @@ public partial class TokenUsageWindow : Window
         };
     }
 
+    private static ChartDisplayMode ParseChartDisplayMode(string? value, bool allowProviderStack) =>
+        DashboardPreferences.NormalizeChartMode(value, allowProviderStack) switch
+        {
+            DashboardPreferences.ChartModeTokenStack => ChartDisplayMode.TokenStack,
+            DashboardPreferences.ChartModeProviderStack => allowProviderStack ? ChartDisplayMode.ProviderStack : ChartDisplayMode.Line,
+            _ => ChartDisplayMode.Line,
+        };
+
+    private static string FormatChartDisplayMode(ChartDisplayMode mode) => mode switch
+    {
+        ChartDisplayMode.TokenStack => DashboardPreferences.ChartModeTokenStack,
+        ChartDisplayMode.ProviderStack => DashboardPreferences.ChartModeProviderStack,
+        _ => DashboardPreferences.ChartModeLine,
+    };
+
+    private void ApplyInitialPreferencesState(DashboardPreferences raw)
+    {
+        var prefs = raw.Clone();
+        selectedPeriodDays = DashboardPreferences.ParsePeriodDays(prefs.Period);
+        selectedGranularity = DashboardPreferences.ParseGranularity(prefs.Granularity);
+        selectedChartMetric = DashboardPreferences.ParseChartMetric(prefs.ChartMetric);
+        preferredAllChartMode = ParseChartDisplayMode(prefs.ChartModeAll, allowProviderStack: true);
+        preferredSingleChartMode = ParseChartDisplayMode(prefs.ChartModeSingle, allowProviderStack: false);
+        mixShowProvidersInAll = prefs.MixShowProviders;
+        isHeatmapHalfYear = !string.Equals(prefs.HeatmapSpan, DashboardPreferences.HeatmapSpan1y, StringComparison.OrdinalIgnoreCase);
+        rightBreakdownShowProvidersInAll = !string.Equals(prefs.RightBreakdown, DashboardPreferences.BreakdownSurfaces, StringComparison.OrdinalIgnoreCase);
+        activeDetailTab = DashboardPreferences.ToDetailTabTag(prefs.DetailTab);
+        initialHideEmptySessions = prefs.HideEmptySessions;
+        initialGroupSubagents = prefs.GroupSubagents;
+        sessionsSortCol = prefs.SessionsSortCol;
+        sessionsSortDesc = prefs.SessionsSortDesc;
+        modelsSortCol = prefs.ModelsSortCol;
+        modelsSortDesc = prefs.ModelsSortDesc;
+        workspacesSortCol = prefs.WorkspacesSortCol;
+        workspacesSortDesc = prefs.WorkspacesSortDesc;
+        savedWindowWidth = prefs.WindowWidth;
+        savedWindowHeight = prefs.WindowHeight;
+        savedWindowMaximized = prefs.WindowMaximized;
+    }
+
+    private void RestoreWindowGeometry()
+    {
+        var workArea = SystemParameters.WorkArea;
+        if (savedWindowWidth is { } w && w > 0)
+        {
+            double maxW = workArea.Width > 0 ? Math.Max(MinWidth, workArea.Width) : DashboardPreferences.MaxWindowWidth;
+            Width = Math.Clamp(w, MinWidth, maxW);
+        }
+        if (savedWindowHeight is { } h && h > 0)
+        {
+            double maxH = workArea.Height > 0 ? Math.Max(MinHeight, workArea.Height) : DashboardPreferences.MaxWindowHeight;
+            Height = Math.Clamp(h, MinHeight, maxH);
+        }
+        if (savedWindowMaximized)
+            WindowState = WindowState.Maximized;
+    }
+
+    private void SyncRestoredControlsToState()
+    {
+        bool prevFilterSuppress = suppressFilterEvents;
+        bool prevModeSuppress = suppressModeEvents;
+        suppressFilterEvents = true;
+        suppressModeEvents = true;
+        try
+        {
+            string expectedPeriodTag = selectedPeriodDays.HasValue
+                ? selectedPeriodDays.Value.ToString(CultureInfo.InvariantCulture)
+                : "All";
+            if (PeriodSegmentedTrack.Child is Panel periodPanel)
+            {
+                foreach (var child in periodPanel.Children)
+                {
+                    if (child is RadioButton rb && rb.Tag is string tag)
+                        rb.IsChecked = string.Equals(tag, expectedPeriodTag, StringComparison.Ordinal);
+                }
+            }
+
+            if (selectedGranularity == ChartGranularity.ByHour)
+                GranularityHourRadio.IsChecked = true;
+            else
+                GranularityDayRadio.IsChecked = true;
+
+            if (MetricCombo.ItemsSource is IList<MetricChoice> metricChoices)
+            {
+                for (int i = 0; i < metricChoices.Count; i++)
+                {
+                    if (metricChoices[i].Metric == selectedChartMetric)
+                    {
+                        MetricCombo.SelectedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            if (isHeatmapHalfYear)
+                HeatmapHalfYearRadio.IsChecked = true;
+            else
+                HeatmapYearRadio.IsChecked = true;
+
+            if (activeDetailTab == "Models")
+                ModelsTabRadio.IsChecked = true;
+            else if (activeDetailTab == "Workspaces")
+                WorkspacesTabRadio.IsChecked = true;
+            else
+                SessionsTabRadio.IsChecked = true;
+
+            HideEmptyCheck.IsChecked = initialHideEmptySessions;
+            GroupSubagentsCheck.IsChecked = initialGroupSubagents;
+        }
+        finally
+        {
+            suppressFilterEvents = prevFilterSuppress;
+            suppressModeEvents = prevModeSuppress;
+        }
+    }
+
+    internal DashboardPreferences ExportPreferences()
+    {
+        var prefs = new DashboardPreferences
+        {
+            Period = DashboardPreferences.FormatPeriodDays(selectedPeriodDays),
+            Granularity = DashboardPreferences.FormatGranularity(selectedGranularity),
+            ChartModeAll = FormatChartDisplayMode(preferredAllChartMode),
+            ChartModeSingle = FormatChartDisplayMode(preferredSingleChartMode == ChartDisplayMode.ProviderStack ? ChartDisplayMode.Line : preferredSingleChartMode),
+            ChartMetric = DashboardPreferences.FormatChartMetric(selectedChartMetric),
+            MixShowProviders = mixShowProvidersInAll,
+            HeatmapSpan = isHeatmapHalfYear ? DashboardPreferences.HeatmapSpan6m : DashboardPreferences.HeatmapSpan1y,
+            RightBreakdown = rightBreakdownShowProvidersInAll ? DashboardPreferences.BreakdownProviders : DashboardPreferences.BreakdownSurfaces,
+            DetailTab = DashboardPreferences.FromDetailTabTag(activeDetailTab),
+            HideEmptySessions = HideEmptyCheck?.IsChecked ?? initialHideEmptySessions,
+            GroupSubagents = GroupSubagentsCheck?.IsChecked ?? initialGroupSubagents,
+            SessionsSortCol = sessionsSortCol,
+            SessionsSortDesc = sessionsSortDesc,
+            ModelsSortCol = modelsSortCol,
+            ModelsSortDesc = modelsSortDesc,
+            WorkspacesSortCol = workspacesSortCol,
+            WorkspacesSortDesc = workspacesSortDesc,
+            WindowWidth = savedWindowWidth,
+            WindowHeight = savedWindowHeight,
+            WindowMaximized = savedWindowMaximized,
+        };
+        prefs.Normalize();
+        return prefs;
+    }
+
+    private void NotifyPreferencesChanged()
+    {
+        if (suppressPreferenceNotifications || !isUiReady || isClosed)
+            return;
+
+        var current = ExportPreferences();
+        if (current.Equals(lastPersistedPreferences))
+            return;
+
+        lastPersistedPreferences = current;
+        PreferencesChanged?.Invoke(current.Clone());
+    }
+
+    private void Window_SizeOrStateChanged(object? sender, EventArgs e)
+    {
+        if (!isUiReady || isClosed || !IsLoaded || !hasCompletedInitialLoad || suppressPreferenceNotifications)
+            return;
+
+        if (WindowState == WindowState.Minimized)
+            return;
+
+        if (WindowState == WindowState.Maximized)
+        {
+            savedWindowMaximized = true;
+            if (!RestoreBounds.IsEmpty && RestoreBounds.Width >= MinWidth && RestoreBounds.Height >= MinHeight)
+            {
+                savedWindowWidth = Math.Clamp((int)Math.Round(RestoreBounds.Width), DashboardPreferences.MinWindowWidth, DashboardPreferences.MaxWindowWidth);
+                savedWindowHeight = Math.Clamp((int)Math.Round(RestoreBounds.Height), DashboardPreferences.MinWindowHeight, DashboardPreferences.MaxWindowHeight);
+            }
+        }
+        else if (WindowState == WindowState.Normal)
+        {
+            savedWindowMaximized = false;
+            double curW = ActualWidth > 0 ? ActualWidth : Width;
+            double curH = ActualHeight > 0 ? ActualHeight : Height;
+            if (!double.IsNaN(curW) && !double.IsInfinity(curW) && curW >= MinWidth)
+                savedWindowWidth = Math.Clamp((int)Math.Round(curW), DashboardPreferences.MinWindowWidth, DashboardPreferences.MaxWindowWidth);
+            if (!double.IsNaN(curH) && !double.IsInfinity(curH) && curH >= MinHeight)
+                savedWindowHeight = Math.Clamp((int)Math.Round(curH), DashboardPreferences.MinWindowHeight, DashboardPreferences.MaxWindowHeight);
+        }
+
+        windowGeometryDirty = true;
+        windowGeometrySaveTimer.Stop();
+        windowGeometrySaveTimer.Start();
+    }
+
+    private void FlushPendingGeometrySave()
+    {
+        windowGeometrySaveTimer.Stop();
+        if (!windowGeometryDirty)
+            return;
+
+        windowGeometryDirty = false;
+        NotifyPreferencesChanged();
+    }
+
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
@@ -527,7 +772,10 @@ public partial class TokenUsageWindow : Window
         if (hwndSource is not null)
         {
             if (hwndSource.CompositionTarget is not null)
+            {
                 hwndSource.CompositionTarget.BackgroundColor = Color.FromRgb(0x0A, 0x0D, 0x12);
+                hwndSource.CompositionTarget.RenderMode = RenderMode.Default;
+            }
             hwndSource.AddHook(WndProcHook);
         }
 
@@ -697,6 +945,47 @@ public partial class TokenUsageWindow : Window
 
     #region Smooth Inertial Scrolling
 
+    internal static double ComputeSmoothScrollTarget(
+        double currentOffset,
+        double previousTargetOffset,
+        bool isScrolling,
+        int wheelDelta,
+        double scrollableHeight)
+    {
+        double maxOffset = Math.Max(0.0, scrollableHeight);
+        double delta = -wheelDelta * SmoothScrollWheelFactor;
+        double baseOffset = isScrolling && (previousTargetOffset - currentOffset) * delta >= 0.0
+            ? previousTargetOffset
+            : currentOffset;
+        return Math.Clamp(baseOffset + delta, 0.0, maxOffset);
+    }
+
+    internal static (double NextOffset, bool Finished) ComputeSmoothScrollStep(
+        double currentOffset,
+        double targetOffset,
+        double scrollableHeight,
+        double dtSeconds)
+    {
+        double clampedTarget = Math.Clamp(targetOffset, 0.0, Math.Max(0.0, scrollableHeight));
+        double diff = clampedTarget - currentOffset;
+        if (Math.Abs(diff) <= SmoothScrollStopEpsilon)
+            return (clampedTarget, true);
+
+        double dt = Math.Clamp(dtSeconds, 0.001, 0.05);
+        double blend = 1.0 - Math.Exp(-SmoothScrollDecayRate * dt);
+        double next = currentOffset + diff * blend;
+        if (Math.Abs(clampedTarget - next) <= SmoothScrollStopEpsilon)
+            return (clampedTarget, true);
+
+        return (next, false);
+    }
+
+    internal static bool ShouldCancelSmoothScrollOnExternalChange(
+        bool smoothScrollingActive,
+        bool applyingSmoothOffset,
+        double verticalChange) =>
+        smoothScrollingActive && !applyingSmoothOffset && Math.Abs(verticalChange) > 0.001;
+
     private void MainScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (Keyboard.Modifiers != ModifierKeys.None)
@@ -710,42 +999,72 @@ public partial class TokenUsageWindow : Window
 
         e.Handled = true;
 
-        if (!isSmoothScrolling)
-            smoothTargetOffset = MainScroller.VerticalOffset;
-
+        double currentOffset = MainScroller.VerticalOffset;
         double maxOffset = Math.Max(0, MainScroller.ScrollableHeight);
-        smoothTargetOffset = Math.Clamp(smoothTargetOffset - e.Delta * 0.95, 0, maxOffset);
+        double nextTarget = ComputeSmoothScrollTarget(currentOffset, smoothTargetOffset, isSmoothScrolling, e.Delta, maxOffset);
+
+        if (Math.Abs(nextTarget - currentOffset) <= SmoothScrollStopEpsilon)
+        {
+            if (isSmoothScrolling)
+                StopSmoothScroll();
+            return;
+        }
+
+        if (TrendOverlayCanvas.Children.Count > 0)
+            TrendOverlayCanvas.Children.Clear();
+        if (HeatmapOverlayCanvas.Children.Count > 0)
+            HeatmapOverlayCanvas.Children.Clear();
+
+        smoothTargetOffset = nextTarget;
 
         if (!isSmoothScrolling)
         {
             isSmoothScrolling = true;
             smoothClock.Restart();
             lastFrameSeconds = 0;
+            lastSmoothRenderingTime = TimeSpan.MinValue;
+            highResTimerActive = Win32.TryBeginHighResolutionTimer(1);
             CompositionTarget.Rendering += OnSmoothScrollFrame;
         }
     }
 
     private void OnSmoothScrollFrame(object? sender, EventArgs e)
     {
-        double nowSec = smoothClock.Elapsed.TotalSeconds;
-        double dt = Math.Clamp(nowSec - lastFrameSeconds, 0.001, 0.05);
-        lastFrameSeconds = nowSec;
-
-        double maxOffset = Math.Max(0, MainScroller.ScrollableHeight);
-        smoothTargetOffset = Math.Clamp(smoothTargetOffset, 0, maxOffset);
-
-        double current = MainScroller.VerticalOffset;
-        double diff = smoothTargetOffset - current;
-
-        if (Math.Abs(diff) < 0.45)
+        if (e is RenderingEventArgs renderingArgs)
         {
-            MainScroller.ScrollToVerticalOffset(smoothTargetOffset);
-            StopSmoothScroll();
-            return;
+            if (renderingArgs.RenderingTime == lastSmoothRenderingTime)
+                return;
+            lastSmoothRenderingTime = renderingArgs.RenderingTime;
         }
 
-        double blend = 1.0 - Math.Pow(0.00025, dt);
-        MainScroller.ScrollToVerticalOffset(current + diff * blend);
+        double nowSec = smoothClock.Elapsed.TotalSeconds;
+        double dt = nowSec - lastFrameSeconds;
+        lastFrameSeconds = nowSec;
+
+        var (nextOffset, finished) = ComputeSmoothScrollStep(
+            MainScroller.VerticalOffset,
+            smoothTargetOffset,
+            MainScroller.ScrollableHeight,
+            dt);
+
+        isApplyingSmoothScrollOffset = true;
+        try
+        {
+            MainScroller.ScrollToVerticalOffset(nextOffset);
+        }
+        finally
+        {
+            isApplyingSmoothScrollOffset = false;
+        }
+
+        if (finished)
+            StopSmoothScroll();
+    }
+
+    private void MainScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (ShouldCancelSmoothScrollOnExternalChange(isSmoothScrolling, isApplyingSmoothScrollOffset, e.VerticalChange))
+            StopSmoothScroll();
     }
 
     private void StopSmoothScroll()
@@ -754,7 +1073,14 @@ public partial class TokenUsageWindow : Window
         {
             CompositionTarget.Rendering -= OnSmoothScrollFrame;
             smoothClock.Stop();
+            lastSmoothRenderingTime = TimeSpan.MinValue;
             isSmoothScrolling = false;
+        }
+
+        if (highResTimerActive)
+        {
+            highResTimerActive = false;
+            Win32.EndHighResolutionTimer(1);
         }
     }
 
@@ -1062,6 +1388,59 @@ public partial class TokenUsageWindow : Window
             SessionsTabRadio.IsChecked = true;
 
         ApplyDetailTabVisibility();
+        NotifyPreferencesChanged();
+    }
+
+    internal void SetPeriod(int? days)
+    {
+        string expectedTag = days.HasValue ? days.Value.ToString(CultureInfo.InvariantCulture) : "All";
+        if (PeriodSegmentedTrack.Child is Panel panel)
+        {
+            foreach (var child in panel.Children)
+            {
+                if (child is RadioButton rb && rb.Tag is string tag && string.Equals(tag, expectedTag, StringComparison.Ordinal))
+                {
+                    rb.IsChecked = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    internal void SetGranularity(ChartGranularity granularity)
+    {
+        if (granularity == ChartGranularity.ByHour)
+            GranularityHourRadio.IsChecked = true;
+        else
+            GranularityDayRadio.IsChecked = true;
+    }
+
+    internal void SetChartMetric(ChartMetricKind metric)
+    {
+        if (MetricCombo.ItemsSource is IList<MetricChoice> choices)
+        {
+            for (int i = 0; i < choices.Count; i++)
+            {
+                if (choices[i].Metric == metric)
+                {
+                    MetricCombo.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    internal void SetHideEmptySessions(bool hideEmpty) => HideEmptyCheck.IsChecked = hideEmpty;
+
+    internal void SetGroupSubagents(bool group) => GroupSubagentsCheck.IsChecked = group;
+
+    internal void SortWorkspacesBy(string col)
+    {
+        ToggleSort(ref workspacesSortCol, ref workspacesSortDesc, col, defaultDesc: col != "Name");
+        workspacesPageIndex = 0;
+        if (currentSnapshot is not null)
+            BindWorkspacesTable(currentSnapshot);
+        NotifyPreferencesChanged();
     }
 
     internal void ToggleFilterBar() =>
@@ -1723,6 +2102,7 @@ public partial class TokenUsageWindow : Window
         mixShowProvidersInAll = MixModeProvidersRadio.IsChecked == true;
         if (currentSnapshot is not null)
             BindTokenCompositionBar(currentSnapshot);
+        NotifyPreferencesChanged();
     }
 
     private void MixProviderLegendItem_Click(object sender, RoutedEventArgs e)
@@ -1841,6 +2221,7 @@ public partial class TokenUsageWindow : Window
 
         activeDetailTab = tab;
         ApplyDetailTabVisibility();
+        NotifyPreferencesChanged();
     }
 
     private void ApplyDetailTabVisibility()
@@ -2026,6 +2407,7 @@ public partial class TokenUsageWindow : Window
         rightBreakdownShowProvidersInAll = RightBreakdownProvidersRadio.IsChecked == true;
         if (currentSnapshot is not null)
             BindRightBreakdownCard(currentSnapshot);
+        NotifyPreferencesChanged();
     }
 
     private void ProviderBreakdownRow_Click(object sender, RoutedEventArgs e)
@@ -2163,6 +2545,7 @@ public partial class TokenUsageWindow : Window
             ToggleSort(ref modelsSortCol, ref modelsSortDesc, col, defaultDesc: col is not ("Name" or "Ttft"));
             modelsPageIndex = 0;
             BindModelsTable(currentSnapshot);
+            NotifyPreferencesChanged();
         }
     }
 
@@ -2360,6 +2743,7 @@ public partial class TokenUsageWindow : Window
             ToggleSort(ref workspacesSortCol, ref workspacesSortDesc, col, defaultDesc: col != "Name");
             workspacesPageIndex = 0;
             BindWorkspacesTable(currentSnapshot);
+            NotifyPreferencesChanged();
         }
     }
 
@@ -2616,6 +3000,7 @@ public partial class TokenUsageWindow : Window
             ToggleSort(ref sessionsSortCol, ref sessionsSortDesc, col, defaultDesc: !textCol);
             sessionsPageIndex = 0;
             BindSessionsTable(currentSnapshot);
+            NotifyPreferencesChanged();
         }
     }
 
@@ -3629,6 +4014,7 @@ public partial class TokenUsageWindow : Window
 
         if (currentSnapshot is not null)
             RenderChart();
+        NotifyPreferencesChanged();
     }
 
     private void MetricCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -3650,6 +4036,7 @@ public partial class TokenUsageWindow : Window
             }
             if (currentSnapshot is not null)
                 RenderChart();
+            NotifyPreferencesChanged();
         }
     }
 
@@ -3715,6 +4102,7 @@ public partial class TokenUsageWindow : Window
                 RenderHeatmapSkeleton();
             else
                 RenderHeatmap();
+            NotifyPreferencesChanged();
         }
     }
 
@@ -3730,6 +4118,7 @@ public partial class TokenUsageWindow : Window
             RenderHeatmapSkeleton();
         else
             RenderHeatmap();
+        NotifyPreferencesChanged();
     }
 
     internal static (double CellSize, double Gap, double HostHeight) ComputeHeatmapLayout(double canvasWidth, int totalWeeks)
@@ -4574,23 +4963,28 @@ public partial class TokenUsageWindow : Window
             Child = child,
         };
 
-    private DockPanel CreateSkeletonFooter()
+    private Grid CreateSkeletonFooter()
     {
-        var footer = new DockPanel { Margin = new Thickness(4, 10, 4, 0), Height = 26 };
+        var footer = new Grid { Margin = new Thickness(4, 10, 4, 0), Height = 26 };
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
         var left = CreateSkeletonPill(88, 12, 4, 0.7, HorizontalAlignment.Left);
-        DockPanel.SetDock(left, Dock.Left);
+        Grid.SetColumn(left, 0);
         footer.Children.Add(left);
 
-        var right = new StackPanel
+        var center = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        right.Children.Add(CreateSkeletonPill(28, 24, 6, 0.65, HorizontalAlignment.Center));
-        right.Children.Add(CreateSkeletonPill(36, 12, 4, 0.72, HorizontalAlignment.Center, new Thickness(10, 0, 10, 0)));
-        right.Children.Add(CreateSkeletonPill(28, 24, 6, 0.65, HorizontalAlignment.Center));
-        footer.Children.Add(right);
+        center.Children.Add(CreateSkeletonPill(28, 24, 6, 0.65, HorizontalAlignment.Center));
+        center.Children.Add(CreateSkeletonPill(36, 12, 4, 0.72, HorizontalAlignment.Center, new Thickness(10, 0, 10, 0)));
+        center.Children.Add(CreateSkeletonPill(28, 24, 6, 0.65, HorizontalAlignment.Center));
+        Grid.SetColumn(center, 1);
+        footer.Children.Add(center);
         return footer;
     }
 
@@ -4612,6 +5006,8 @@ public partial class TokenUsageWindow : Window
 
         if (!suppressFilterEvents && currentScan is not null && IsActiveProviderAvailable())
             RebuildDashboard(resetPages: true);
+        if (!suppressFilterEvents)
+            NotifyPreferencesChanged();
     }
 
     private void GranularityRadio_Checked(object sender, RoutedEventArgs e)
@@ -4623,6 +5019,8 @@ public partial class TokenUsageWindow : Window
 
         if (!suppressFilterEvents && currentScan is not null && IsActiveProviderAvailable())
             RebuildDashboard(resetPages: false);
+        if (!suppressFilterEvents)
+            NotifyPreferencesChanged();
     }
 
     private void FilterToggleBtn_Click(object sender, RoutedEventArgs e) =>
@@ -4666,6 +5064,7 @@ public partial class TokenUsageWindow : Window
             return;
 
         RebuildDashboard(resetPages: true);
+        NotifyPreferencesChanged();
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)

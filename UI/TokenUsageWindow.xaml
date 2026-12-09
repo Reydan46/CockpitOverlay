@@ -1126,7 +1126,8 @@
                       Grid.Row="1"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled"
-                      PreviewMouseWheel="MainScroller_PreviewMouseWheel">
+                      PreviewMouseWheel="MainScroller_PreviewMouseWheel"
+                      ScrollChanged="MainScroller_ScrollChanged">
             <StackPanel MaxWidth="1480" HorizontalAlignment="Stretch" Margin="20,16,20,24">
 
                 <!-- Row 1: 4 Spacious Hero KPI Cards -->

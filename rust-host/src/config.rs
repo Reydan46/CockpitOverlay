@@ -53,12 +53,177 @@ pub const DASHBOARD_PROVIDER_ALL: &str = "all";
 pub const DASHBOARD_PROVIDER_ANTIGRAVITY: &str = "antigravity";
 pub const DASHBOARD_PROVIDER_CODEX: &str = "codex";
 pub const DASHBOARD_PROVIDER_CLAUDE: &str = "claude";
+pub const MIN_DASHBOARD_WINDOW_WIDTH: i32 = 960;
+pub const MAX_DASHBOARD_WINDOW_WIDTH: i32 = 3840;
+pub const MIN_DASHBOARD_WINDOW_HEIGHT: i32 = 620;
+pub const MAX_DASHBOARD_WINDOW_HEIGHT: i32 = 2160;
 pub const MIN_POPUP_OPACITY: i32 = 20;
 pub const MAX_POPUP_OPACITY: i32 = 100;
 pub const DEFAULT_POPUP_OPACITY: i32 = 55;
 
 const STARTUP_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "CockpitOverlay";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DashboardPreferences {
+    pub period: String,
+    pub granularity: String,
+    pub chart_mode_all: String,
+    pub chart_mode_single: String,
+    pub chart_metric: String,
+    pub mix_show_providers: bool,
+    pub heatmap_span: String,
+    pub right_breakdown: String,
+    pub detail_tab: String,
+    pub hide_empty_sessions: bool,
+    pub group_subagents: bool,
+    pub sessions_sort_col: String,
+    pub sessions_sort_desc: bool,
+    pub models_sort_col: String,
+    pub models_sort_desc: bool,
+    pub workspaces_sort_col: String,
+    pub workspaces_sort_desc: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_width: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_height: Option<i32>,
+    pub window_maximized: bool,
+}
+
+impl Default for DashboardPreferences {
+    fn default() -> Self {
+        Self {
+            period: "30".to_string(),
+            granularity: "day".to_string(),
+            chart_mode_all: "providerStack".to_string(),
+            chart_mode_single: "line".to_string(),
+            chart_metric: "totalTokens".to_string(),
+            mix_show_providers: true,
+            heatmap_span: "6m".to_string(),
+            right_breakdown: "providers".to_string(),
+            detail_tab: "sessions".to_string(),
+            hide_empty_sessions: true,
+            group_subagents: true,
+            sessions_sort_col: "Updated".to_string(),
+            sessions_sort_desc: true,
+            models_sort_col: "Total".to_string(),
+            models_sort_desc: true,
+            workspaces_sort_col: "Total".to_string(),
+            workspaces_sort_desc: true,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
+        }
+    }
+}
+
+impl DashboardPreferences {
+    pub fn normalize(&mut self) {
+        self.period = match self.period.trim().to_ascii_lowercase().as_str() {
+            "7" => "7",
+            "14" => "14",
+            "90" => "90",
+            "all" => "all",
+            _ => "30",
+        }
+        .to_string();
+
+        self.granularity = if self.granularity.trim().eq_ignore_ascii_case("hour") {
+            "hour"
+        } else {
+            "day"
+        }
+        .to_string();
+
+        self.chart_mode_all = Self::normalize_chart_mode(&self.chart_mode_all, true);
+        self.chart_mode_single = Self::normalize_chart_mode(&self.chart_mode_single, false);
+
+        self.chart_metric = match self.chart_metric.trim().to_ascii_lowercase().as_str() {
+            "cachetokens" => "cacheTokens",
+            "inputtokens" => "inputTokens",
+            "outputtokens" => "outputTokens",
+            "thinkingtokens" => "thinkingTokens",
+            "costusd" => "costUsd",
+            "turncount" => "turnCount",
+            "tokenspersecond" => "tokensPerSecond",
+            "avgttftseconds" => "avgTtftSeconds",
+            _ => "totalTokens",
+        }
+        .to_string();
+
+        self.heatmap_span = if self.heatmap_span.trim().eq_ignore_ascii_case("1y") {
+            "1y"
+        } else {
+            "6m"
+        }
+        .to_string();
+
+        self.right_breakdown = if self.right_breakdown.trim().eq_ignore_ascii_case("surfaces") {
+            "surfaces"
+        } else {
+            "providers"
+        }
+        .to_string();
+
+        self.detail_tab = match self.detail_tab.trim().to_ascii_lowercase().as_str() {
+            "models" => "models",
+            "workspaces" => "workspaces",
+            _ => "sessions",
+        }
+        .to_string();
+
+        self.sessions_sort_col = Self::normalize_col(
+            &self.sessions_sort_col,
+            &["Title", "Surface", "Model", "Turns", "Total", "CacheHit", "Speed", "Cost", "Updated"],
+            "Updated",
+        );
+        self.models_sort_col = Self::normalize_col(
+            &self.models_sort_col,
+            &["Name", "Turns", "Input", "GenOut", "CacheHit", "Speed", "Ttft", "Total", "Cost", "Share"],
+            "Total",
+        );
+        self.workspaces_sort_col = Self::normalize_col(
+            &self.workspaces_sort_col,
+            &["Name", "Sessions", "Turns", "Total", "CacheHit", "Cost", "Share"],
+            "Total",
+        );
+
+        self.window_width = self
+            .window_width
+            .filter(|w| *w > 0)
+            .map(|w| w.clamp(MIN_DASHBOARD_WINDOW_WIDTH, MAX_DASHBOARD_WINDOW_WIDTH));
+        self.window_height = self
+            .window_height
+            .filter(|h| *h > 0)
+            .map(|h| h.clamp(MIN_DASHBOARD_WINDOW_HEIGHT, MAX_DASHBOARD_WINDOW_HEIGHT));
+    }
+
+    fn normalize_chart_mode(value: &str, allow_provider_stack: bool) -> String {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("tokenStack") {
+            "tokenStack".to_string()
+        } else if allow_provider_stack && trimmed.eq_ignore_ascii_case("providerStack") {
+            "providerStack".to_string()
+        } else if trimmed.eq_ignore_ascii_case("line") {
+            "line".to_string()
+        } else if allow_provider_stack {
+            "providerStack".to_string()
+        } else {
+            "line".to_string()
+        }
+    }
+
+    fn normalize_col(value: &str, allowed: &[&str], fallback: &str) -> String {
+        let trimmed = value.trim();
+        for &col in allowed {
+            if trimmed.eq_ignore_ascii_case(col) {
+                return col.to_string();
+            }
+        }
+        fallback.to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -100,6 +265,7 @@ pub struct OverlayConfig {
     pub claude_data_dir: Option<String>,
     pub dashboard_provider: String,
     pub dashboard_zoom: f64,
+    pub dashboard: DashboardPreferences,
     pub popup_blur_mode: String,
     pub popup_opacity: i32,
     pub antigravity_enabled: bool,
@@ -148,6 +314,7 @@ impl Default for OverlayConfig {
             claude_data_dir: None,
             dashboard_provider: DASHBOARD_PROVIDER_ALL.to_string(),
             dashboard_zoom: 1.0,
+            dashboard: DashboardPreferences::default(),
             popup_blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
             popup_opacity: DEFAULT_POPUP_OPACITY,
             antigravity_enabled: true,
@@ -337,6 +504,7 @@ impl OverlayConfig {
         self.claude_data_dir = normalize_opt_string(self.claude_data_dir.take());
         self.dashboard_provider =
             Self::normalize_dashboard_provider(Some(&self.dashboard_provider));
+        self.dashboard.normalize();
         self.codex_poll_interval_seconds = self.codex_poll_interval_seconds.clamp(
             MIN_CODEX_POLL_INTERVAL_SECONDS,
             MAX_CODEX_POLL_INTERVAL_SECONDS,
@@ -983,5 +1151,67 @@ mod tests {
 
         cfg.set_widget_provider_enabled(ProviderKind::Codex, true);
         assert!(cfg.is_widget_provider_enabled(ProviderKind::Codex));
+    }
+
+    #[test]
+    fn dashboard_preferences_roundtrip_and_normalization() {
+        let dir = std::env::temp_dir().join(format!("cockpit_rust_dash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cfg.json");
+
+        let jsonc = r#"{
+            "dashboard": {
+                "period": "90",
+                "granularity": "HOUR",
+                "chartModeAll": "LINE",
+                "chartModeSingle": "providerStack",
+                "chartMetric": "COSTUSD",
+                "mixShowProviders": false,
+                "heatmapSpan": "1Y",
+                "rightBreakdown": "SURFACES",
+                "detailTab": "WORKSPACES",
+                "hideEmptySessions": false,
+                "groupSubagents": false,
+                "sessionsSortCol": "turns",
+                "sessionsSortDesc": false,
+                "modelsSortCol": "invalid_col",
+                "modelsSortDesc": true,
+                "workspacesSortCol": "cacheHit",
+                "workspacesSortDesc": false,
+                "windowWidth": 1500,
+                "windowHeight": 400,
+                "windowMaximized": true
+            }
+        }"#;
+        fs::write(&path, jsonc).unwrap();
+
+        let cfg = OverlayConfig::load(&path);
+        assert_eq!(cfg.dashboard.period, "90");
+        assert_eq!(cfg.dashboard.granularity, "hour");
+        assert_eq!(cfg.dashboard.chart_mode_all, "line");
+        assert_eq!(cfg.dashboard.chart_mode_single, "line");
+        assert_eq!(cfg.dashboard.chart_metric, "costUsd");
+        assert!(!cfg.dashboard.mix_show_providers);
+        assert_eq!(cfg.dashboard.heatmap_span, "1y");
+        assert_eq!(cfg.dashboard.right_breakdown, "surfaces");
+        assert_eq!(cfg.dashboard.detail_tab, "workspaces");
+        assert!(!cfg.dashboard.hide_empty_sessions);
+        assert!(!cfg.dashboard.group_subagents);
+        assert_eq!(cfg.dashboard.sessions_sort_col, "Turns");
+        assert!(!cfg.dashboard.sessions_sort_desc);
+        assert_eq!(cfg.dashboard.models_sort_col, "Total");
+        assert_eq!(cfg.dashboard.workspaces_sort_col, "CacheHit");
+        assert!(!cfg.dashboard.workspaces_sort_desc);
+        assert_eq!(cfg.dashboard.window_width, Some(1500));
+        assert_eq!(cfg.dashboard.window_height, Some(MIN_DASHBOARD_WINDOW_HEIGHT));
+        assert!(cfg.dashboard.window_maximized);
+
+        // Save from Rust preserves dashboard fields and re-reads identically
+        cfg.save(&path).unwrap();
+        let reloaded = OverlayConfig::load(&path);
+        assert_eq!(reloaded.dashboard, cfg.dashboard);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

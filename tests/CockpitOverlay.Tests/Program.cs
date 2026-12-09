@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using CockpitOverlay.Core;
@@ -60,11 +61,13 @@ internal static class Program
         Run("TokenUsageScanner: параллельный скан 16 БД с WAL и source-gen кэшем без вычисляемых полей", TestParallelScannerWithWalAndCache);
         Run("TokenUsageWindow: XAML-инициализация в STA, вкладки, провайдеры, фильтры и зум", TestTokenUsageWindowLifecycle);
         Run("TokenUsageWindow: мультипровайдер (Все/Antigravity/Codex/Claude) и запоминание вкладки (STA)", TestTokenUsageWindowMultiProviderPersistence);
+        Run("TokenUsageWindow: полное сохранение и восстановление всех настроек при перезапуске (STA)", TestTokenUsageWindowPreferencesPersistence);
         Run("TokenUsageWindow: скелетоны загрузки без сдвига макета и ленивые вкладки (STA)", TestTokenUsageWindowSkeletonLifecycle);
         Run("Win32 TrayIcon & Monitor helpers: без WinForms/System.Drawing", TestWin32TrayAndMonitorHelpers);
         Run("WidgetAppearanceWindow: инициализация XAML в STA и round-trip настроек", TestWidgetAppearanceWindowLifecycle);
         Run("QuotaPopupWindow: форматирование бейджей/email, XAML-инициализация в STA и аккордеон", TestQuotaPopupFormattingAndLifecycle);
         Run("UiHostIpc: разбор CLI-аргументов --ui-host, сериализация JSON и обмен по Named Pipe", TestUiHostIpc);
+        Run("TokenUsageWindow & App: аппаратный рендер --ui-host, 1мс таймер и плавный скролл 144Hz", TestDashboardRenderModeAndSmoothScroll);
 
         Console.WriteLine();
         Console.WriteLine($"Итого: {passed} пройдено, {failed} провалено.");
@@ -602,6 +605,66 @@ internal static class Program
             AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "ResetWidgetAppearance preserves ClaudePollIntervalSeconds");
             AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "ResetWidgetAppearance preserves CodexCliPath");
             AssertEqual(reloaded.ClaudeCliPath, @"C:\bin\claude.exe", "ResetWidgetAppearance preserves ClaudeCliPath");
+
+            // Legacy JSON without "dashboard" produces valid defaults
+            AssertEqual(reloaded.Dashboard.Period, DashboardPreferences.Period30d, "Default Dashboard.Period is 30");
+            AssertEqual(reloaded.Dashboard.Granularity, DashboardPreferences.GranularityDay, "Default Dashboard.Granularity is day");
+            AssertEqual(reloaded.Dashboard.ChartModeAll, DashboardPreferences.ChartModeProviderStack, "Default Dashboard.ChartModeAll is providerStack");
+            AssertEqual(reloaded.Dashboard.ChartModeSingle, DashboardPreferences.ChartModeLine, "Default Dashboard.ChartModeSingle is line");
+            AssertEqual(reloaded.Dashboard.ChartMetric, DashboardPreferences.MetricTotalTokens, "Default Dashboard.ChartMetric is totalTokens");
+            AssertEqual(reloaded.Dashboard.MixShowProviders, true, "Default Dashboard.MixShowProviders is true");
+            AssertEqual(reloaded.Dashboard.HeatmapSpan, DashboardPreferences.HeatmapSpan6m, "Default Dashboard.HeatmapSpan is 6m");
+            AssertEqual(reloaded.Dashboard.RightBreakdown, DashboardPreferences.BreakdownProviders, "Default Dashboard.RightBreakdown is providers");
+            AssertEqual(reloaded.Dashboard.DetailTab, DashboardPreferences.DetailTabSessions, "Default Dashboard.DetailTab is sessions");
+            AssertEqual(reloaded.Dashboard.HideEmptySessions, true, "Default Dashboard.HideEmptySessions is true");
+            AssertEqual(reloaded.Dashboard.GroupSubagents, true, "Default Dashboard.GroupSubagents is true");
+
+            // Normalization & round-trip of custom DashboardPreferences
+            reloaded.Dashboard = new DashboardPreferences
+            {
+                Period = "ALL",
+                Granularity = "HOUR",
+                ChartModeAll = "LINE",
+                ChartModeSingle = "providerStack", // invalid for single -> falls back to line
+                ChartMetric = "COSTUSD",
+                MixShowProviders = false,
+                HeatmapSpan = "1Y",
+                RightBreakdown = "SURFACES",
+                DetailTab = "WORKSPACES",
+                HideEmptySessions = false,
+                GroupSubagents = false,
+                SessionsSortCol = "turns",
+                SessionsSortDesc = false,
+                ModelsSortCol = "bogus_col",
+                ModelsSortDesc = true,
+                WorkspacesSortCol = "cost",
+                WorkspacesSortDesc = false,
+                WindowWidth = 5000,
+                WindowHeight = 300,
+                WindowMaximized = true,
+            };
+            reloaded.Save(path);
+
+            var dashReloaded = OverlayConfig.Load(path);
+            AssertEqual(dashReloaded.Dashboard.Period, DashboardPreferences.PeriodAll, "Dashboard.Period normalized");
+            AssertEqual(dashReloaded.Dashboard.Granularity, DashboardPreferences.GranularityHour, "Dashboard.Granularity normalized");
+            AssertEqual(dashReloaded.Dashboard.ChartModeAll, DashboardPreferences.ChartModeLine, "Dashboard.ChartModeAll normalized");
+            AssertEqual(dashReloaded.Dashboard.ChartModeSingle, DashboardPreferences.ChartModeLine, "Invalid single providerStack normalized to line");
+            AssertEqual(dashReloaded.Dashboard.ChartMetric, DashboardPreferences.MetricCostUsd, "Dashboard.ChartMetric normalized");
+            AssertEqual(dashReloaded.Dashboard.MixShowProviders, false, "Dashboard.MixShowProviders persisted");
+            AssertEqual(dashReloaded.Dashboard.HeatmapSpan, DashboardPreferences.HeatmapSpan1y, "Dashboard.HeatmapSpan normalized");
+            AssertEqual(dashReloaded.Dashboard.RightBreakdown, DashboardPreferences.BreakdownSurfaces, "Dashboard.RightBreakdown normalized");
+            AssertEqual(dashReloaded.Dashboard.DetailTab, DashboardPreferences.DetailTabWorkspaces, "Dashboard.DetailTab normalized");
+            AssertEqual(dashReloaded.Dashboard.HideEmptySessions, false, "Dashboard.HideEmptySessions persisted");
+            AssertEqual(dashReloaded.Dashboard.GroupSubagents, false, "Dashboard.GroupSubagents persisted");
+            AssertEqual(dashReloaded.Dashboard.SessionsSortCol, "Turns", "Dashboard.SessionsSortCol normalized");
+            AssertEqual(dashReloaded.Dashboard.SessionsSortDesc, false, "Dashboard.SessionsSortDesc persisted");
+            AssertEqual(dashReloaded.Dashboard.ModelsSortCol, "Total", "Invalid ModelsSortCol falls back to Total");
+            AssertEqual(dashReloaded.Dashboard.WorkspacesSortCol, "Cost", "Dashboard.WorkspacesSortCol normalized");
+            AssertEqual(dashReloaded.Dashboard.WorkspacesSortDesc, false, "Dashboard.WorkspacesSortDesc persisted");
+            AssertEqual(dashReloaded.Dashboard.WindowWidth, (int?)DashboardPreferences.MaxWindowWidth, "WindowWidth clamped to max");
+            AssertEqual(dashReloaded.Dashboard.WindowHeight, (int?)DashboardPreferences.MinWindowHeight, "WindowHeight clamped to min");
+            AssertEqual(dashReloaded.Dashboard.WindowMaximized, true, "WindowMaximized persisted");
         }
         finally
         {
@@ -2716,6 +2779,177 @@ internal static class Program
             throw new InvalidOperationException($"STA multi-provider test failed: {threadError}", threadError);
     }
 
+    private static void TestTokenUsageWindowPreferencesPersistence()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "cockpit_dash_prefs_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        Exception? threadError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                long nowMs = now.ToUnixTimeMilliseconds();
+
+                var agScan = new TokenScanReport("ide", "cli", true, false, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("ag-p-1", "AG Session", "Repo", @"D:\Repo", SessionSurfaceKind.VsCode, false, SessionDataState.SqliteExact, null, null, null, 2, nowMs - 5_000, nowMs - 5_000,
+                        new[] { new GenerationTurnBucket(nowMs - 5_000, "Gemini 4 Neon (Medium)", "Gemini 4 Neon (Medium)", "Google Gemini", 1, 100, 10, 20, 500, 0) },
+                        TokenProviderKind.Antigravity),
+                });
+                var cxScan = new TokenScanReport("sess", "codex", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("cx-p-1", "Codex Session", "Repo", @"D:\Repo", SessionSurfaceKind.Cli, true, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 3_000, nowMs - 3_000,
+                        new[] { new GenerationTurnBucket(nowMs - 3_000, "gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI", 1, 200, 20, 30, 800, 0) },
+                        TokenProviderKind.Codex),
+                });
+                var clScan = new TokenScanReport("proj", "claude", true, true, 1, 1, 0, 1, now, new[]
+                {
+                    new SessionUsageEntry("cl-p-1", "Claude Session", "Repo", @"D:\Repo", SessionSurfaceKind.T3, false, SessionDataState.SqliteExact, null, null, null, 1, nowMs - 1_000, nowMs - 1_000,
+                        new[] { new GenerationTurnBucket(nowMs - 1_000, "claude-opus-5-5", "Claude Opus 5.5", "Anthropic Claude", 1, 50, 15, 40, 1_000, 100) },
+                        TokenProviderKind.Claude),
+                });
+
+                var providers = new ITokenUsageProvider[]
+                {
+                    new StubReadyProvider(agScan, TokenProviderKind.Antigravity),
+                    new StubReadyProvider(cxScan, TokenProviderKind.Codex),
+                    new StubReadyProvider(clScan, TokenProviderKind.Claude),
+                };
+
+                SynchronizationContext.SetSynchronizationContext(
+                    new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+
+                static void WaitScan(TokenUsageWindow w)
+                {
+                    var task = w.RunScanAsync(forceRescan: false);
+                    var f = new DispatcherFrame();
+                    _ = task.ContinueWith(
+                        _ => w.Dispatcher.BeginInvoke(() => f.Continue = false),
+                        TaskScheduler.Default);
+                    Dispatcher.PushFrame(f);
+                    task.GetAwaiter().GetResult();
+                    w.UpdateLayout();
+                }
+
+                // 1. Open window #1 with defaults and change every setting
+                var win1 = new TokenUsageWindow(providers, initialZoom: 1.0, initialProviderId: "antigravity")
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+
+                DashboardPreferences? savedPrefs = null;
+                TokenProviderKind? savedProvider = TokenProviderKind.Antigravity;
+                int prefNotifications = 0;
+                win1.PreferencesChanged += p =>
+                {
+                    savedPrefs = p;
+                    prefNotifications++;
+                };
+                win1.ProviderChanged += p => savedProvider = p;
+
+                win1.Show();
+                WaitScan(win1);
+                AssertEqual(prefNotifications, 0, "Initial open emits zero spurious PreferencesChanged events");
+
+                win1.SelectProvider(null);
+                win1.SetChartDisplayMode(TokenUsageWindow.ChartDisplayMode.Line);
+                win1.SetChartMetric(ChartMetricKind.CostUsd);
+                win1.SetPeriod(90);
+                win1.SetGranularity(ChartGranularity.ByHour);
+                win1.SetMixBarProviders(false);
+                win1.SetHeatmapHalfYear(false);
+                win1.SetRightBreakdownProviders(false);
+                win1.SelectDetailTab("Workspaces");
+                win1.SortWorkspacesBy("Cost");
+                win1.SetHideEmptySessions(false);
+                win1.SetGroupSubagents(false);
+
+                // Also customize single-provider chart mode separately from All mode
+                win1.SelectProvider(TokenProviderKind.Claude);
+                win1.SetChartDisplayMode(TokenUsageWindow.ChartDisplayMode.TokenStack);
+                win1.SelectProvider(null);
+                win1.UpdateLayout();
+                win1.Close();
+
+                Assert(savedPrefs is not null, "PreferencesChanged fired when modifying dashboard settings");
+                string cfgPath = Path.Combine(tempDir, "cockpit-overlay.json");
+                var cfg = new OverlayConfig
+                {
+                    DashboardProvider = OverlayConfig.FormatDashboardProvider(savedProvider),
+                    DashboardZoom = 1.15,
+                    Dashboard = savedPrefs!.Clone(),
+                };
+                cfg.Save(cfgPath);
+
+                // 2. Open window #2 from reloaded OverlayConfig (simulating full process restart)
+                var reloaded = OverlayConfig.Load(cfgPath);
+                var win2 = new TokenUsageWindow(
+                    providers,
+                    reloaded.DashboardZoom,
+                    reloaded.DashboardProvider,
+                    reloaded.Dashboard)
+                {
+                    WindowStartupLocation = System.Windows.WindowStartupLocation.Manual,
+                    Left = -20_000,
+                    Top = -20_000,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+
+                int win2PrefEvents = 0;
+                win2.PreferencesChanged += _ => win2PrefEvents++;
+
+                win2.Show();
+                WaitScan(win2);
+
+                AssertEqual(win2PrefEvents, 0, "Restored window emits zero spurious PreferencesChanged events during load");
+                AssertEqual(win2.SelectedProvider, (TokenProviderKind?)null, "Restores All provider tab");
+                AssertEqual(win2.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.Line, "Restores Line chart mode in All tab");
+                AssertEqual(win2.SelectedChartMetric, ChartMetricKind.CostUsd, "Restores CostUsd chart metric");
+                AssertEqual(win2.SelectedPeriodDays, (int?)90, "Restores 90d period");
+                AssertEqual(win2.SelectedGranularity, ChartGranularity.ByHour, "Restores ByHour granularity");
+                AssertEqual(win2.IsMixProvidersMode, false, "Restores Mix bar to Types");
+                AssertEqual(win2.IsHeatmapHalfYear, false, "Restores 1y heatmap span");
+                AssertEqual(win2.IsRightBreakdownProvidersMode, false, "Restores right card to Surfaces");
+                AssertEqual(win2.ActiveDetailTab, "Workspaces", "Restores Workspaces detail tab");
+                AssertEqual(win2.IsHideEmptySessions, false, "Restores HideEmptySessions=false");
+                AssertEqual(win2.IsGroupSubagents, false, "Restores GroupSubagents=false");
+                AssertEqual(win2.WorkspacesSortState.Col, "Cost", "Restores Workspaces sort column");
+                AssertEqual(win2.WorkspacesSortState.Desc, true, "Restores Workspaces sort direction");
+
+                // Verify single-provider chart mode was remembered separately as TokenStack
+                win2.SelectProvider(TokenProviderKind.Claude);
+                win2.UpdateLayout();
+                AssertEqual(win2.ActiveChartMode, TokenUsageWindow.ChartDisplayMode.TokenStack, "Restores remembered single-provider TokenStack mode");
+
+                win2.Close();
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+
+        if (threadError is not null)
+            throw new InvalidOperationException($"STA preferences persistence test failed: {threadError}", threadError);
+    }
+
     private static void TestMultiProviderAggregationBreakdowns()
     {
         var now = new DateTimeOffset(2026, 12, 9, 15, 0, 0, TimeSpan.FromHours(3));
@@ -3434,6 +3668,75 @@ internal static class Program
 
         if (threadError is not null)
             throw new InvalidOperationException($"STA test failed: {threadError}", threadError);
+    }
+
+    private static void TestDashboardRenderModeAndSmoothScroll()
+    {
+        AssertEqual(App.ResolveProcessRenderMode(isUiHost: true), RenderMode.Default, "--ui-host должен использовать аппаратный рендеринг RenderMode.Default");
+        AssertEqual(App.ResolveProcessRenderMode(isUiHost: false), RenderMode.SoftwareOnly, "Standalone-режим должен сохранять SoftwareOnly");
+
+        bool timerStarted = Win32.TryBeginHighResolutionTimer(1);
+        Assert(timerStarted, "Win32.TryBeginHighResolutionTimer(1) должен успешно активироваться на Windows");
+        Win32.EndHighResolutionTimer(1);
+
+        double startTarget = TokenUsageWindow.ComputeSmoothScrollTarget(0.0, 0.0, isScrolling: false, wheelDelta: -120, scrollableHeight: 2000.0);
+        Assert(Math.Abs(startTarget - 114.0) < 1e-6, $"Ожидалось смещение 114 DIP, получено {startTarget}");
+
+        double accumTarget = TokenUsageWindow.ComputeSmoothScrollTarget(40.0, startTarget, isScrolling: true, wheelDelta: -120, scrollableHeight: 2000.0);
+        Assert(Math.Abs(accumTarget - 228.0) < 1e-6, $"Накопление в том же направлении должно давать 228 DIP, получено {accumTarget}");
+
+        double clampedTarget = TokenUsageWindow.ComputeSmoothScrollTarget(40.0, startTarget, isScrolling: true, wheelDelta: -120, scrollableHeight: 150.0);
+        Assert(Math.Abs(clampedTarget - 150.0) < 1e-6, $"Смещение должно ограничиваться scrollableHeight=150, получено {clampedTarget}");
+
+        double reversedTarget = TokenUsageWindow.ComputeSmoothScrollTarget(80.0, 400.0, isScrolling: true, wheelDelta: 120, scrollableHeight: 2000.0);
+        Assert(Math.Abs(reversedTarget - 0.0) < 1e-6, $"При смене направления прокрутка должна отталкиваться от currentOffset (80 -> 0), а не от 400, получено {reversedTarget}");
+
+        var nearStop = TokenUsageWindow.ComputeSmoothScrollStep(113.8, 114.0, 2000.0, 1.0 / 144.0);
+        Assert(nearStop.Finished && Math.Abs(nearStop.NextOffset - 114.0) < 1e-6, "Шаг в пределах StopEpsilon должен мгновенно завершать скролл на целевом значении");
+
+        static (double OffsetAt150Ms, double TotalSeconds, double FinalOffset, bool Finished, int Frames) Simulate(double hz)
+        {
+            double dt = 1.0 / hz;
+            double offset = 0.0;
+            double elapsed = 0.0;
+            double? at150 = null;
+            int frames = 0;
+            bool done = false;
+
+            for (int i = 0; i < 600; i++)
+            {
+                double prev = offset;
+                var step = TokenUsageWindow.ComputeSmoothScrollStep(offset, 114.0, 2000.0, dt);
+                offset = step.NextOffset;
+                elapsed += dt;
+                frames++;
+                Assert(offset > prev, $"На кадре {frames} ({hz} Hz) позиция должна строго расти ({prev} -> {offset})");
+
+                if (at150 is null && elapsed >= 0.1499)
+                    at150 = offset;
+
+                if (step.Finished)
+                {
+                    done = true;
+                    break;
+                }
+            }
+
+            return (at150 ?? offset, elapsed, offset, done, frames);
+        }
+
+        var sim144 = Simulate(144.0);
+        var sim60 = Simulate(60.0);
+        Assert(sim144.Finished && Math.Abs(sim144.FinalOffset - 114.0) < 1e-6, "Симуляция 144 Hz должна завершаться точно на 114.0");
+        Assert(sim60.Finished && Math.Abs(sim60.FinalOffset - 114.0) < 1e-6, "Симуляция 60 Hz должна завершаться точно на 114.0");
+        Assert(Math.Abs(sim144.OffsetAt150Ms - sim60.OffsetAt150Ms) < 1.5, $"Пройденное расстояние за 150 мс не должно зависеть от Гц: 144Hz={sim144.OffsetAt150Ms:F2}, 60Hz={sim60.OffsetAt150Ms:F2}");
+        Assert(sim144.TotalSeconds >= 0.25 && sim144.TotalSeconds <= 0.45, $"Длительность плавного скролла на 144 Hz должна укладываться в 0.25..0.45 с, получено {sim144.TotalSeconds:F3} с за {sim144.Frames} кадров");
+        Assert(sim144.Frames > sim60.Frames * 2, $"На 144 Hz должно быть пропорционально больше кадров анимации: 144Hz={sim144.Frames}, 60Hz={sim60.Frames}");
+
+        Assert(TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(true, false, 24.0), "Внешний сдвиг ползунком или клавишами должен останавливать инерционный скролл");
+        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(true, true, 24.0), "Собственный шаг ScrollToVerticalOffset не должен сбрасывать скролл");
+        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(true, false, 0.0), "Изменение без вертикального сдвига не должно сбрасывать скролл");
+        Assert(!TokenUsageWindow.ShouldCancelSmoothScrollOnExternalChange(false, false, 24.0), "Неактивный скролл нечего сбрасывать");
     }
 
     private static void RunLocalSmoke()

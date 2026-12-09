@@ -47,12 +47,18 @@ public partial class App : Application
     private bool configDirty;
     private bool autostartEnabled;
 
+    internal static RenderMode ResolveProcessRenderMode(bool isUiHost) =>
+        isUiHost ? RenderMode.Default : RenderMode.SoftwareOnly;
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+        bool isUiHost = UiHostOptions.TryParse(e.Args, out var uiHostOptions);
+        // The on-demand --ui-host process exits on close, so enabling GPU acceleration gives
+        // native DWM VSync cadence on 144 Hz+ displays while standalone mode keeps SoftwareOnly.
+        RenderOptions.ProcessRenderMode = ResolveProcessRenderMode(isUiHost);
 
-        if (UiHostOptions.TryParse(e.Args, out var uiHostOptions))
+        if (isUiHost)
         {
             uiHostController = new UiHostController(this, uiHostOptions);
             uiHostController.Start();
@@ -531,7 +537,8 @@ public partial class App : Application
         tokenWindow = new TokenUsageWindow(
             dashboardProviders,
             config.DashboardZoom,
-            config.DashboardProvider);
+            config.DashboardProvider,
+            config.Dashboard);
         tokenWindow.ZoomChanged += z =>
         {
             config.DashboardZoom = z;
@@ -540,6 +547,11 @@ public partial class App : Application
         tokenWindow.ProviderChanged += p =>
         {
             config.DashboardProvider = OverlayConfig.FormatDashboardProvider(p);
+            config.Save(configPath);
+        };
+        tokenWindow.PreferencesChanged += prefs =>
+        {
+            config.Dashboard = prefs.Clone();
             config.Save(configPath);
         };
         tokenWindow.Closed += (_, _) =>

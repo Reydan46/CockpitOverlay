@@ -526,4 +526,38 @@ public static class Win32
         ex |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
     }
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    private static extern uint timeEndPeriod(uint uPeriod);
+
+    /// <summary>
+    /// Requests a higher-resolution Windows multimedia timer (default 1 ms) so WPF frame scheduling
+    /// is not quantized to the default 15.6 ms (~64 Hz) OS timer during smooth scrolling on 144 Hz+ displays.
+    /// Must be paired with <see cref="EndHighResolutionTimer"/> when the returned value is <see langword="true"/>.
+    /// </summary>
+    public static bool TryBeginHighResolutionTimer(uint periodMs = 1)
+    {
+        try
+        {
+            return timeBeginPeriod(Math.Max(1u, periodMs)) == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void EndHighResolutionTimer(uint periodMs = 1)
+    {
+        try
+        {
+            _ = timeEndPeriod(Math.Max(1u, periodMs));
+        }
+        catch
+        {
+        }
+    }
 }

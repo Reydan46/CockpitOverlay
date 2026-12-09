@@ -288,7 +288,8 @@ public sealed class UiHostController : IDisposable
         tokenWindow = new TokenUsageWindow(
             dashboardProviders,
             config.DashboardZoom,
-            config.DashboardProvider);
+            config.DashboardProvider,
+            config.Dashboard);
         tokenWindow.ZoomChanged += z =>
         {
             var latest = OverlayConfig.Load(options.ConfigPath);
@@ -301,6 +302,14 @@ public sealed class UiHostController : IDisposable
         {
             var latest = OverlayConfig.Load(options.ConfigPath);
             latest.DashboardProvider = OverlayConfig.FormatDashboardProvider(p);
+            latest.Save(options.ConfigPath);
+            config = latest;
+            SendToHost(new UiToHostMessage { Type = "config_changed" });
+        };
+        tokenWindow.PreferencesChanged += prefs =>
+        {
+            var latest = OverlayConfig.Load(options.ConfigPath);
+            latest.Dashboard = prefs.Clone();
             latest.Save(options.ConfigPath);
             config = latest;
             SendToHost(new UiToHostMessage { Type = "config_changed" });

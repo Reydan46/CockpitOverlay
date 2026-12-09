@@ -99,6 +99,7 @@ public sealed class OverlayConfig
     public string? ClaudeDataDir { get; set; } = null;
     public string DashboardProvider { get; set; } = DashboardProviderAll;
     public double DashboardZoom { get; set; } = 1.0;
+    public DashboardPreferences Dashboard { get; set; } = new();
     public string PopupBlurMode { get; set; } = PopupBlurAcrylic;
     public int PopupOpacity { get; set; } = DefaultPopupOpacity;
     public bool AntigravityEnabled { get; set; } = true;
@@ -252,6 +253,8 @@ public sealed class OverlayConfig
         CodexDataDir = string.IsNullOrWhiteSpace(CodexDataDir) ? null : CodexDataDir.Trim();
         ClaudeDataDir = string.IsNullOrWhiteSpace(ClaudeDataDir) ? null : ClaudeDataDir.Trim();
         DashboardProvider = NormalizeDashboardProvider(DashboardProvider);
+        Dashboard ??= new DashboardPreferences();
+        Dashboard.Normalize();
         CodexPollIntervalSeconds = Math.Clamp(CodexPollIntervalSeconds, MinCodexPollIntervalSeconds, MaxCodexPollIntervalSeconds);
         ClaudePollIntervalSeconds = Math.Clamp(ClaudePollIntervalSeconds, MinClaudePollIntervalSeconds, MaxClaudePollIntervalSeconds);
         CodexCliPath = string.IsNullOrWhiteSpace(CodexCliPath) ? null : CodexCliPath.Trim();
@@ -449,5 +452,308 @@ public sealed class OverlayConfig
         {
             return false;
         }
+    }
+}
+
+/// <summary>
+/// Persistent UI state for the Token Usage Dashboard window across restarts.
+/// </summary>
+public sealed class DashboardPreferences : IEquatable<DashboardPreferences>
+{
+    public const string Period7d = "7";
+    public const string Period14d = "14";
+    public const string Period30d = "30";
+    public const string Period90d = "90";
+    public const string PeriodAll = "all";
+
+    public const string GranularityDay = "day";
+    public const string GranularityHour = "hour";
+
+    public const string ChartModeLine = "line";
+    public const string ChartModeTokenStack = "tokenStack";
+    public const string ChartModeProviderStack = "providerStack";
+
+    public const string MetricTotalTokens = "totalTokens";
+    public const string MetricCacheTokens = "cacheTokens";
+    public const string MetricInputTokens = "inputTokens";
+    public const string MetricOutputTokens = "outputTokens";
+    public const string MetricThinkingTokens = "thinkingTokens";
+    public const string MetricCostUsd = "costUsd";
+    public const string MetricTurnCount = "turnCount";
+    public const string MetricTokensPerSecond = "tokensPerSecond";
+    public const string MetricAvgTtftSeconds = "avgTtftSeconds";
+
+    public const string HeatmapSpan6m = "6m";
+    public const string HeatmapSpan1y = "1y";
+
+    public const string BreakdownProviders = "providers";
+    public const string BreakdownSurfaces = "surfaces";
+
+    public const string DetailTabSessions = "sessions";
+    public const string DetailTabModels = "models";
+    public const string DetailTabWorkspaces = "workspaces";
+
+    public const int MinWindowWidth = 960;
+    public const int MaxWindowWidth = 3840;
+    public const int MinWindowHeight = 620;
+    public const int MaxWindowHeight = 2160;
+
+    private static readonly string[] AllowedSessionsSortCols =
+        ["Title", "Surface", "Model", "Turns", "Total", "CacheHit", "Speed", "Cost", "Updated"];
+
+    private static readonly string[] AllowedModelsSortCols =
+        ["Name", "Turns", "Input", "GenOut", "CacheHit", "Speed", "Ttft", "Total", "Cost", "Share"];
+
+    private static readonly string[] AllowedWorkspacesSortCols =
+        ["Name", "Sessions", "Turns", "Total", "CacheHit", "Cost", "Share"];
+
+    public string Period { get; set; } = Period30d;
+    public string Granularity { get; set; } = GranularityDay;
+    public string ChartModeAll { get; set; } = ChartModeProviderStack;
+    public string ChartModeSingle { get; set; } = ChartModeLine;
+    public string ChartMetric { get; set; } = MetricTotalTokens;
+    public bool MixShowProviders { get; set; } = true;
+    public string HeatmapSpan { get; set; } = HeatmapSpan6m;
+    public string RightBreakdown { get; set; } = BreakdownProviders;
+    public string DetailTab { get; set; } = DetailTabSessions;
+    public bool HideEmptySessions { get; set; } = true;
+    public bool GroupSubagents { get; set; } = true;
+    public string SessionsSortCol { get; set; } = "Updated";
+    public bool SessionsSortDesc { get; set; } = true;
+    public string ModelsSortCol { get; set; } = "Total";
+    public bool ModelsSortDesc { get; set; } = true;
+    public string WorkspacesSortCol { get; set; } = "Total";
+    public bool WorkspacesSortDesc { get; set; } = true;
+    public int? WindowWidth { get; set; }
+    public int? WindowHeight { get; set; }
+    public bool WindowMaximized { get; set; }
+
+    public DashboardPreferences Clone()
+    {
+        var copy = new DashboardPreferences
+        {
+            Period = Period,
+            Granularity = Granularity,
+            ChartModeAll = ChartModeAll,
+            ChartModeSingle = ChartModeSingle,
+            ChartMetric = ChartMetric,
+            MixShowProviders = MixShowProviders,
+            HeatmapSpan = HeatmapSpan,
+            RightBreakdown = RightBreakdown,
+            DetailTab = DetailTab,
+            HideEmptySessions = HideEmptySessions,
+            GroupSubagents = GroupSubagents,
+            SessionsSortCol = SessionsSortCol,
+            SessionsSortDesc = SessionsSortDesc,
+            ModelsSortCol = ModelsSortCol,
+            ModelsSortDesc = ModelsSortDesc,
+            WorkspacesSortCol = WorkspacesSortCol,
+            WorkspacesSortDesc = WorkspacesSortDesc,
+            WindowWidth = WindowWidth,
+            WindowHeight = WindowHeight,
+            WindowMaximized = WindowMaximized,
+        };
+        copy.Normalize();
+        return copy;
+    }
+
+    public void Normalize()
+    {
+        Period = NormalizePeriod(Period);
+        Granularity = NormalizeGranularity(Granularity);
+        ChartModeAll = NormalizeChartMode(ChartModeAll, allowProviderStack: true);
+        ChartModeSingle = NormalizeChartMode(ChartModeSingle, allowProviderStack: false);
+        ChartMetric = NormalizeChartMetric(ChartMetric);
+        HeatmapSpan = NormalizeHeatmapSpan(HeatmapSpan);
+        RightBreakdown = NormalizeRightBreakdown(RightBreakdown);
+        DetailTab = NormalizeDetailTab(DetailTab);
+        SessionsSortCol = NormalizeAllowedColumn(SessionsSortCol, AllowedSessionsSortCols, "Updated");
+        ModelsSortCol = NormalizeAllowedColumn(ModelsSortCol, AllowedModelsSortCols, "Total");
+        WorkspacesSortCol = NormalizeAllowedColumn(WorkspacesSortCol, AllowedWorkspacesSortCols, "Total");
+        WindowWidth = WindowWidth is { } w && w > 0 ? Math.Clamp(w, MinWindowWidth, MaxWindowWidth) : null;
+        WindowHeight = WindowHeight is { } h && h > 0 ? Math.Clamp(h, MinWindowHeight, MaxWindowHeight) : null;
+    }
+
+    public static string NormalizePeriod(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        Period7d => Period7d,
+        Period14d => Period14d,
+        Period90d => Period90d,
+        PeriodAll => PeriodAll,
+        _ => Period30d,
+    };
+
+    public static int? ParsePeriodDays(string? value) => NormalizePeriod(value) switch
+    {
+        Period7d => 7,
+        Period14d => 14,
+        Period90d => 90,
+        PeriodAll => null,
+        _ => 30,
+    };
+
+    public static string FormatPeriodDays(int? days) => days switch
+    {
+        7 => Period7d,
+        14 => Period14d,
+        90 => Period90d,
+        null => PeriodAll,
+        _ => Period30d,
+    };
+
+    public static string NormalizeGranularity(string? value) =>
+        string.Equals(value?.Trim(), GranularityHour, StringComparison.OrdinalIgnoreCase)
+            ? GranularityHour
+            : GranularityDay;
+
+    public static ChartGranularity ParseGranularity(string? value) =>
+        NormalizeGranularity(value) == GranularityHour ? ChartGranularity.ByHour : ChartGranularity.ByDay;
+
+    public static string FormatGranularity(ChartGranularity granularity) =>
+        granularity == ChartGranularity.ByHour ? GranularityHour : GranularityDay;
+
+    public static string NormalizeChartMode(string? value, bool allowProviderStack)
+    {
+        var trimmed = value?.Trim();
+        if (string.Equals(trimmed, ChartModeTokenStack, StringComparison.OrdinalIgnoreCase))
+            return ChartModeTokenStack;
+        if (allowProviderStack && string.Equals(trimmed, ChartModeProviderStack, StringComparison.OrdinalIgnoreCase))
+            return ChartModeProviderStack;
+        if (string.Equals(trimmed, ChartModeLine, StringComparison.OrdinalIgnoreCase))
+            return ChartModeLine;
+        return allowProviderStack ? ChartModeProviderStack : ChartModeLine;
+    }
+
+    public static string NormalizeChartMetric(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "cachetokens" => MetricCacheTokens,
+        "inputtokens" => MetricInputTokens,
+        "outputtokens" => MetricOutputTokens,
+        "thinkingtokens" => MetricThinkingTokens,
+        "costusd" => MetricCostUsd,
+        "turncount" => MetricTurnCount,
+        "tokenspersecond" => MetricTokensPerSecond,
+        "avgttftseconds" => MetricAvgTtftSeconds,
+        _ => MetricTotalTokens,
+    };
+
+    public static ChartMetricKind ParseChartMetric(string? value) => NormalizeChartMetric(value) switch
+    {
+        MetricCacheTokens => ChartMetricKind.CacheTokens,
+        MetricInputTokens => ChartMetricKind.InputTokens,
+        MetricOutputTokens => ChartMetricKind.OutputTokens,
+        MetricThinkingTokens => ChartMetricKind.ThinkingTokens,
+        MetricCostUsd => ChartMetricKind.CostUsd,
+        MetricTurnCount => ChartMetricKind.TurnCount,
+        MetricTokensPerSecond => ChartMetricKind.TokensPerSecond,
+        MetricAvgTtftSeconds => ChartMetricKind.AvgTtftSeconds,
+        _ => ChartMetricKind.TotalTokens,
+    };
+
+    public static string FormatChartMetric(ChartMetricKind metric) => metric switch
+    {
+        ChartMetricKind.CacheTokens => MetricCacheTokens,
+        ChartMetricKind.InputTokens => MetricInputTokens,
+        ChartMetricKind.OutputTokens => MetricOutputTokens,
+        ChartMetricKind.ThinkingTokens => MetricThinkingTokens,
+        ChartMetricKind.CostUsd => MetricCostUsd,
+        ChartMetricKind.TurnCount => MetricTurnCount,
+        ChartMetricKind.TokensPerSecond => MetricTokensPerSecond,
+        ChartMetricKind.AvgTtftSeconds => MetricAvgTtftSeconds,
+        _ => MetricTotalTokens,
+    };
+
+    public static string NormalizeHeatmapSpan(string? value) =>
+        string.Equals(value?.Trim(), HeatmapSpan1y, StringComparison.OrdinalIgnoreCase)
+            ? HeatmapSpan1y
+            : HeatmapSpan6m;
+
+    public static string NormalizeRightBreakdown(string? value) =>
+        string.Equals(value?.Trim(), BreakdownSurfaces, StringComparison.OrdinalIgnoreCase)
+            ? BreakdownSurfaces
+            : BreakdownProviders;
+
+    public static string NormalizeDetailTab(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        DetailTabModels => DetailTabModels,
+        DetailTabWorkspaces => DetailTabWorkspaces,
+        _ => DetailTabSessions,
+    };
+
+    public static string ToDetailTabTag(string? value) => NormalizeDetailTab(value) switch
+    {
+        DetailTabModels => "Models",
+        DetailTabWorkspaces => "Workspaces",
+        _ => "Sessions",
+    };
+
+    public static string FromDetailTabTag(string? tabTag) => NormalizeDetailTab(tabTag);
+
+    private static string NormalizeAllowedColumn(string? value, string[] allowed, string fallback)
+    {
+        var trimmed = value?.Trim();
+        if (!string.IsNullOrEmpty(trimmed))
+        {
+            foreach (var col in allowed)
+            {
+                if (string.Equals(trimmed, col, StringComparison.OrdinalIgnoreCase))
+                    return col;
+            }
+        }
+        return fallback;
+    }
+
+    public bool Equals(DashboardPreferences? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return string.Equals(Period, other.Period, StringComparison.Ordinal)
+            && string.Equals(Granularity, other.Granularity, StringComparison.Ordinal)
+            && string.Equals(ChartModeAll, other.ChartModeAll, StringComparison.Ordinal)
+            && string.Equals(ChartModeSingle, other.ChartModeSingle, StringComparison.Ordinal)
+            && string.Equals(ChartMetric, other.ChartMetric, StringComparison.Ordinal)
+            && MixShowProviders == other.MixShowProviders
+            && string.Equals(HeatmapSpan, other.HeatmapSpan, StringComparison.Ordinal)
+            && string.Equals(RightBreakdown, other.RightBreakdown, StringComparison.Ordinal)
+            && string.Equals(DetailTab, other.DetailTab, StringComparison.Ordinal)
+            && HideEmptySessions == other.HideEmptySessions
+            && GroupSubagents == other.GroupSubagents
+            && string.Equals(SessionsSortCol, other.SessionsSortCol, StringComparison.Ordinal)
+            && SessionsSortDesc == other.SessionsSortDesc
+            && string.Equals(ModelsSortCol, other.ModelsSortCol, StringComparison.Ordinal)
+            && ModelsSortDesc == other.ModelsSortDesc
+            && string.Equals(WorkspacesSortCol, other.WorkspacesSortCol, StringComparison.Ordinal)
+            && WorkspacesSortDesc == other.WorkspacesSortDesc
+            && WindowWidth == other.WindowWidth
+            && WindowHeight == other.WindowHeight
+            && WindowMaximized == other.WindowMaximized;
+    }
+
+    public override bool Equals(object? obj) => Equals(obj as DashboardPreferences);
+
+    public override int GetHashCode()
+    {
+        var hc = new HashCode();
+        hc.Add(Period);
+        hc.Add(Granularity);
+        hc.Add(ChartModeAll);
+        hc.Add(ChartModeSingle);
+        hc.Add(ChartMetric);
+        hc.Add(MixShowProviders);
+        hc.Add(HeatmapSpan);
+        hc.Add(RightBreakdown);
+        hc.Add(DetailTab);
+        hc.Add(HideEmptySessions);
+        hc.Add(GroupSubagents);
+        hc.Add(SessionsSortCol);
+        hc.Add(SessionsSortDesc);
+        hc.Add(ModelsSortCol);
+        hc.Add(ModelsSortDesc);
+        hc.Add(WorkspacesSortCol);
+        hc.Add(WorkspacesSortDesc);
+        hc.Add(WindowWidth);
+        hc.Add(WindowHeight);
+        hc.Add(WindowMaximized);
+        return hc.ToHashCode();
     }
 }
