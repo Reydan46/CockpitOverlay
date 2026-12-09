@@ -44,6 +44,7 @@ public sealed class UiHostController : IDisposable
     private bool cachedColorLevels = true;
     private bool cachedShowContextBar = true;
     private ActiveSessionContext? cachedSessionContext;
+    private bool? cachedAutostartEnabled;
 
     private bool configDirty;
     private long lastDashboardOpenedTick;
@@ -155,6 +156,8 @@ public sealed class UiHostController : IDisposable
                 OpenDashboard();
                 break;
             case "show_appearance":
+                if (msg.AutostartEnabled.HasValue)
+                    cachedAutostartEnabled = msg.AutostartEnabled.Value;
                 OpenAppearance(msg.Anchor);
                 break;
             case "shutdown":
@@ -179,6 +182,11 @@ public sealed class UiHostController : IDisposable
             cachedShowContextBar = msg.ShowContextBar.Value;
         if (msg.SessionContext is not null || msg.Snapshot is not null)
             cachedSessionContext = msg.SessionContext;
+        if (msg.AutostartEnabled.HasValue)
+        {
+            cachedAutostartEnabled = msg.AutostartEnabled.Value;
+            appearanceWindow?.SetAutostartState(cachedAutostartEnabled.Value);
+        }
     }
 
     private void RefreshVisiblePopup()
@@ -343,6 +351,8 @@ public sealed class UiHostController : IDisposable
         if (appearanceWindow is not null)
         {
             appearanceWindow.LoadFromConfig(config);
+            if (cachedAutostartEnabled.HasValue)
+                appearanceWindow.SetAutostartState(cachedAutostartEnabled.Value);
             if (appearanceWindow.WindowState == WindowState.Minimized)
                 appearanceWindow.WindowState = WindowState.Normal;
             appearanceWindow.Topmost = true;
@@ -353,6 +363,8 @@ public sealed class UiHostController : IDisposable
 
         var win = new WidgetAppearanceWindow();
         win.LoadFromConfig(config);
+        if (cachedAutostartEnabled.HasValue)
+            win.SetAutostartState(cachedAutostartEnabled.Value);
         win.SettingsChanged += () =>
         {
             win.ApplyToConfig(config);
@@ -370,6 +382,11 @@ public sealed class UiHostController : IDisposable
         {
             FlushConfigSave();
             SendToHost(new UiToHostMessage { Type = "center_widget" });
+        };
+        win.AutostartToggled += enabled =>
+        {
+            cachedAutostartEnabled = enabled;
+            SendToHost(new UiToHostMessage { Type = "set_autostart", Enabled = enabled });
         };
         win.Closed += (_, _) =>
         {

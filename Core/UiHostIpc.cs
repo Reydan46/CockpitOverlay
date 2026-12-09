@@ -172,6 +172,7 @@ public sealed class HostToUiMessage
     public bool? ShowContextBar { get; init; }
     public ActiveSessionContext? SessionContext { get; init; }
     public AnchorRectDto? Anchor { get; init; }
+    public bool? AutostartEnabled { get; init; }
 }
 
 public sealed class UiToHostMessage
@@ -181,6 +182,7 @@ public sealed class UiToHostMessage
     public string? AccountId { get; init; }
     public bool? Inside { get; init; }
     public bool? Visible { get; init; }
+    public bool? Enabled { get; init; }
 }
 
 public static class UiHostIpcProtocol

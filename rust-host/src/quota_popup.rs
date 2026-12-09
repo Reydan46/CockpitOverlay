@@ -151,7 +151,13 @@ fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttr
     proc.map(|f| unsafe { std::mem::transmute::<_, SetWindowCompositionAttributeFn>(f) })
 }
 
-fn apply_popup_backdrop(hwnd: HWND, blur_mode: &str, opacity_pct: i32) -> bool {
+pub(crate) fn flush_dwm() {
+    unsafe {
+        DwmFlush();
+    }
+}
+
+pub(crate) fn apply_popup_backdrop(hwnd: HWND, blur_mode: &str, opacity_pct: i32) -> bool {
     if hwnd.is_null() {
         return false;
     }
@@ -594,7 +600,7 @@ fn create_popup_hwnd(mode: &str, opacity: i32) -> (isize, bool) {
     }
 }
 
-fn set_window_cloaked(hwnd: isize, cloaked: bool) -> bool {
+pub(crate) fn set_window_cloaked(hwnd: isize, cloaked: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -2569,7 +2575,7 @@ fn compute_empty_notice(
     } else {
         Some((
             "No quota providers enabled".to_string(),
-            "Enable at least one provider in the right-click Providers menu.".to_string(),
+            "Enable at least one provider in the right-click menu.".to_string(),
         ))
     }
 }
@@ -2677,7 +2683,7 @@ fn compute_window_position(
     (card_x, card_y)
 }
 
-fn monitor_work_area(pt: POINT) -> Option<RECT> {
+pub(crate) fn monitor_work_area(pt: POINT) -> Option<RECT> {
     let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     if hmon.is_null() {
         return None;

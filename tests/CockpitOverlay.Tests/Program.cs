@@ -3603,7 +3603,9 @@ internal static class Program
             {
                 var win = new WidgetAppearanceWindow();
                 int changeEvents = 0;
+                int autostartEvents = 0;
                 win.SettingsChanged += () => changeEvents++;
+                win.AutostartToggled += _ => autostartEvents++;
 
                 var input = new OverlayConfig
                 {
@@ -3625,10 +3627,13 @@ internal static class Program
                     WidgetIconSize = 21,
                     PopupBlurMode = OverlayConfig.PopupBlurSimple,
                     PopupOpacity = 40,
+                    UpdateMode = OverlayConfig.UpdateModeNotify,
                 };
 
                 win.LoadFromConfig(input);
-                AssertEqual(changeEvents, 0, "LoadFromConfig must not fire SettingsChanged");
+                win.SetAutostartState(true);
+                AssertEqual(changeEvents, 0, "LoadFromConfig/SetAutostartState must not fire SettingsChanged");
+                AssertEqual(autostartEvents, 0, "SetAutostartState must not fire AutostartToggled");
                 AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabWidget, "Default active tab is widget");
                 Assert(win.AreBarsOptionsVisible, "Bars options should be visible in bars style");
                 Assert(win.IsIconSizeVisible, "Icon size should be visible when icon is enabled");
@@ -3637,6 +3642,8 @@ internal static class Program
                 AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabLayout, "ActiveTab switched to layout");
                 win.SelectTab(WidgetAppearanceWindow.TabGlass);
                 AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabGlass, "ActiveTab switched to glass");
+                win.SelectTab(WidgetAppearanceWindow.TabApp);
+                AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabApp, "ActiveTab switched to app");
                 win.SetBackdrop(OverlayConfig.PopupBlurAcrylic, 70);
                 win.SelectTab(WidgetAppearanceWindow.TabWidget);
                 AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabWidget, "ActiveTab switched back to widget");
@@ -3670,6 +3677,7 @@ internal static class Program
                 AssertEqual(output.WidgetIconSize, 21, "Round-trip WidgetIconSize");
                 AssertEqual(output.PopupBlurMode, OverlayConfig.PopupBlurSimple, "Round-trip PopupBlurMode");
                 AssertEqual(output.PopupOpacity, 40, "Round-trip PopupOpacity");
+                AssertEqual(output.UpdateMode, OverlayConfig.UpdateModeNotify, "Round-trip UpdateMode");
                 AssertEqual(output.AntigravityEnabled, false, "ApplyToConfig preserves AntigravityEnabled");
                 AssertEqual(output.CodexEnabled, false, "ApplyToConfig preserves CodexEnabled");
                 AssertEqual(output.ClaudeEnabled, false, "ApplyToConfig preserves ClaudeEnabled");
@@ -3755,14 +3763,27 @@ internal static class Program
             ColorLevels = true,
             ShowContextBar = true,
             SessionContext = ctx,
+            AutostartEnabled = true,
         };
         var stateJson = UiHostIpcProtocol.Serialize(stateMsg);
         Assert(stateJson.Contains("\"state\":\"Connected\"", StringComparison.Ordinal), "Enum ConnectionState должен быть строкой PascalCase");
         Assert(stateJson.Contains("\"surface\":\"VsCode\"", StringComparison.Ordinal), "Enum SessionSurfaceKind должен быть строкой PascalCase");
+        Assert(stateJson.Contains("\"autostartEnabled\":true", StringComparison.Ordinal), "state должен сериализовать autostartEnabled");
         var roundState = UiHostIpcProtocol.DeserializeHostMessage(stateJson);
         Assert(roundState is not null && roundState.Type == "state", "Round-trip HostToUiMessage.state");
         AssertEqual(roundState!.Snapshot?.ActiveAccount?.Email, "user@example.com", "Round-trip Email");
         AssertEqual(roundState.SessionContext?.Surface, SessionSurfaceKind.VsCode, "Round-trip Surface");
+        AssertEqual(roundState.AutostartEnabled, true, "Round-trip AutostartEnabled");
+
+        var appearanceJson = UiHostIpcProtocol.Serialize(new HostToUiMessage
+        {
+            Type = "show_appearance",
+            Anchor = new AnchorRectDto(1, 2, 3, 4, 1.25),
+            AutostartEnabled = true,
+        });
+        var roundAppearance = UiHostIpcProtocol.DeserializeHostMessage(appearanceJson);
+        AssertEqual(roundAppearance?.Type, "show_appearance", "Round-trip show_appearance");
+        AssertEqual(roundAppearance?.AutostartEnabled, true, "Round-trip show_appearance AutostartEnabled");
 
         var popupJson = UiHostIpcProtocol.Serialize(new HostToUiMessage
         {
@@ -3782,6 +3803,7 @@ internal static class Program
             new UiToHostMessage { Type = "center_widget" },
             new UiToHostMessage { Type = "switch_account", AccountId = "acc-42" },
             new UiToHostMessage { Type = "popup_hover", Inside = true },
+            new UiToHostMessage { Type = "set_autostart", Enabled = true },
         })
         {
             var raw = UiHostIpcProtocol.Serialize(uiMsg);
@@ -3789,6 +3811,7 @@ internal static class Program
             AssertEqual(back?.Type, uiMsg.Type, "Round-trip UiToHostMessage.Type");
             AssertEqual(back?.AccountId, uiMsg.AccountId, "Round-trip UiToHostMessage.AccountId");
             AssertEqual(back?.Inside, uiMsg.Inside, "Round-trip UiToHostMessage.Inside");
+            AssertEqual(back?.Enabled, uiMsg.Enabled, "Round-trip UiToHostMessage.Enabled");
         }
 
         // Loopback Named Pipe test

@@ -22,6 +22,7 @@ public partial class WidgetAppearanceWindow : Window
     public const string TabWidget = "widget";
     public const string TabLayout = "layout";
     public const string TabGlass = "glass";
+    public const string TabApp = "app";
 
     private static readonly Brush AcrylicBgBrush = Freeze(Color.FromArgb(0x01, 0x14, 0x17, 0x1E));
     private static readonly Brush FallbackBgBrush = Freeze(Color.FromArgb(0xEB, 0x14, 0x17, 0x1E));
@@ -47,12 +48,14 @@ public partial class WidgetAppearanceWindow : Window
     public event Action? SettingsChanged;
     public event Action? ResetRequested;
     public event Action? CenterRequested;
+    public event Action<bool>? AutostartToggled;
 
     public WidgetAppearanceWindow()
     {
         try
         {
             InitializeComponent();
+            VersionInfoText.Text = $"Version v{AppVersion.DisplayVersion}";
         }
         finally
         {
@@ -84,6 +87,7 @@ public partial class WidgetAppearanceWindow : Window
             WidgetTabRadio.IsChecked = normalized == TabWidget;
             LayoutTabRadio.IsChecked = normalized == TabLayout;
             GlassTabRadio.IsChecked = normalized == TabGlass;
+            AppTabRadio.IsChecked = normalized == TabApp;
         }
         finally
         {
@@ -91,6 +95,20 @@ public partial class WidgetAppearanceWindow : Window
         }
 
         SwitchTab(normalized, animate);
+    }
+
+    public void SetAutostartState(bool enabled)
+    {
+        bool prevUpdating = isUpdatingControls;
+        isUpdatingControls = true;
+        try
+        {
+            AutostartCheck.IsChecked = enabled;
+        }
+        finally
+        {
+            isUpdatingControls = prevUpdating;
+        }
     }
 
     public void SetBackdrop(string mode, int opacity)
@@ -171,6 +189,11 @@ public partial class WidgetAppearanceWindow : Window
             PopupBlurOffRadio.IsChecked = mode == OverlayConfig.PopupBlurOff;
             PopupOpacitySlider.Value = Math.Clamp(config.PopupOpacity, OverlayConfig.MinPopupOpacity, OverlayConfig.MaxPopupOpacity);
 
+            var updateMode = OverlayConfig.NormalizeUpdateMode(config.UpdateMode);
+            UpdateModeAutoRadio.IsChecked = updateMode == OverlayConfig.UpdateModeAuto;
+            UpdateModeNotifyRadio.IsChecked = updateMode == OverlayConfig.UpdateModeNotify;
+            UpdateModeOffRadio.IsChecked = updateMode == OverlayConfig.UpdateModeOff;
+
             SetBackdrop(mode, (int)Math.Round(PopupOpacitySlider.Value));
             UpdateDependentStates(animate: false);
             UpdateValueLabels();
@@ -208,6 +231,7 @@ public partial class WidgetAppearanceWindow : Window
                 : OverlayConfig.BarTimeAlignLeft;
         config.PopupBlurMode = GetSelectedBlurMode();
         config.PopupOpacity = (int)Math.Round(PopupOpacitySlider.Value);
+        config.UpdateMode = GetSelectedUpdateMode();
     }
 
     public void PositionAbove(Win32.RECT widgetScreenRect, double scale)
@@ -230,7 +254,7 @@ public partial class WidgetAppearanceWindow : Window
     {
         double targetScale = lastAnchorScale > 0 ? lastAnchorScale : 1.0;
 
-        double winWPhys = (ActualWidth > 0 ? ActualWidth : 296) * targetScale;
+        double winWPhys = (ActualWidth > 0 ? ActualWidth : 308) * targetScale;
         double winHPhys = (ActualHeight > 0 ? ActualHeight : 290) * targetScale;
 
         var anchorCenter = new Win32.POINT(
@@ -287,9 +311,16 @@ public partial class WidgetAppearanceWindow : Window
                 ? OverlayConfig.PopupBlurOff
                 : OverlayConfig.PopupBlurAcrylic;
 
+    private string GetSelectedUpdateMode() =>
+        UpdateModeNotifyRadio.IsChecked == true
+            ? OverlayConfig.UpdateModeNotify
+            : UpdateModeOffRadio.IsChecked == true
+                ? OverlayConfig.UpdateModeOff
+                : OverlayConfig.UpdateModeAuto;
+
     private double GetContentWidth()
     {
-        double w = RootBorder.ActualWidth > 40 ? RootBorder.ActualWidth - 24 : 272;
+        double w = RootBorder.ActualWidth > 40 ? RootBorder.ActualWidth - 24 : 284;
         return Math.Max(180, w);
     }
 
@@ -299,6 +330,8 @@ public partial class WidgetAppearanceWindow : Window
             return TabLayout;
         if (string.Equals(tabKey, TabGlass, StringComparison.OrdinalIgnoreCase))
             return TabGlass;
+        if (string.Equals(tabKey, TabApp, StringComparison.OrdinalIgnoreCase))
+            return TabApp;
         return TabWidget;
     }
 
@@ -306,6 +339,7 @@ public partial class WidgetAppearanceWindow : Window
     {
         TabLayout => (LayoutTabPanel, LayoutTabTranslate),
         TabGlass => (GlassTabPanel, GlassTabTranslate),
+        TabApp => (AppTabPanel, AppTabTranslate),
         _ => (WidgetTabPanel, WidgetTabTranslate),
     };
 
@@ -334,6 +368,7 @@ public partial class WidgetAppearanceWindow : Window
         WidgetTabPanel.Visibility = nextTab == TabWidget ? Visibility.Visible : Visibility.Collapsed;
         LayoutTabPanel.Visibility = nextTab == TabLayout ? Visibility.Visible : Visibility.Collapsed;
         GlassTabPanel.Visibility = nextTab == TabGlass ? Visibility.Visible : Visibility.Collapsed;
+        AppTabPanel.Visibility = nextTab == TabApp ? Visibility.Visible : Visibility.Collapsed;
 
         // Ensure collapsible sections inside the newly revealed tab reflect current state immediately.
         UpdateDependentStates(animate: false);
@@ -574,6 +609,14 @@ public partial class WidgetAppearanceWindow : Window
         UpdateDependentStates(animate: true);
         SetBackdrop(GetSelectedBlurMode(), (int)Math.Round(PopupOpacitySlider.Value));
         SettingsChanged?.Invoke();
+    }
+
+    private void AutostartCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (isUpdatingControls)
+            return;
+
+        AutostartToggled?.Invoke(AutostartCheck.IsChecked == true);
     }
 
     private void SliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
