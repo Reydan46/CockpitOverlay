@@ -95,6 +95,8 @@ pub struct DashboardPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_height: Option<i32>,
     pub window_maximized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_calibration_since_ms: Option<i64>,
 }
 
 impl Default for DashboardPreferences {
@@ -120,6 +122,7 @@ impl Default for DashboardPreferences {
             window_width: None,
             window_height: None,
             window_maximized: false,
+            quota_calibration_since_ms: None,
         }
     }
 }
@@ -203,6 +206,7 @@ impl DashboardPreferences {
             .window_height
             .filter(|h| *h > 0)
             .map(|h| h.clamp(MIN_DASHBOARD_WINDOW_HEIGHT, MAX_DASHBOARD_WINDOW_HEIGHT));
+        self.quota_calibration_since_ms = self.quota_calibration_since_ms.filter(|ms| *ms > 0);
     }
 
     fn normalize_chart_mode(value: &str, allow_provider_stack: bool) -> String {
@@ -1218,7 +1222,8 @@ mod tests {
                 "workspacesSortDesc": false,
                 "windowWidth": 1500,
                 "windowHeight": 400,
-                "windowMaximized": true
+                "windowMaximized": true,
+                "quotaCalibrationSinceMs": 1765000000123
             }
         }"#;
         fs::write(&path, jsonc).unwrap();
@@ -1243,11 +1248,17 @@ mod tests {
         assert_eq!(cfg.dashboard.window_width, Some(1500));
         assert_eq!(cfg.dashboard.window_height, Some(MIN_DASHBOARD_WINDOW_HEIGHT));
         assert!(cfg.dashboard.window_maximized);
+        assert_eq!(cfg.dashboard.quota_calibration_since_ms, Some(1765000000123));
 
         // Save from Rust preserves dashboard fields and re-reads identically
         cfg.save(&path).unwrap();
         let reloaded = OverlayConfig::load(&path);
         assert_eq!(reloaded.dashboard, cfg.dashboard);
+
+        let mut normalized = cfg.clone();
+        normalized.dashboard.quota_calibration_since_ms = Some(-5);
+        normalized.normalize();
+        assert_eq!(normalized.dashboard.quota_calibration_since_ms, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

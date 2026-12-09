@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -134,7 +136,19 @@ public partial class TokenUsageWindow : Window
 
     private readonly IReadOnlyList<ITokenUsageProvider> providers;
     private readonly Dictionary<TokenProviderKind, TokenScanReport> providerReports = new();
+    private readonly Func<string?>? getCockpitDataDir;
+    private readonly Func<OverlaySnapshot?>? getOverlaySnapshot;
+    private readonly Func<TokenScanReport, OverlaySnapshot?, string?, long?, QuotaCapacitySnapshot?>? quotaCapacityLoader;
     private double currentZoom = 1.0;
+
+    private OverlaySnapshot? latestLiveOverlaySnapshot;
+    private QuotaCapacitySnapshot? currentQuotaCapacity;
+    private string? selectedQuotaCapTier;
+    private long? quotaCalibrationSinceMs;
+    private bool quotaCapShowPool;
+    private bool suppressQuotaCapEvents;
+    private int quotaCapGeneration;
+    private string? lastLiveQuotaSignature;
 
     public event Action<double>? ZoomChanged;
     public event Action<TokenProviderKind?>? ProviderChanged;
@@ -269,6 +283,23 @@ public partial class TokenUsageWindow : Window
     internal int VisibleModelsRowCount => ModelsItemsControl.Items.Count;
     internal int VisibleWorkspacesRowCount => WorkspacesItemsControl.Items.Count;
     internal bool IsSkeletonVisible => isInitialLoading;
+    internal bool IsQuotaCapacityCardVisible => QuotaCapacityCardBorder.Visibility == Visibility.Visible;
+    internal bool HasQuotaCapacityCardWideTooltip => QuotaCapacityCardBorder.ToolTip is not null;
+    internal bool HasQuotaCapacityBadgeTooltip => QuotaCapConfidenceBadge.ToolTip is not null;
+    internal string QuotaCapacitySummaryHeadline => QuotaCapSummaryText.Text;
+    internal string QuotaCapacityHydrogenText => QuotaCapHydrogenMainText.Text;
+    internal bool QuotaCapacitySelectedScopeIsPool => quotaCapShowPool;
+    internal long? QuotaCalibrationSinceMs => quotaCalibrationSinceMs;
+    internal bool IsQuotaCapClearResetVisible => QuotaCapClearResetBtn.Visibility == Visibility.Visible;
+    internal void ClickQuotaCapResetForTest() => QuotaCapResetBtn_Click(QuotaCapResetBtn, new RoutedEventArgs());
+    internal void ClickQuotaCapClearResetForTest() => QuotaCapClearResetBtn_Click(QuotaCapClearResetBtn, new RoutedEventArgs());
+    internal void SetQuotaCapacityScopePool(bool showPool)
+    {
+        if (showPool)
+            QuotaCapScopePoolRadio.IsChecked = true;
+        else
+            QuotaCapScopeActiveRadio.IsChecked = true;
+    }
     internal double HeatmapHostActualHeight => HeatmapHostGrid.ActualHeight;
     internal double SurfacesCardActualHeight => SurfacesCardBorder.ActualHeight;
     internal double DetailCardActualHeight => DetailCardBorder.ActualHeight;
@@ -442,7 +473,9 @@ public partial class TokenUsageWindow : Window
         Dictionary<TokenProviderKind, TokenScanReport> Reports,
         TokenScanReport MergedScan,
         TokenDashboardFilter PrebuiltFilter,
-        TokenDashboardSnapshot? PrebuiltSnapshot);
+        TokenDashboardSnapshot? PrebuiltSnapshot,
+        QuotaCapacitySnapshot? QuotaCapacity,
+        string? LiveQuotaSignature);
 
     public TokenUsageWindow(
         TokenUsageScanner scanner,
@@ -454,7 +487,10 @@ public partial class TokenUsageWindow : Window
         Func<string?>? getCustomCodexDir = null,
         ClaudeTokenUsageScanner? claudeScanner = null,
         Func<string?>? getCustomClaudeDir = null,
-        DashboardPreferences? initialPreferences = null)
+        DashboardPreferences? initialPreferences = null,
+        Func<string?>? getCockpitDataDir = null,
+        Func<OverlaySnapshot?>? getOverlaySnapshot = null,
+        Func<TokenScanReport, OverlaySnapshot?, string?, long?, QuotaCapacitySnapshot?>? quotaCapacityLoader = null)
         : this(
             TokenUsageProviderCatalog.CreateDefaultProviders(
                 scanner,
@@ -466,7 +502,10 @@ public partial class TokenUsageWindow : Window
                 getCustomClaudeDir),
             initialZoom,
             initialProviderId,
-            initialPreferences)
+            initialPreferences,
+            getCockpitDataDir,
+            getOverlaySnapshot,
+            quotaCapacityLoader)
     {
     }
 
@@ -474,12 +513,19 @@ public partial class TokenUsageWindow : Window
         IReadOnlyList<ITokenUsageProvider> providers,
         double initialZoom = 1.0,
         string? initialProviderId = null,
-        DashboardPreferences? initialPreferences = null)
+        DashboardPreferences? initialPreferences = null,
+        Func<string?>? getCockpitDataDir = null,
+        Func<OverlaySnapshot?>? getOverlaySnapshot = null,
+        Func<TokenScanReport, OverlaySnapshot?, string?, long?, QuotaCapacitySnapshot?>? quotaCapacityLoader = null)
     {
         if (providers is null || providers.Count == 0)
             throw new ArgumentException("At least one token usage provider is required.", nameof(providers));
 
         this.providers = providers;
+        this.getCockpitDataDir = getCockpitDataDir;
+        this.getOverlaySnapshot = getOverlaySnapshot;
+        this.quotaCapacityLoader = quotaCapacityLoader;
+        latestLiveOverlaySnapshot = getOverlaySnapshot?.Invoke();
         windowGeometrySaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         windowGeometrySaveTimer.Tick += (_, _) => FlushPendingGeometrySave();
 
@@ -604,6 +650,7 @@ public partial class TokenUsageWindow : Window
         savedWindowWidth = prefs.WindowWidth;
         savedWindowHeight = prefs.WindowHeight;
         savedWindowMaximized = prefs.WindowMaximized;
+        quotaCalibrationSinceMs = prefs.QuotaCalibrationSinceMs;
     }
 
     private void RestoreWindowGeometry()
@@ -706,6 +753,7 @@ public partial class TokenUsageWindow : Window
             WindowWidth = savedWindowWidth,
             WindowHeight = savedWindowHeight,
             WindowMaximized = savedWindowMaximized,
+            QuotaCalibrationSinceMs = quotaCalibrationSinceMs,
         };
         prefs.Normalize();
         return prefs;
@@ -1324,8 +1372,12 @@ public partial class TokenUsageWindow : Window
         UpdateProviderViewState();
         if (IsActiveProviderAvailable() && currentScan is not null)
             RebuildDashboard(resetPages: true);
-        else if (currentScan is not null)
-            UpdateStoreStatusText(currentScan);
+        else
+        {
+            BindQuotaCapacityCard();
+            if (currentScan is not null)
+                UpdateStoreStatusText(currentScan);
+        }
 
         if (notify)
             ProviderChanged?.Invoke(selectedProvider);
@@ -1632,6 +1684,10 @@ public partial class TokenUsageWindow : Window
         var readyProviders = providers
             .Where(p => p.Descriptor.Availability == TokenProviderAvailability.Ready)
             .ToList();
+        var liveSnap = latestLiveOverlaySnapshot ?? getOverlaySnapshot?.Invoke();
+        var liveSig = BuildOverlayQuotaSignature(liveSnap);
+        var tier = selectedQuotaCapTier;
+        var sinceMs = quotaCalibrationSinceMs;
 
         return Task.Run(() =>
         {
@@ -1658,8 +1714,104 @@ public partial class TokenUsageWindow : Window
             if (IsProviderAvailable(providers, filter.Provider))
                 prebuilt = TokenUsageAggregator.Build(merged, filter);
 
-            return new ScanPipelineResult(dict, merged, filter, prebuilt);
+            QuotaCapacitySnapshot? quotaCap = null;
+            if (dict.TryGetValue(TokenProviderKind.Antigravity, out var agRep)
+                && (quotaCapacityLoader is not null || getCockpitDataDir is not null))
+            {
+                quotaCap = EvaluateQuotaCapacity(agRep, liveSnap, tier, sinceMs);
+            }
+
+            return new ScanPipelineResult(dict, merged, filter, prebuilt, quotaCap, liveSig);
         });
+    }
+
+    private QuotaCapacitySnapshot? EvaluateQuotaCapacity(
+        TokenScanReport? agReport,
+        OverlaySnapshot? liveSnap,
+        string? tier,
+        long? sinceMs)
+    {
+        if (agReport is null)
+            return null;
+
+        if (quotaCapacityLoader is not null)
+            return quotaCapacityLoader(agReport, liveSnap, tier, sinceMs);
+
+        if (getCockpitDataDir is not null)
+            return AntigravityQuotaCapacityCalibrator.Analyze(
+                agReport,
+                getCockpitDataDir(),
+                liveSnap,
+                tier,
+                calibrationSinceMs: sinceMs);
+
+        return null;
+    }
+
+    public void UpdateQuotaSnapshot(OverlaySnapshot? snapshot)
+    {
+        latestLiveOverlaySnapshot = snapshot;
+        if (isClosed || !isUiReady || isInitialLoading)
+            return;
+
+        if (quotaCapacityLoader is null && getCockpitDataDir is null)
+            return;
+
+        var sig = BuildOverlayQuotaSignature(snapshot);
+        if (string.Equals(sig, lastLiveQuotaSignature, StringComparison.Ordinal))
+            return;
+
+        lastLiveQuotaSignature = sig;
+        if (!providerReports.TryGetValue(TokenProviderKind.Antigravity, out var agRep))
+            return;
+
+        _ = RefreshQuotaCapacityAsync(agRep, snapshot, selectedQuotaCapTier, quotaCalibrationSinceMs);
+    }
+
+    private async Task RefreshQuotaCapacityAsync(
+        TokenScanReport agReport,
+        OverlaySnapshot? liveSnap,
+        string? tier,
+        long? sinceMs)
+    {
+        int gen = Interlocked.Increment(ref quotaCapGeneration);
+        QuotaCapacitySnapshot? next = null;
+        try
+        {
+            next = await Task.Run(() => EvaluateQuotaCapacity(agReport, liveSnap, tier, sinceMs));
+        }
+        catch
+        {
+            return;
+        }
+
+        if (isClosed || gen != Volatile.Read(ref quotaCapGeneration))
+            return;
+
+        currentQuotaCapacity = next;
+        BindQuotaCapacityCard();
+    }
+
+    private static string? BuildOverlayQuotaSignature(OverlaySnapshot? snap)
+    {
+        if (snap is null)
+            return null;
+
+        var sb = new StringBuilder(128);
+        static void AppendAcc(StringBuilder s, AccountQuotaState? acc)
+        {
+            if (acc is null) return;
+            s.Append(acc.Id).Append(':')
+                .Append(acc.IsCurrent ? '1' : '0').Append(':')
+                .Append(acc.SubscriptionTier).Append(':')
+                .Append(acc.Weekly?.Percentage).Append(':')
+                .Append(acc.FiveHour?.Percentage).Append(';');
+        }
+
+        AppendAcc(sb, snap.ActiveAccount);
+        foreach (var other in snap.OtherAccounts)
+            AppendAcc(sb, other);
+        return sb.ToString();
     }
 
     private async Task RunScanCoreAsync(bool forceRescan)
@@ -1698,6 +1850,9 @@ public partial class TokenUsageWindow : Window
                 providerReports[kv.Key] = kv.Value;
 
             currentScan = result.MergedScan;
+            currentQuotaCapacity = result.QuotaCapacity;
+            lastLiveQuotaSignature = result.LiveQuotaSignature;
+            Interlocked.Increment(ref quotaCapGeneration);
             hasCompletedInitialLoad = true;
             SetInitialLoadingState(false);
             UpdateStoreStatusText(currentScan);
@@ -1710,6 +1865,13 @@ public partial class TokenUsageWindow : Window
                 else
                     RebuildDashboard(resetPages: false);
             }
+            else
+            {
+                BindQuotaCapacityCard();
+            }
+
+            if (latestLiveOverlaySnapshot is not null)
+                UpdateQuotaSnapshot(latestLiveOverlaySnapshot);
         }
         finally
         {
@@ -1817,6 +1979,7 @@ public partial class TokenUsageWindow : Window
         RenderActiveFilterChips(snap.AppliedFilter);
         BindKpiCards(snap);
         BindTokenCompositionBar(snap);
+        BindQuotaCapacityCard();
         UpdateHeatmapSubtitle(GetDisplayHeatmap(snap));
 
         ChartTitleText.Text = selectedSpecificDay.HasValue
@@ -4613,6 +4776,7 @@ public partial class TokenUsageWindow : Window
             MixProvidersLegendPanel.Visibility = Visibility.Collapsed;
             MixTypesLegendGrid.Visibility = Visibility.Visible;
             ProviderStackLegendPanel.Visibility = Visibility.Collapsed;
+            QuotaCapacityCardBorder.Visibility = Visibility.Collapsed;
         }
 
         MixBarRealGrid.Visibility = realTextVis;
@@ -5638,6 +5802,449 @@ public partial class TokenUsageWindow : Window
 
         return panel;
     }
+
+    #region Antigravity Quota Capacity Card
+
+    private void BindQuotaCapacityCard()
+    {
+        if (isInitialLoading
+            || selectedProvider != TokenProviderKind.Antigravity
+            || currentQuotaCapacity is not { HasQuotaHistory: true } cap)
+        {
+            QuotaCapacityCardBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        QuotaCapacityCardBorder.Visibility = Visibility.Visible;
+        suppressQuotaCapEvents = true;
+        try
+        {
+            BuildQuotaCapTierControls(cap);
+
+            switch (cap.Confidence)
+            {
+                case QuotaCalibrationConfidence.High:
+                    QuotaCapConfidenceText.Text = "Высокая точность";
+                    QuotaCapConfidenceText.Foreground = GoodBrush;
+                    QuotaCapConfidenceBadge.Background = Freeze(Color.FromArgb(0x20, 0x34, 0xD3, 0x99));
+                    QuotaCapConfidenceBadge.BorderBrush = Freeze(Color.FromArgb(0x48, 0x34, 0xD3, 0x99));
+                    break;
+                case QuotaCalibrationConfidence.Medium:
+                    QuotaCapConfidenceText.Text = "Средняя точность";
+                    QuotaCapConfidenceText.Foreground = WarnBrush;
+                    QuotaCapConfidenceBadge.Background = Freeze(Color.FromArgb(0x20, 0xFB, 0xBF, 0x24));
+                    QuotaCapConfidenceBadge.BorderBrush = Freeze(Color.FromArgb(0x48, 0xFB, 0xBF, 0x24));
+                    break;
+                default:
+                    QuotaCapConfidenceText.Text = "Мало данных";
+                    QuotaCapConfidenceText.Foreground = TextSubtleBrush;
+                    QuotaCapConfidenceBadge.Background = Freeze(Color.FromArgb(0x18, 0x94, 0xA3, 0xB8));
+                    QuotaCapConfidenceBadge.BorderBrush = Freeze(Color.FromArgb(0x32, 0x94, 0xA3, 0xB8));
+                    break;
+            }
+
+            long? activeSinceMs = cap.CalibrationSinceMs ?? quotaCalibrationSinceMs;
+            string? sinceLabel = activeSinceMs is { } sm && sm > 0
+                ? DateTimeOffset.FromUnixTimeMilliseconds(sm).ToLocalTime().ToString("dd.MM HH:mm", CultureInfo.InvariantCulture)
+                : null;
+
+            QuotaCapClearResetBtn.Visibility = sinceLabel is not null ? Visibility.Visible : Visibility.Collapsed;
+            QuotaCapResetBtn.ToolTip = sinceLabel is not null
+                ? $"Перенести точку калибровки на сейчас (сейчас с {sinceLabel})"
+                : "Начать калибровку с текущего момента (игнорировать прошлые данные)";
+
+            if (cap.EstimatedWeeklyPoolUsd is { } wkUsd)
+            {
+                var parts = new List<string>(5)
+                {
+                    $"100% Week {TokenPricing.FormatApproxUsd(wkUsd)}",
+                };
+                if (cap.EstimatedFiveHourPoolUsd is { } h5Usd)
+                    parts.Add($"5h {TokenPricing.FormatApproxUsd(h5Usd)}");
+                parts.Add(cap.MixIsObserved
+                    ? $"кэш {TokenPricing.FormatPercent(cap.CacheHitPercent)}"
+                    : "шаблон кэша 90%");
+                if (cap.ScopedAccountCount > 1)
+                    parts.Add($"{cap.ScopedAccountCount} акк.");
+                if (sinceLabel is not null)
+                    parts.Add($"с {sinceLabel}");
+                QuotaCapSummaryText.Text = string.Join(" · ", parts);
+            }
+            else if (cap.IsCrossAccountContaminated)
+            {
+                QuotaCapSummaryText.Text = "Смешаны разные тарифы без привязки";
+            }
+            else
+            {
+                QuotaCapSummaryText.Text = sinceLabel is not null
+                    ? $"Накопление с {sinceLabel}"
+                    : "Накопление статистики текущего цикла сброса";
+            }
+
+            bool hasActiveInScope = !string.IsNullOrWhiteSpace(cap.ActiveAccountId);
+            bool showScopeToggle = cap.ScopedAccountCount > 1
+                && cap.EstimatedWeeklyPoolUsd.HasValue
+                && !cap.IsCrossAccountContaminated;
+            QuotaCapScopeToggleBorder.Visibility = showScopeToggle ? Visibility.Visible : Visibility.Collapsed;
+            if (showScopeToggle)
+            {
+                QuotaCapScopePoolRadio.Content = $"Пул ({cap.ScopedAccountCount})";
+                QuotaCapScopeActiveRadio.IsEnabled = hasActiveInScope;
+                QuotaCapScopeActiveRadio.ToolTip = hasActiveInScope
+                    ? "Показать остаток только на активном аккаунте"
+                    : "Активный аккаунт относится к другому тарифу";
+
+                bool checkPool = quotaCapShowPool || !hasActiveInScope;
+                QuotaCapScopePoolRadio.IsChecked = checkPool;
+                QuotaCapScopeActiveRadio.IsChecked = !checkPool;
+            }
+
+            bool usePool = showScopeToggle ? (quotaCapShowPool || !hasActiveInScope) : !hasActiveInScope;
+
+            if (cap.IsCrossAccountContaminated)
+            {
+                QuotaCapModelsGrid.Visibility = Visibility.Collapsed;
+                QuotaCapNoticeText.Visibility = Visibility.Visible;
+                QuotaCapNoticeText.Text =
+                    "В текущем цикле снижались квоты сразу нескольких тарифов без привязки сессий к аккаунту — выберите общий тариф или дождитесь новых замеров Cockpit Tools.";
+            }
+            else if (!cap.EstimatedWeeklyPoolUsd.HasValue || cap.Models.Count < 3)
+            {
+                QuotaCapModelsGrid.Visibility = Visibility.Collapsed;
+                QuotaCapNoticeText.Visibility = Visibility.Visible;
+                QuotaCapNoticeText.Text = sinceLabel is not null
+                    ? $"Точка калибровки сброшена ({sinceLabel}). Пока недостаточно новых падений квоты (Week −{cap.WeeklyDropPercent}%, 5h −{cap.FiveHourDropPercent}%) — оценка появится после следующего снижения квоты."
+                    : $"Пока недостаточно падений квоты в текущем цикле (Week −{cap.WeeklyDropPercent}%, 5h −{cap.FiveHourDropPercent}%) для расчёта ёмкости в токенах.";
+            }
+            else
+            {
+                QuotaCapNoticeText.Visibility = Visibility.Collapsed;
+                QuotaCapModelsGrid.Visibility = Visibility.Visible;
+
+                BindQuotaModelTile(
+                    FindQuotaModel(cap, "hydrogen") ?? cap.Models[0],
+                    cap,
+                    usePool,
+                    QuotaCapHydrogenFullText,
+                    QuotaCapHydrogenMainText,
+                    QuotaCapHydrogenMainMetaText,
+                    QuotaCapHydrogenSubText);
+
+                BindQuotaModelTile(
+                    FindQuotaModel(cap, "neon") ?? cap.Models[1],
+                    cap,
+                    usePool,
+                    QuotaCapNeonFullText,
+                    QuotaCapNeonMainText,
+                    QuotaCapNeonMainMetaText,
+                    QuotaCapNeonSubText);
+
+                BindQuotaModelTile(
+                    FindQuotaModel(cap, "carbon") ?? cap.Models[2],
+                    cap,
+                    usePool,
+                    QuotaCapCarbonFullText,
+                    QuotaCapCarbonMainText,
+                    QuotaCapCarbonMainMetaText,
+                    QuotaCapCarbonSubText);
+            }
+
+            QuotaCapacityCardBorder.ToolTip = null;
+            QuotaCapConfidenceBadge.ToolTip = BuildQuotaCapacityTooltip(cap);
+        }
+        finally
+        {
+            suppressQuotaCapEvents = false;
+        }
+    }
+
+    private void BuildQuotaCapTierControls(QuotaCapacitySnapshot cap)
+    {
+        QuotaCapTierPanel.Children.Clear();
+
+        var tiers = cap.AvailableTiers;
+        if (tiers.Count > 1)
+        {
+            var track = new Border
+            {
+                Style = (Style)FindResource("SegmentTrackBorderStyle"),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(2.5),
+            };
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var segStyle = (Style)FindResource("SegmentRadioStyle");
+
+            foreach (var tier in tiers)
+            {
+                var rb = new RadioButton
+                {
+                    GroupName = "QuotaCapTierGroup",
+                    Style = segStyle,
+                    Padding = new Thickness(7, 2, 7, 2),
+                    FontSize = 10.5,
+                    Content = FormatQuotaTierLabel(tier),
+                    Tag = tier,
+                    IsChecked = string.Equals(tier, cap.ResolvedTier, StringComparison.OrdinalIgnoreCase),
+                };
+                rb.Checked += QuotaCapTierRadio_Checked;
+                row.Children.Add(rb);
+            }
+
+            track.Child = row;
+            QuotaCapTierPanel.Children.Add(track);
+            return;
+        }
+
+        if (tiers.Count == 1 && !string.Equals(tiers[0], "unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            QuotaCapTierPanel.Children.Add(new Border
+            {
+                Background = Freeze(Color.FromArgb(0x24, 0x6E, 0x8B, 0xFF)),
+                BorderBrush = Freeze(Color.FromArgb(0x48, 0x6E, 0x8B, 0xFF)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(6, 2, 6, 2),
+                Child = new TextBlock
+                {
+                    Text = FormatQuotaTierLabel(tiers[0]),
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = AccentTextBrush,
+                },
+            });
+        }
+    }
+
+    private static QuotaModelCapacityEstimate? FindQuotaModel(QuotaCapacitySnapshot cap, string key)
+    {
+        foreach (var m in cap.Models)
+        {
+            if (m.ModelId.Contains(key, StringComparison.OrdinalIgnoreCase))
+                return m;
+        }
+        return null;
+    }
+
+    private static void BindQuotaModelTile(
+        QuotaModelCapacityEstimate model,
+        QuotaCapacitySnapshot cap,
+        bool usePool,
+        TextBlock fullText,
+        TextBlock mainText,
+        TextBlock mainMetaText,
+        TextBlock subText)
+    {
+        fullText.Text = $"100% Week {FormatCapacityApproxTokens(model.WeeklyTokens)}";
+
+        if (usePool)
+        {
+            mainText.Text = FormatCapacityApproxTokens(model.PoolRemainingWeeklyTokens);
+            mainMetaText.Text = cap.HasPoolWeeklyRemaining
+                ? $"{cap.ScopedAccountCount} акк. · {Math.Round(cap.PoolWeeklyRemainingFactor * 100.0):0}%"
+                : "нет % пула";
+
+            if (!string.IsNullOrWhiteSpace(cap.ActiveAccountId) && model.ActiveRemainingWeeklyTokens.HasValue)
+            {
+                subText.Text =
+                    $"Активный ({cap.ActiveWeeklyRemainingPercent}%): {FormatCapacityApproxTokens(model.ActiveRemainingWeeklyTokens)} · 5h пул {FormatCapacityApproxTokens(model.PoolRemainingFiveHourTokens)}";
+            }
+            else if (cap.HasPoolFiveHourRemaining && model.PoolRemainingFiveHourTokens.HasValue)
+            {
+                subText.Text =
+                    $"5h пул ({Math.Round(cap.PoolFiveHourRemainingFactor * 100.0):0}%): {FormatCapacityApproxTokens(model.PoolRemainingFiveHourTokens)}";
+            }
+            else
+            {
+                subText.Text = $"100% 5h {FormatCapacityApproxTokens(model.FiveHourTokens)}";
+            }
+        }
+        else
+        {
+            mainText.Text = FormatCapacityApproxTokens(model.ActiveRemainingWeeklyTokens);
+            mainMetaText.Text = cap.ActiveWeeklyRemainingPercent.HasValue
+                ? $"ост. Week {cap.ActiveWeeklyRemainingPercent}%"
+                : "нет данных %";
+
+            if (cap.ScopedAccountCount > 1 && cap.HasPoolWeeklyRemaining)
+            {
+                subText.Text =
+                    $"Пул {cap.ScopedAccountCount} акк. ({Math.Round(cap.PoolWeeklyRemainingFactor * 100.0):0}%): {FormatCapacityApproxTokens(model.PoolRemainingWeeklyTokens)} · 5h {FormatCapacityApproxTokens(model.ActiveRemainingFiveHourTokens)}";
+            }
+            else if (cap.ActiveFiveHourRemainingPercent.HasValue && model.ActiveRemainingFiveHourTokens.HasValue)
+            {
+                subText.Text =
+                    $"5h {FormatCapacityApproxTokens(model.ActiveRemainingFiveHourTokens)} ({cap.ActiveFiveHourRemainingPercent}%)";
+            }
+            else
+            {
+                subText.Text = $"100% 5h {FormatCapacityApproxTokens(model.FiveHourTokens)}";
+            }
+        }
+    }
+
+    private static StackPanel BuildQuotaCapacityTooltip(QuotaCapacitySnapshot cap)
+    {
+        var panel = new StackPanel { MinWidth = 205 };
+
+        var cycleStart = cap.CycleStartMs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(cap.CycleStartMs).ToLocalTime().ToString("dd.MM HH:mm", CultureInfo.InvariantCulture)
+            : "—";
+        var sinceText = cap.CalibrationSinceMs is { } cs && cs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(cs).ToLocalTime().ToString("dd.MM HH:mm", CultureInfo.InvariantCulture)
+            : cycleStart;
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"Калибровка с {sinceText}",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 2),
+        });
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"W −{cap.WeeklyDropPercent}% · 5h −{cap.FiveHourDropPercent}% · {TokenPricing.FormatApproxUsd(cap.GeminiSpendUsd)}",
+            FontSize = 11,
+            Foreground = TextSubtleBrush,
+            Margin = new Thickness(0, 0, 0, 5),
+        });
+
+        if (cap.Accounts.Count > 0)
+        {
+            panel.Children.Add(new Border
+            {
+                Height = 1,
+                Background = Freeze(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF)),
+                Margin = new Thickness(0, 0, 0, 4),
+            });
+
+            var ordered = cap.Accounts.OrderByDescending(a => a.IsActive).ToList();
+            int limit = Math.Min(5, ordered.Count);
+            for (int i = 0; i < limit; i++)
+            {
+                var acc = ordered[i];
+                string wk = acc.WeeklyRemainingPercent.HasValue ? $"{acc.WeeklyRemainingPercent}%" : "—";
+                string h5 = acc.FiveHourRemainingPercent.HasValue ? $"{acc.FiveHourRemainingPercent}%" : "—";
+                string prefix = acc.IsActive ? "● " : "○ ";
+                int atIdx = acc.Email.IndexOf('@');
+                string shortName = atIdx > 0 ? acc.Email[..atIdx] : acc.Email;
+
+                var row = new DockPanel { Margin = new Thickness(0, 1.5, 0, 1.5) };
+                var right = new TextBlock
+                {
+                    Text = $"W {wk} · 5h {h5}",
+                    FontSize = 11,
+                    Foreground = acc.IsActive ? TextPrimaryBrush : TextSubtleBrush,
+                    Margin = new Thickness(12, 0, 0, 0),
+                };
+                right.SetValue(Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
+                DockPanel.SetDock(right, Dock.Right);
+                row.Children.Add(right);
+                row.Children.Add(new TextBlock
+                {
+                    Text = prefix + shortName,
+                    FontSize = 11,
+                    Foreground = acc.IsActive ? AccentTextBrush : TextSubtleBrush,
+                    MaxWidth = 145,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+                panel.Children.Add(row);
+            }
+
+            if (ordered.Count > limit)
+            {
+                panel.Children.Add(new TextBlock
+                {
+                    Text = $"…ещё {ordered.Count - limit}",
+                    FontSize = 10.5,
+                    Foreground = TextDimBrush,
+                    Margin = new Thickness(0, 2, 0, 0),
+                });
+            }
+        }
+
+        return panel;
+    }
+
+    private static string FormatQuotaTierLabel(string tier) => tier.Trim().ToLowerInvariant() switch
+    {
+        "pro" => "PRO",
+        "ultra" => "ULTRA",
+        "free" => "FREE",
+        "all" => "ВСЕ",
+        _ => "ПРОЧ.",
+    };
+
+    private static string FormatCapacityApproxTokens(double? tokens)
+    {
+        if (!tokens.HasValue || !double.IsFinite(tokens.Value) || tokens.Value <= 0)
+            return "—";
+
+        long rounded = (long)Math.Round(tokens.Value);
+        return rounded <= 0 ? "—" : $"≈ {TokenPricing.FormatCompactTokens(rounded)}";
+    }
+
+    private void QuotaCapScopeRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || suppressQuotaCapEvents)
+            return;
+
+        bool nextShowPool = QuotaCapScopePoolRadio.IsChecked == true;
+        if (quotaCapShowPool == nextShowPool)
+            return;
+
+        quotaCapShowPool = nextShowPool;
+        BindQuotaCapacityCard();
+    }
+
+    private void QuotaCapTierRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || suppressQuotaCapEvents || sender is not RadioButton { Tag: string tier })
+            return;
+
+        if (string.Equals(selectedQuotaCapTier, tier, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        selectedQuotaCapTier = tier;
+        TriggerQuotaCapacityRecalculation();
+    }
+
+    private void QuotaCapResetBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || isClosed)
+            return;
+
+        quotaCalibrationSinceMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        NotifyPreferencesChanged();
+        TriggerQuotaCapacityRecalculation();
+    }
+
+    private void QuotaCapClearResetBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!isUiReady || isClosed || !quotaCalibrationSinceMs.HasValue)
+            return;
+
+        quotaCalibrationSinceMs = null;
+        NotifyPreferencesChanged();
+        TriggerQuotaCapacityRecalculation();
+    }
+
+    private void TriggerQuotaCapacityRecalculation()
+    {
+        if (providerReports.TryGetValue(TokenProviderKind.Antigravity, out var agRep)
+            && (quotaCapacityLoader is not null || getCockpitDataDir is not null))
+        {
+            var liveSnap = latestLiveOverlaySnapshot ?? getOverlaySnapshot?.Invoke();
+            _ = RefreshQuotaCapacityAsync(agRep, liveSnap, selectedQuotaCapTier, quotaCalibrationSinceMs);
+        }
+        else
+        {
+            BindQuotaCapacityCard();
+        }
+    }
+
+    #endregion
 
     private static StackPanel BuildKpiCacheTooltip(IReadOnlyList<ProviderUsageRow> orderedProviders)
     {

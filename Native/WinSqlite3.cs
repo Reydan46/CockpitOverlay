@@ -15,6 +15,7 @@ internal static class WinSqlite3
     public const int SQLITE_OK = 0;
     public const int SQLITE_ROW = 100;
     public const int SQLITE_DONE = 101;
+    public const int SQLITE_NULL = 5;
 
     public const int SQLITE_OPEN_READONLY = 0x00000001;
     public const int SQLITE_OPEN_READWRITE = 0x00000002;
@@ -67,7 +68,13 @@ internal static class WinSqlite3
     private static extern int sqlite3_column_bytes(IntPtr stmt, int iCol);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int sqlite3_column_type(IntPtr stmt, int iCol);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int sqlite3_bind_int64(IntPtr stmt, int index, long value);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int sqlite3_bind_null(IntPtr stmt, int index);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int sqlite3_bind_text(IntPtr stmt, int index, byte[] valueUtf8, int nByte, IntPtr destructor);
@@ -227,7 +234,11 @@ internal static class WinSqlite3
             sqlite3_clear_bindings(stmt);
         }
 
+        public bool IsNull(int col) => stmt == IntPtr.Zero || sqlite3_column_type(stmt, col) == SQLITE_NULL;
+
         public long GetInt64(int col) => sqlite3_column_int64(stmt, col);
+
+        public long? GetNullableInt64(int col) => IsNull(col) ? null : sqlite3_column_int64(stmt, col);
 
         public string GetString(int col)
         {
@@ -250,6 +261,8 @@ internal static class WinSqlite3
         }
 
         public void BindInt64(int index1Based, long value) => sqlite3_bind_int64(stmt, index1Based, value);
+
+        public void BindNull(int index1Based) => sqlite3_bind_null(stmt, index1Based);
 
         public void BindText(int index1Based, string value)
         {

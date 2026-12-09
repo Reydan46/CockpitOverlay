@@ -553,6 +553,7 @@ public sealed class DashboardPreferences : IEquatable<DashboardPreferences>
     public int? WindowWidth { get; set; }
     public int? WindowHeight { get; set; }
     public bool WindowMaximized { get; set; }
+    public long? QuotaCalibrationSinceMs { get; set; }
 
     public DashboardPreferences Clone()
     {
@@ -578,6 +579,7 @@ public sealed class DashboardPreferences : IEquatable<DashboardPreferences>
             WindowWidth = WindowWidth,
             WindowHeight = WindowHeight,
             WindowMaximized = WindowMaximized,
+            QuotaCalibrationSinceMs = QuotaCalibrationSinceMs,
         };
         copy.Normalize();
         return copy;
@@ -598,6 +600,7 @@ public sealed class DashboardPreferences : IEquatable<DashboardPreferences>
         WorkspacesSortCol = NormalizeAllowedColumn(WorkspacesSortCol, AllowedWorkspacesSortCols, "Total");
         WindowWidth = WindowWidth is { } w && w > 0 ? Math.Clamp(w, MinWindowWidth, MaxWindowWidth) : null;
         WindowHeight = WindowHeight is { } h && h > 0 ? Math.Clamp(h, MinWindowHeight, MaxWindowHeight) : null;
+        QuotaCalibrationSinceMs = QuotaCalibrationSinceMs is { } ms && ms > 0 ? ms : null;
     }
 
     public static string NormalizePeriod(string? value) => value?.Trim().ToLowerInvariant() switch
@@ -752,7 +755,8 @@ public sealed class DashboardPreferences : IEquatable<DashboardPreferences>
             && WorkspacesSortDesc == other.WorkspacesSortDesc
             && WindowWidth == other.WindowWidth
             && WindowHeight == other.WindowHeight
-            && WindowMaximized == other.WindowMaximized;
+            && WindowMaximized == other.WindowMaximized
+            && QuotaCalibrationSinceMs == other.QuotaCalibrationSinceMs;
     }
 
     public override bool Equals(object? obj) => Equals(obj as DashboardPreferences);
@@ -780,6 +784,7 @@ public sealed class DashboardPreferences : IEquatable<DashboardPreferences>
         hc.Add(WindowWidth);
         hc.Add(WindowHeight);
         hc.Add(WindowMaximized);
+        hc.Add(QuotaCalibrationSinceMs);
         return hc.ToHashCode();
     }
 }

@@ -103,7 +103,11 @@ public partial class App : Application
             () => config.CockpitDataDir,
             () => config.PollIntervalSeconds,
             () => config.SwitchPlatform);
-        monitor.SnapshotChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
+        monitor.SnapshotChanged += snap => Dispatcher.BeginInvoke(() =>
+        {
+            RefreshViews();
+            tokenWindow?.UpdateQuotaSnapshot(snap);
+        });
         monitor.RefreshingChanged += _ => Dispatcher.BeginInvoke(RefreshViews);
         monitor.SwitchingChanged += () => Dispatcher.BeginInvoke(RefreshViews);
 
@@ -538,7 +542,9 @@ public partial class App : Application
             dashboardProviders,
             config.DashboardZoom,
             config.DashboardProvider,
-            config.Dashboard);
+            config.Dashboard,
+            getCockpitDataDir: () => config.CockpitDataDir,
+            getOverlaySnapshot: () => monitor?.Current);
         tokenWindow.ZoomChanged += z =>
         {
             config.DashboardZoom = z;
