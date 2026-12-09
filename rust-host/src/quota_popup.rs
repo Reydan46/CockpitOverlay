@@ -3,13 +3,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, ValidateRect,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
@@ -20,28 +19,29 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindowVisible,
-    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SW_HIDE, SW_SHOWNA, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{DEFAULT_POPUP_OPACITY, POPUP_BLUR_ACRYLIC, POPUP_BLUR_OFF, POPUP_BLUR_SIMPLE};
 use crate::d2d_renderer::{D2dRenderer, DrawCtx, Rgba};
 use crate::ipc::{
     AccountQuotaState, ActiveSessionContext, AnchorRect, ConnectionState, ExternalProviderSnapshot,
-    ExternalProviderStatus, OverlaySnapshot, QuotaWindow, SessionSurfaceKind,
+    ExternalProviderStatus, OverlaySnapshot, ProviderKind, QuotaWindow, SessionSurfaceKind,
 };
 use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 
 const CLASS_NAME: &str = "CockpitOverlayQuotaPopup";
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-const ANIM_TIMER_ID: usize = 1;
-const ANIM_DURATION_SECS: f32 = 0.22;
-
-const CARD_WIDTH_DIP: f32 = 296.0;
+const CARD_WIDTH_DIP: f32 = 316.0;
 const OTHER_LIST_MAX_H_DIP: f32 = 240.0;
+const PROVIDER_ICON_SIZE_DIP: f32 = 15.0;
+const PROVIDER_ICON_GAP_DIP: f32 = 7.0;
+const PROVIDER_TITLE_FONT_DIP: f32 = 13.0;
+const PROVIDER_HEADER_HEIGHT_DIP: f32 = 20.0;
 
 const ACRYLIC_TINT_COLOR: Rgba = Rgba::rgba(0x01, 0x14, 0x17, 0x1E);
 const FALLBACK_BG_COLOR: Rgba = Rgba::rgb(0x14, 0x17, 0x1E);
@@ -63,11 +63,6 @@ const SUBTLE_COLOR: Rgba = Rgba::rgba(0x73, 0xFF, 0xFF, 0xFF);
 const HEADER_LABEL_COLOR: Rgba = Rgba::rgba(0xBF, 0xFF, 0xFF, 0xFF);
 const ACCENT_COLOR: Rgba = Rgba::rgb(0x6E, 0x8B, 0xFF);
 const ACCENT_SOFT_COLOR: Rgba = Rgba::rgba(0x33, 0x6E, 0x8B, 0xFF);
-const SWITCH_TEXT_COLOR: Rgba = Rgba::rgb(0xC2, 0xD0, 0xFF);
-const SWITCH_BG_IDLE: Rgba = Rgba::rgba(0x26, 0x6E, 0x8B, 0xFF);
-const SWITCH_BG_HOVER: Rgba = Rgba::rgba(0x55, 0x6E, 0x8B, 0xFF);
-const SWITCH_BORDER_IDLE: Rgba = Rgba::rgba(0x22, 0x6E, 0x8B, 0xFF);
-const SWITCH_BORDER_HOVER: Rgba = Rgba::rgba(0x90, 0x6E, 0x8B, 0xFF);
 
 const GOOD_COLOR: Rgba = Rgba::rgb(0x4A, 0xDE, 0x80);
 const SKY_COLOR: Rgba = Rgba::rgb(0x38, 0xBD, 0xF8);
@@ -113,6 +108,7 @@ extern "system" {
         cb_attribute: u32,
     ) -> i32;
     fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
+    fn DwmFlush() -> i32;
 }
 
 type SetWindowCompositionAttributeFn =
@@ -165,6 +161,14 @@ fn apply_popup_backdrop(hwnd: HWND, blur_mode: &str, opacity_pct: i32) -> bool {
             std::mem::size_of::<i32>() as u32,
         );
 
+        let disable_transitions: i32 = 1;
+        DwmSetWindowAttribute(
+            hwnd,
+            3, // DWMWA_TRANSITIONS_FORCEDISABLED
+            (&disable_transitions as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
         let Some(set_wca) = resolve_set_window_composition_attribute() else {
             return false;
         };
@@ -197,7 +201,6 @@ fn apply_popup_backdrop(hwnd: HWND, blur_mode: &str, opacity_pct: i32) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupEvent {
     Refresh,
-    SwitchAccount(String),
     HoverChanged(bool),
 }
 
@@ -205,7 +208,6 @@ pub enum PopupEvent {
 enum HitAction {
     Refresh,
     ToggleOthers,
-    SwitchAccount(String),
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +235,7 @@ pub fn drain_popup_events() -> Vec<PopupEvent> {
     PENDING_POPUP_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
+#[derive(Debug, Clone, PartialEq)]
 struct QuotaRowData {
     label: String,
     percentage: Option<i32>,
@@ -242,13 +245,10 @@ struct QuotaRowData {
     countdown: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 struct OtherAccountRowData {
-    id: String,
     email_short: String,
     badge: Option<(String, Rgba)>,
-    show_switch: bool,
-    can_switch: bool,
-    switch_text: String,
     five_hour: QuotaRowData,
     weekly: QuotaRowData,
     health_dot: Rgba,
@@ -257,6 +257,7 @@ struct OtherAccountRowData {
 struct PopupInner {
     renderer: Rc<RefCell<D2dRenderer>>,
     hwnd: isize,
+    standby_hwnd: isize,
     acrylic_enabled: bool,
     blur_mode: String,
     opacity_pct: i32,
@@ -266,18 +267,16 @@ struct PopupInner {
     hitboxes: Vec<Hitbox>,
     scroll_offset: f32,
     max_scroll: f32,
+    last_x: i32,
+    last_y: i32,
     last_w: i32,
     last_h: i32,
     others_expanded: bool,
-    others_anim_progress: f32,
-    others_anim_start: Option<Instant>,
-    others_anim_from: f32,
-    others_anim_to: f32,
     last_anchor: Option<AnchorRect>,
+    antigravity_enabled: bool,
     snapshot: OverlaySnapshot,
     external_providers: Vec<ExternalProviderSnapshot>,
     is_refreshing: bool,
-    switching_account_id: Option<String>,
     last_error: Option<String>,
     color_levels: bool,
     session_context: Option<ActiveSessionContext>,
@@ -294,6 +293,7 @@ impl QuotaPopup {
         let inner = Rc::new(RefCell::new(PopupInner {
             renderer,
             hwnd: 0,
+            standby_hwnd: 0,
             acrylic_enabled: false,
             blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
             opacity_pct: DEFAULT_POPUP_OPACITY,
@@ -303,14 +303,13 @@ impl QuotaPopup {
             hitboxes: Vec::new(),
             scroll_offset: 0.0,
             max_scroll: 0.0,
+            last_x: i32::MIN,
+            last_y: i32::MIN,
             last_w: 0,
             last_h: 0,
             others_expanded: false,
-            others_anim_progress: 0.0,
-            others_anim_start: None,
-            others_anim_from: 0.0,
-            others_anim_to: 0.0,
             last_anchor: None,
+            antigravity_enabled: true,
             snapshot: OverlaySnapshot {
                 state: ConnectionState::Disconnected,
                 server_version: None,
@@ -321,7 +320,6 @@ impl QuotaPopup {
             },
             external_providers: Vec::new(),
             is_refreshing: false,
-            switching_account_id: None,
             last_error: None,
             color_levels: true,
             session_context: None,
@@ -336,22 +334,31 @@ impl QuotaPopup {
             crate::config::MIN_POPUP_OPACITY,
             crate::config::MAX_POPUP_OPACITY,
         );
-        let (hwnd, changed, is_vis) = {
+        let (hwnd, standby_hwnd, changed, is_vis) = {
             let mut inner = self.inner.borrow_mut();
             let diff = inner.blur_mode != norm_mode || inner.opacity_pct != norm_opacity;
             inner.blur_mode = norm_mode;
             inner.opacity_pct = norm_opacity;
-            (inner.hwnd, diff, inner.visible)
+            (inner.hwnd, inner.standby_hwnd, diff, inner.visible)
         };
-        if changed && hwnd != 0 {
-            let ok = apply_popup_backdrop(
-                hwnd as _,
-                &self.inner.borrow().blur_mode,
-                self.inner.borrow().opacity_pct,
-            );
+        if changed && (hwnd != 0 || standby_hwnd != 0) {
+            let (mode, opacity) = {
+                let inner = self.inner.borrow();
+                (inner.blur_mode.clone(), inner.opacity_pct)
+            };
+            let mut ok = false;
+            if hwnd != 0 {
+                ok = apply_popup_backdrop(hwnd as _, &mode, opacity);
+            }
+            if standby_hwnd != 0 {
+                let standby_ok = apply_popup_backdrop(standby_hwnd as _, &mode, opacity);
+                if hwnd == 0 {
+                    ok = standby_ok;
+                }
+            }
             self.inner.borrow_mut().acrylic_enabled = ok;
             if is_vis {
-                self.inner.borrow_mut().render(true);
+                self.inner.borrow_mut().render();
             }
         }
     }
@@ -380,46 +387,39 @@ impl QuotaPopup {
     pub fn show(
         &self,
         anchor: AnchorRect,
+        antigravity_enabled: bool,
         snapshot: OverlaySnapshot,
         external_providers: Vec<ExternalProviderSnapshot>,
         is_refreshing: bool,
-        switching_account_id: Option<String>,
         last_error: Option<String>,
         color_levels: bool,
         session_context: Option<ActiveSessionContext>,
         show_context_bar: bool,
     ) {
         ensure_window_created(&self.inner);
-        let hwnd = {
-            let mut inner = self.inner.borrow_mut();
-            inner.last_anchor = Some(anchor);
-            inner.snapshot = snapshot;
-            inner.external_providers = external_providers;
-            inner.is_refreshing = is_refreshing;
-            inner.switching_account_id = switching_account_id;
-            inner.last_error = last_error;
-            inner.color_levels = color_levels;
-            inner.session_context = session_context;
-            inner.show_context_bar = show_context_bar;
-            inner.visible = true;
-            inner.render(false);
-            inner.hwnd
-        };
-        if hwnd != 0 {
-            unsafe {
-                ShowWindow(hwnd as _, SW_SHOWNA);
-            }
-            self.inner.borrow_mut().render(true);
-        }
+        let mut inner = self.inner.borrow_mut();
+        let was_visible =
+            inner.visible && inner.hwnd != 0 && unsafe { IsWindowVisible(inner.hwnd as _) } != 0;
+        inner.last_anchor = Some(anchor);
+        inner.antigravity_enabled = antigravity_enabled;
+        inner.snapshot = snapshot;
+        inner.external_providers = external_providers;
+        inner.is_refreshing = is_refreshing;
+        inner.last_error = last_error;
+        inner.color_levels = color_levels;
+        inner.session_context = session_context;
+        inner.show_context_bar = show_context_bar;
+        inner.visible = true;
+        inner.render_with_visibility(was_visible);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn update_if_visible(
         &self,
+        antigravity_enabled: bool,
         snapshot: OverlaySnapshot,
         external_providers: Vec<ExternalProviderSnapshot>,
         is_refreshing: bool,
-        switching_account_id: Option<String>,
         last_error: Option<String>,
         color_levels: bool,
         session_context: Option<ActiveSessionContext>,
@@ -429,38 +429,43 @@ impl QuotaPopup {
             return;
         }
         let mut inner = self.inner.borrow_mut();
+        inner.antigravity_enabled = antigravity_enabled;
         inner.snapshot = snapshot;
         inner.external_providers = external_providers;
         inner.is_refreshing = is_refreshing;
-        inner.switching_account_id = switching_account_id;
         inner.last_error = last_error;
         inner.color_levels = color_levels;
         inner.session_context = session_context;
         inner.show_context_bar = show_context_bar;
-        if inner.snapshot.other_accounts.is_empty() && inner.others_expanded {
+        if (!antigravity_enabled || inner.snapshot.other_accounts.is_empty())
+            && inner.others_expanded
+        {
             inner.others_expanded = false;
-            inner.others_anim_progress = 0.0;
-            inner.others_anim_start = None;
+            inner.scroll_offset = 0.0;
         }
-        inner.render(true);
+        inner.render();
     }
 
     pub fn hide(&self) {
-        let hwnd = {
+        let (hwnd, standby_hwnd) = {
             let mut inner = self.inner.borrow_mut();
             inner.visible = false;
             inner.hovering_window = false;
             inner.hovered_action = None;
             inner.others_expanded = false;
-            inner.others_anim_progress = 0.0;
-            inner.others_anim_start = None;
             inner.scroll_offset = 0.0;
-            inner.hwnd
+            inner.last_x = i32::MIN;
+            inner.last_y = i32::MIN;
+            inner.last_w = 0;
+            inner.last_h = 0;
+            (inner.hwnd, inner.standby_hwnd)
         };
-        if hwnd != 0 {
-            unsafe {
-                KillTimer(hwnd as _, ANIM_TIMER_ID);
-                ShowWindow(hwnd as _, SW_HIDE);
+        for h in [hwnd, standby_hwnd] {
+            if h != 0 {
+                set_window_cloaked(h, false);
+                unsafe {
+                    ShowWindow(h as _, SW_HIDE);
+                }
             }
         }
     }
@@ -468,26 +473,26 @@ impl QuotaPopup {
 
 impl Drop for QuotaPopup {
     fn drop(&mut self) {
-        let hwnd = {
+        let (hwnd, standby_hwnd) = {
             let mut inner = self.inner.borrow_mut();
-            let h = inner.hwnd;
+            let h1 = inner.hwnd;
+            let h2 = inner.standby_hwnd;
             inner.hwnd = 0;
-            h
+            inner.standby_hwnd = 0;
+            (h1, h2)
         };
-        if hwnd != 0 {
-            POPUP_INSTANCES.with(|m| m.borrow_mut().remove(&hwnd));
-            unsafe {
-                KillTimer(hwnd as _, ANIM_TIMER_ID);
-                DestroyWindow(hwnd as _);
+        for h in [hwnd, standby_hwnd] {
+            if h != 0 {
+                POPUP_INSTANCES.with(|m| m.borrow_mut().remove(&h));
+                unsafe {
+                    DestroyWindow(h as _);
+                }
             }
         }
     }
 }
 
-fn ensure_window_created(inner_rc: &Rc<RefCell<PopupInner>>) {
-    if inner_rc.borrow().hwnd != 0 {
-        return;
-    }
+fn create_popup_hwnd(mode: &str, opacity: i32) -> (isize, bool) {
     let cls = to_wide(CLASS_NAME);
     let title = to_wide("CockpitOverlayPopup");
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -507,19 +512,79 @@ fn ensure_window_created(inner_rc: &Rc<RefCell<PopupInner>>) {
             std::ptr::null(),
         )
     } as isize;
-
     if hwnd != 0 {
-        let (mode, opacity) = {
-            let inner = inner_rc.borrow();
-            (inner.blur_mode.clone(), inner.opacity_pct)
-        };
-        let acrylic = apply_popup_backdrop(hwnd as _, &mode, opacity);
-        {
-            let mut inner = inner_rc.borrow_mut();
-            inner.hwnd = hwnd;
-            inner.acrylic_enabled = acrylic;
+        let acrylic = apply_popup_backdrop(hwnd as _, mode, opacity);
+        (hwnd, acrylic)
+    } else {
+        (0, false)
+    }
+}
+
+fn set_window_cloaked(hwnd: isize, cloaked: bool) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let val: i32 = if cloaked { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as _,
+            13, // DWMWA_CLOAK
+            (&val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) == 0
+    }
+}
+
+fn ensure_window_created(inner_rc: &Rc<RefCell<PopupInner>>) {
+    let (need_primary, need_standby, mode, opacity) = {
+        let inner = inner_rc.borrow();
+        (
+            inner.hwnd == 0,
+            inner.standby_hwnd == 0,
+            inner.blur_mode.clone(),
+            inner.opacity_pct,
+        )
+    };
+    if !need_primary && !need_standby {
+        return;
+    }
+
+    let primary = if need_primary {
+        Some(create_popup_hwnd(&mode, opacity))
+    } else {
+        None
+    };
+    let standby = if need_standby {
+        Some(create_popup_hwnd(&mode, opacity))
+    } else {
+        None
+    };
+
+    let mut newly_created = Vec::with_capacity(2);
+    {
+        let mut inner = inner_rc.borrow_mut();
+        if let Some((h, acrylic)) = primary {
+            if h != 0 {
+                inner.hwnd = h;
+                inner.acrylic_enabled = acrylic;
+                newly_created.push(h);
+            }
         }
-        POPUP_INSTANCES.with(|m| m.borrow_mut().insert(hwnd, Rc::clone(inner_rc)));
+        if let Some((h, _)) = standby {
+            if h != 0 {
+                inner.standby_hwnd = h;
+                newly_created.push(h);
+            }
+        }
+    }
+
+    if !newly_created.is_empty() {
+        POPUP_INSTANCES.with(|m| {
+            let mut map = m.borrow_mut();
+            for h in newly_created {
+                map.insert(h, Rc::clone(inner_rc));
+            }
+        });
     }
 }
 
@@ -544,15 +609,17 @@ impl PopupInner {
             return;
         }
         self.others_expanded = !self.others_expanded;
-        self.others_anim_from = self.others_anim_progress;
-        self.others_anim_to = if self.others_expanded { 1.0 } else { 0.0 };
-        self.others_anim_start = Some(Instant::now());
-        unsafe {
-            SetTimer(self.hwnd as _, ANIM_TIMER_ID, 16, None);
+        self.hovered_action = None;
+        if !self.others_expanded {
+            self.scroll_offset = 0.0;
         }
     }
 
-    fn render(&mut self, paint_now: bool) {
+    fn render(&mut self) {
+        self.render_with_visibility(true);
+    }
+
+    fn render_with_visibility(&mut self, was_visible: bool) {
         if self.hwnd == 0 {
             return;
         }
@@ -562,59 +629,29 @@ impl PopupInner {
         let inner_pad_x = 12.0 * s;
         let inner_pad_y = 10.0 * s;
         let content_w = card_w - inner_pad_x * 2.0;
-        let now_ms = now_utc_ms();
 
         // Measure layout height first
-        let empty_box_h = if self.snapshot.state != ConnectionState::Connected
-            || self.snapshot.active_account.is_none()
-        {
-            let (title, body) = if self.snapshot.state == ConnectionState::Connected {
-                (
-                    "No Antigravity accounts".to_string(),
-                    "Add an account in Cockpit Tools to see quotas here.".to_string(),
-                )
+        let empty_box_h =
+            if let Some((title, body)) = compute_empty_notice(self.antigravity_enabled, &self.external_providers)
+            {
+                let text_w = (content_w - 20.0 * s).max(40.0);
+                let mut r = self.renderer.borrow_mut();
+                let (_, th) = r.measure_text(None, true, 12.0 * s, &title, Some(text_w));
+                let (_, bh) = r.measure_text(None, false, 11.0 * s, &body, Some(text_w));
+                (16.0 * s + th + 3.0 * s + bh).ceil()
             } else {
-                (
-                    self.snapshot
-                        .status_message
-                        .clone()
-                        .unwrap_or_else(|| "Cockpit Tools is not running".to_string()),
-                    "Start Cockpit Tools and ensure its local WebSocket server is enabled."
-                        .to_string(),
-                )
+                0.0
             };
-            let text_w = (content_w - 20.0 * s).max(40.0);
-            let mut r = self.renderer.borrow_mut();
-            let (_, th) = r.measure_text(None, true, 12.0 * s, &title, Some(text_w));
-            let (_, bh) = r.measure_text(None, false, 11.0 * s, &body, Some(text_w));
-            (16.0 * s + th + 3.0 * s + bh).ceil()
-        } else {
-            0.0
-        };
 
-        let active_rows = self
-            .snapshot
-            .active_account
-            .as_ref()
-            .map(|a| build_rows(a, now_ms, self.color_levels))
-            .unwrap_or_default();
-        let active_note = self
-            .snapshot
-            .active_account
-            .as_ref()
-            .and_then(format_account_note);
+        let show_antigravity_active = self.antigravity_enabled
+            && self.snapshot.state == ConnectionState::Connected
+            && self.snapshot.active_account.is_some();
 
-        let active_section_h = if self.snapshot.state == ConnectionState::Connected
-            && self.snapshot.active_account.is_some()
-        {
-            let note_h = if active_note.is_some() { 16.0 * s } else { 0.0 };
-            let rows_h = active_rows.len() as f32 * (20.0 * s);
-            (18.0 * s + note_h + 4.0 * s + rows_h).ceil()
-        } else {
-            0.0
-        };
+        let ag_section_h =
+            measure_antigravity_section_height(self.antigravity_enabled, &self.snapshot, s);
 
-        let show_ctx = self.show_context_bar
+        let show_ctx = self.antigravity_enabled
+            && self.show_context_bar
             && self
                 .session_context
                 .as_ref()
@@ -622,76 +659,55 @@ impl PopupInner {
                 .unwrap_or(false);
         let ctx_section_h = if show_ctx { (44.0 * s).ceil() } else { 0.0 };
 
-        let other_rows: Vec<OtherAccountRowData> = if self.snapshot.state
-            == ConnectionState::Connected
-            && self.snapshot.active_account.is_some()
-        {
-            self.snapshot
-                .other_accounts
-                .iter()
-                .map(|acc| {
-                    build_other_row(
-                        acc,
-                        now_ms,
-                        self.switching_account_id.as_deref(),
-                        self.color_levels,
-                    )
-                })
-                .collect()
+        let other_rows_count = if show_antigravity_active {
+            self.snapshot.other_accounts.len()
         } else {
-            Vec::new()
+            0
         };
-
-        let row_h = 42.0 * s;
-        let row_gap = 2.0 * s;
-        let total_others_h: f32 = if other_rows.is_empty() {
+        let (total_others_h, viewport_h, others_section_h) =
+            compute_others_viewport_and_section_height(other_rows_count, self.others_expanded, s);
+        self.max_scroll = if self.others_expanded {
+            (total_others_h - viewport_h).max(0.0)
+        } else {
             0.0
-        } else {
-            other_rows.len() as f32 * (row_h + row_gap)
         };
-        let max_list_h = OTHER_LIST_MAX_H_DIP * s;
-        let full_viewport_h = total_others_h.min(max_list_h);
-        self.max_scroll = (total_others_h - full_viewport_h).max(0.0);
         self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
 
-        let anim_t = self.others_anim_progress.clamp(0.0, 1.0);
-        let animated_list_h = (full_viewport_h * anim_t).round();
-
-        let others_section_h = if other_rows.is_empty() {
-            0.0
-        } else {
-            let list_pad = if animated_list_h > 0.5 { 4.0 * s } else { 0.0 };
-            (24.0 * s + list_pad + animated_list_h).ceil()
-        };
-
-        let status_banner = if let Some(ref err) = self.last_error {
-            Some((err.clone(), BAD_COLOR))
-        } else if self.switching_account_id.is_some() {
-            Some(("Switching account…".to_string(), MUTED_COLOR))
-        } else {
-            None
-        };
+        let status_banner = self
+            .last_error
+            .as_ref()
+            .map(|err| (err.clone(), BAD_COLOR));
         let status_h = if status_banner.is_some() { 18.0 * s } else { 0.0 };
 
-        let header_h = 28.0 * s;
+        let header_h = 26.0 * s;
         let mut total_content_h = header_h;
         if empty_box_h > 0.0 {
             total_content_h += 8.0 * s + empty_box_h;
         }
-        if active_section_h > 0.0 {
-            total_content_h += 9.0 * s + active_section_h;
+        if ag_section_h > 0.0 {
+            total_content_h += 9.0 * s + ag_section_h;
         }
         if ctx_section_h > 0.0 {
-            total_content_h += 9.0 * s + 8.0 * s + ctx_section_h;
+            total_content_h += 8.0 * s + ctx_section_h;
         }
         if others_section_h > 0.0 {
-            total_content_h += 9.0 * s + 7.0 * s + others_section_h;
+            total_content_h += 6.0 * s + others_section_h;
         }
+        let has_preceding_body =
+            empty_box_h > 0.0 || ag_section_h > 0.0 || ctx_section_h > 0.0 || others_section_h > 0.0;
         let ext_sections_h: f32 = self
             .external_providers
             .iter()
             .filter(|ext| ext.is_visible())
-            .map(|ext| 9.0 * s + 8.0 * s + measure_external_section_height(ext, s))
+            .enumerate()
+            .map(|(vis_idx, ext)| {
+                let div_h = if vis_idx == 0 && !has_preceding_body {
+                    9.0 * s
+                } else {
+                    9.0 * s + 8.0 * s
+                };
+                div_h + measure_external_section_height(ext, s)
+            })
             .sum();
         total_content_h += ext_sections_h;
         if status_h > 0.0 {
@@ -704,36 +720,40 @@ impl PopupInner {
 
         let (win_x, win_y) =
             compute_window_position(self.last_anchor.as_ref(), s as f64, win_w, win_h);
+        let geometry_changed =
+            win_x != self.last_x || win_y != self.last_y || win_w != self.last_w || win_h != self.last_h;
+        self.last_x = win_x;
+        self.last_y = win_y;
         self.last_w = win_w;
         self.last_h = win_h;
 
-        unsafe {
-            SetWindowPos(
-                self.hwnd as _,
-                HWND_TOPMOST,
-                win_x,
-                win_y,
-                win_w,
-                win_h,
-                SWP_NOACTIVATE,
-            );
-        }
-
-        if paint_now {
-            let hdc = unsafe { GetDC(self.hwnd as _) };
-            if !hdc.is_null() {
-                self.paint_to_hdc(hdc);
-                unsafe {
-                    ReleaseDC(self.hwnd as _, hdc);
-                    ValidateRect(self.hwnd as _, std::ptr::null());
-                }
-            }
-        }
+        let strategy = choose_present_strategy(was_visible, geometry_changed, self.standby_hwnd != 0);
+        self.paint_internal(None, strategy, geometry_changed, (win_x, win_y, win_w, win_h));
     }
 
     fn paint_to_hdc(&mut self, target_hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
-        if self.hwnd == 0 || self.last_w <= 0 || self.last_h <= 0 || target_hdc.is_null() {
+        self.paint_internal(
+            Some(target_hdc),
+            PresentStrategy::InPlace,
+            false,
+            (self.last_x, self.last_y, self.last_w, self.last_h),
+        );
+    }
+
+    fn paint_internal(
+        &mut self,
+        target_hdc: Option<windows_sys::Win32::Graphics::Gdi::HDC>,
+        strategy: PresentStrategy,
+        geometry_changed: bool,
+        target_rect: (i32, i32, i32, i32),
+    ) {
+        if self.hwnd == 0 || self.last_w <= 0 || self.last_h <= 0 {
             return;
+        }
+        if let Some(hdc) = target_hdc {
+            if hdc.is_null() {
+                return;
+            }
         }
 
         let s = self.scale() as f32;
@@ -744,68 +764,56 @@ impl PopupInner {
         let content_w = card_w - inner_pad_x * 2.0;
         let now_ms = now_utc_ms();
 
-        let (empty_title, empty_body, empty_box_h) = if self.snapshot.state
-            != ConnectionState::Connected
-            || self.snapshot.active_account.is_none()
-        {
-            let (title, body) = if self.snapshot.state == ConnectionState::Connected {
-                (
-                    "No Antigravity accounts".to_string(),
-                    "Add an account in Cockpit Tools to see quotas here.".to_string(),
-                )
+        let (empty_title, empty_body, empty_box_h) =
+            if let Some((title, body)) = compute_empty_notice(self.antigravity_enabled, &self.external_providers)
+            {
+                let text_w = (content_w - 20.0 * s).max(40.0);
+                let mut r = self.renderer.borrow_mut();
+                let (_, th) = r.measure_text(None, true, 12.0 * s, &title, Some(text_w));
+                let (_, bh) = r.measure_text(None, false, 11.0 * s, &body, Some(text_w));
+                (Some(title), Some(body), (16.0 * s + th + 3.0 * s + bh).ceil())
             } else {
-                (
-                    self.snapshot
-                        .status_message
-                        .clone()
-                        .unwrap_or_else(|| "Cockpit Tools is not running".to_string()),
-                    "Start Cockpit Tools and ensure its local WebSocket server is enabled."
-                        .to_string(),
-                )
+                (None, None, 0.0)
             };
-            let text_w = (content_w - 20.0 * s).max(40.0);
-            let mut r = self.renderer.borrow_mut();
-            let (_, th) = r.measure_text(None, true, 12.0 * s, &title, Some(text_w));
-            let (_, bh) = r.measure_text(None, false, 11.0 * s, &body, Some(text_w));
-            (Some(title), Some(body), (16.0 * s + th + 3.0 * s + bh).ceil())
+
+        let ag_section_h =
+            measure_antigravity_section_height(self.antigravity_enabled, &self.snapshot, s);
+
+        let show_antigravity_active = self.antigravity_enabled
+            && self.snapshot.state == ConnectionState::Connected
+            && self.snapshot.active_account.is_some();
+
+        let active_rows = if show_antigravity_active {
+            self.snapshot
+                .active_account
+                .as_ref()
+                .map(|a| build_rows(a, now_ms, self.color_levels))
+                .unwrap_or_default()
         } else {
-            (None, None, 0.0)
+            Vec::new()
+        };
+        let active_note = if show_antigravity_active {
+            self.snapshot
+                .active_account
+                .as_ref()
+                .and_then(format_account_note)
+        } else {
+            None
         };
 
-        let active_rows = self
-            .snapshot
-            .active_account
-            .as_ref()
-            .map(|a| build_rows(a, now_ms, self.color_levels))
-            .unwrap_or_default();
-        let active_note = self
-            .snapshot
-            .active_account
-            .as_ref()
-            .and_then(format_account_note);
-
-        let show_ctx = self.show_context_bar
+        let show_ctx = self.antigravity_enabled
+            && self.show_context_bar
             && self
                 .session_context
                 .as_ref()
                 .map(|c| c.context_tokens > 0)
                 .unwrap_or(false);
 
-        let other_rows: Vec<OtherAccountRowData> = if self.snapshot.state
-            == ConnectionState::Connected
-            && self.snapshot.active_account.is_some()
-        {
+        let other_rows: Vec<OtherAccountRowData> = if show_antigravity_active {
             self.snapshot
                 .other_accounts
                 .iter()
-                .map(|acc| {
-                    build_other_row(
-                        acc,
-                        now_ms,
-                        self.switching_account_id.as_deref(),
-                        self.color_levels,
-                    )
-                })
+                .map(|acc| build_other_row(acc, now_ms, self.color_levels))
                 .collect()
         } else {
             Vec::new()
@@ -813,30 +821,20 @@ impl PopupInner {
 
         let row_h = 42.0 * s;
         let row_gap = 2.0 * s;
-        let total_others_h: f32 = if other_rows.is_empty() {
-            0.0
-        } else {
-            other_rows.len() as f32 * (row_h + row_gap)
-        };
-        let max_list_h = OTHER_LIST_MAX_H_DIP * s;
-        let full_viewport_h = total_others_h.min(max_list_h);
-        let has_scroll = total_others_h > max_list_h;
-        let anim_t = self.others_anim_progress.clamp(0.0, 1.0);
-        let animated_list_h = (full_viewport_h * anim_t).round();
+        let (total_others_h, viewport_h, others_section_h) =
+            compute_others_viewport_and_section_height(other_rows.len(), self.others_expanded, s);
+        let has_scroll = total_others_h > viewport_h + 0.5;
 
-        let status_banner = if let Some(ref err) = self.last_error {
-            Some((err.clone(), BAD_COLOR))
-        } else if self.switching_account_id.is_some() {
-            Some(("Switching account…".to_string(), MUTED_COLOR))
-        } else {
-            None
-        };
+        let status_banner = self
+            .last_error
+            .as_ref()
+            .map(|err| (err.clone(), BAD_COLOR));
 
         let mut new_hitboxes: Vec<Hitbox> = Vec::new();
+        let antigravity_enabled = self.antigravity_enabled;
         let snapshot = self.snapshot.clone();
         let external_providers = self.external_providers.clone();
         let is_refreshing = self.is_refreshing;
-        let switching_id = self.switching_account_id.clone();
         let color_levels = self.color_levels;
         let session_ctx = self.session_context.clone();
         let hovered_action = self.hovered_action.clone();
@@ -846,11 +844,7 @@ impl PopupInner {
         let opacity_pct = self.opacity_pct;
         let others_expanded = self.others_expanded;
 
-        let res = self.renderer.borrow_mut().render_into_hdc(
-            target_hdc,
-            self.last_w,
-            self.last_h,
-            |ctx| {
+        let draw_frame = |ctx: &mut DrawCtx<'_>| -> Result<(), String> {
                 // Background tint (DWM clips to rounded corners on Win11)
                 let alpha = ((opacity_pct.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8;
                 let bg = if acrylic_enabled && blur_mode == POPUP_BLUR_ACRYLIC {
@@ -879,44 +873,28 @@ impl PopupInner {
                 let x0 = inner_pad_x;
                 let mut y = inner_pad_y;
 
-                // --- Slim Header (Status Dot + Antigravity + Refresh button only) ---
-                let header_h = 24.0 * s;
-                let dot_color = match snapshot.state {
-                    ConnectionState::Connected => GOOD_COLOR,
-                    ConnectionState::Connecting => WARN_COLOR,
-                    ConnectionState::Disconnected => MUTED_COLOR,
-                    _ => BAD_COLOR,
-                };
-                // Subtle dot glow + solid core
-                ctx.fill_ellipse(
-                    x0 + 4.0 * s,
-                    y + header_h / 2.0,
-                    6.0 * s,
-                    6.0 * s,
-                    Rgba::rgba(0x45, dot_color.r, dot_color.g, dot_color.b),
-                );
-                ctx.fill_ellipse(x0 + 4.0 * s, y + header_h / 2.0, 3.8 * s, 3.8 * s, dot_color);
-
-                let (_, title_h) = ctx.measure(None, true, 13.0 * s, "Antigravity", None);
+                // --- Slim Header (Quotas + Refresh button) ---
+                let header_h = 22.0 * s;
+                let (_, title_h) = ctx.measure(None, true, 12.0 * s, "Quotas", None);
                 ctx.draw_text(
                     None,
                     true,
-                    13.0 * s,
-                    "Antigravity",
-                    x0 + 15.0 * s,
+                    12.0 * s,
+                    "Quotas",
+                    x0,
                     y + (header_h - title_h) / 2.0,
-                    TEXT_COLOR,
+                    HEADER_LABEL_COLOR,
                     None,
                 );
 
-                let refresh_btn_sz = 24.0 * s;
+                let refresh_btn_sz = 22.0 * s;
                 let refresh_btn_x = x0 + content_w - refresh_btn_sz;
                 let has_visible_ext = external_providers.iter().any(|p| p.is_visible());
                 let any_ext_refreshing = external_providers.iter().any(|p| p.is_refreshing);
-                let refresh_enabled = (snapshot.state == ConnectionState::Connected || has_visible_ext)
-                    && !is_refreshing
-                    && !any_ext_refreshing
-                    && switching_id.is_none();
+                let refresh_enabled = ((antigravity_enabled && snapshot.state == ConnectionState::Connected)
+                    || has_visible_ext)
+                    && !(antigravity_enabled && is_refreshing)
+                    && !any_ext_refreshing;
                 let refresh_hovered =
                     refresh_enabled && hovered_action == Some(HitAction::Refresh);
 
@@ -963,6 +941,7 @@ impl PopupInner {
                 ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
 
                 // --- Offline / Empty Notice ---
+                let has_empty_notice = empty_title.is_some() && empty_body.is_some();
                 if let (Some(et), Some(eb)) = (empty_title, empty_body) {
                     y += 8.0 * s;
                     ctx.fill_rounded_rect(x0, y, content_w, empty_box_h, 7.0 * s, EMPTY_CARD_BG);
@@ -992,90 +971,101 @@ impl PopupInner {
                     y += empty_box_h;
                 }
 
-                // --- Active Account (Flat layout, no nested box) ---
-                if snapshot.state == ConnectionState::Connected {
-                    if let Some(ref active) = snapshot.active_account {
-                        y += 9.0 * s;
+                // --- Antigravity Provider Section (unified layout) ---
+                if antigravity_enabled {
+                    y += 9.0 * s;
+                    let sec_start_y = y;
 
-                        let badge = active
-                            .subscription_tier
-                            .as_deref()
-                            .and_then(format_tier_badge);
-                        let badge_w = 54.0 * s;
-                        let badge_h = 17.0 * s;
-                        let mut email_max_w = content_w;
-                        if let Some((ref label, dot_col)) = badge {
-                            let bx = x0 + content_w - badge_w;
-                            draw_style2_badge(ctx, bx, y + 0.5 * s, badge_w, badge_h, label, dot_col, s);
-                            email_max_w = (bx - 8.0 * s - x0).max(40.0);
-                        }
-
-                        let (local, domain) = split_email_for_display(&active.email);
-                        let (dom_w, _) = if domain.is_empty() {
-                            (0.0, 0.0)
-                        } else {
-                            ctx.measure(None, false, 11.0 * s, &domain, None)
-                        };
-                        let local_max_w = if domain.is_empty() {
-                            email_max_w
-                        } else {
-                            (email_max_w - dom_w - 1.0 * s).max(30.0)
-                        };
-                        ctx.draw_text_ellipsis(
-                            None,
-                            true,
-                            12.5 * s,
-                            &local,
-                            x0,
-                            y,
-                            local_max_w,
-                            TEXT_COLOR,
-                        );
-                        if !domain.is_empty() {
-                            let (loc_w, _) = ctx.measure(None, true, 12.5 * s, &local, None);
-                            let dom_x = x0 + loc_w.min(local_max_w) + 1.0 * s;
-                            ctx.draw_text(
-                                None,
-                                false,
-                                11.0 * s,
-                                &domain,
-                                dom_x,
-                                y + 1.5 * s,
-                                EMAIL_SUB_COLOR,
-                                None,
-                            );
-                        }
-                        y += 18.0 * s;
-
-                        if let Some(ref note) = active_note {
-                            y += 2.0 * s;
-                            ctx.draw_text_ellipsis(
-                                None,
-                                false,
-                                11.0 * s,
-                                note,
+                    if show_antigravity_active {
+                        if let Some(ref active) = snapshot.active_account {
+                            let ag_icon_col = if active.disabled || active.is_forbidden {
+                                BAD_COLOR
+                            } else if active.is_stale {
+                                WARN_COLOR
+                            } else {
+                                provider_icon_color_for_connection(snapshot.state)
+                            };
+                            let ag_badge = if active.disabled {
+                                Some(("OFF".to_string(), BAD_COLOR))
+                            } else if active.is_forbidden {
+                                Some(("403".to_string(), BAD_COLOR))
+                            } else if active.is_stale {
+                                Some(("STALE".to_string(), WARN_COLOR))
+                            } else {
+                                active.subscription_tier.as_deref().and_then(format_tier_badge)
+                            };
+                            draw_provider_section_header(
+                                ctx,
                                 x0,
                                 y,
                                 content_w,
-                                WARN_COLOR,
+                                ProviderKind::Antigravity,
+                                ag_icon_col,
+                                "Antigravity",
+                                Some(&active.email),
+                                ag_badge.as_ref(),
+                                s,
                             );
-                            y += 14.0 * s;
-                        }
+                            y += PROVIDER_HEADER_HEIGHT_DIP * s;
 
-                        y += 4.0 * s;
-                        for r in &active_rows {
-                            draw_quota_row(ctx, x0, y + 2.0 * s, content_w, r, s);
-                            y += 20.0 * s;
+                            if let Some(ref note) = active_note {
+                                y += 2.0 * s;
+                                ctx.draw_text_ellipsis(
+                                    None,
+                                    false,
+                                    11.0 * s,
+                                    note,
+                                    x0,
+                                    y,
+                                    content_w,
+                                    WARN_COLOR,
+                                );
+                                y += 14.0 * s;
+                            }
+
+                            y += 4.0 * s;
+                            for r in &active_rows {
+                                draw_quota_row(ctx, x0, y + 2.0 * s, content_w, r, s);
+                                y += 20.0 * s;
+                            }
                         }
+                    } else {
+                        draw_provider_section_header(
+                            ctx,
+                            x0,
+                            y,
+                            content_w,
+                            ProviderKind::Antigravity,
+                            provider_icon_color_for_connection(snapshot.state),
+                            "Antigravity",
+                            None,
+                            None,
+                            s,
+                        );
+                        y += PROVIDER_HEADER_HEIGHT_DIP * s;
+
+                        let (note_text, note_col) = antigravity_offline_note_and_color(&snapshot);
+                        y += 2.0 * s;
+                        ctx.draw_text_ellipsis(
+                            None,
+                            false,
+                            11.0 * s,
+                            &note_text,
+                            x0,
+                            y,
+                            content_w,
+                            note_col,
+                        );
                     }
+
+                    y = sec_start_y + ag_section_h;
                 }
 
-                // --- Active Session Context ---
+                // --- Active Session Context (inside Antigravity section) ---
                 if show_ctx {
                     if let Some(ref sc) = session_ctx {
-                        y += 9.0 * s;
-                        ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
                         y += 8.0 * s;
+                        let ctx_start_y = y;
 
                         let surf = match sc.surface {
                             SessionSurfaceKind::Cli => "CLI",
@@ -1153,15 +1143,14 @@ impl PopupInner {
                             };
                             ctx.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 2.5 * s, fill_col);
                         }
-                        y += 44.0 * s;
+                        y = ctx_start_y + (44.0 * s).ceil();
                     }
                 }
 
-                // --- Other Accounts (Animated Accordion) ---
+                // --- Other Accounts (Read-only Accordion inside Antigravity section) ---
                 if !other_rows.is_empty() {
-                    y += 9.0 * s;
-                    ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
-                    y += 7.0 * s;
+                    y += 6.0 * s;
+                    let others_start_y = y;
 
                     let toggle_h = 24.0 * s;
                     let toggle_hovered = hovered_action == Some(HitAction::ToggleOthers);
@@ -1195,18 +1184,17 @@ impl PopupInner {
                         None,
                     );
 
-                    // Health dots visible when collapsed (fade out as accordion opens)
-                    let dots_alpha = (1.0 - anim_t * 1.4).clamp(0.0, 1.0);
-                    if dots_alpha > 0.02 {
+                    // Health dots visible when collapsed
+                    if !others_expanded {
                         let mut dot_x = x0 + content_w - 8.0 * s;
                         for row in other_rows.iter().rev() {
-                            let c = Rgba::rgba(
-                                (row.health_dot.a as f32 * dots_alpha).round() as u8,
-                                row.health_dot.r,
-                                row.health_dot.g,
-                                row.health_dot.b,
+                            ctx.fill_ellipse(
+                                dot_x,
+                                y + toggle_h / 2.0,
+                                2.75 * s,
+                                2.75 * s,
+                                row.health_dot,
                             );
-                            ctx.fill_ellipse(dot_x, y + toggle_h / 2.0, 2.75 * s, 2.75 * s, c);
                             dot_x -= 9.5 * s;
                         }
                     }
@@ -1221,7 +1209,7 @@ impl PopupInner {
                     });
                     y += toggle_h;
 
-                    if animated_list_h > 0.5 {
+                    if others_expanded && viewport_h > 0.5 {
                         y += 4.0 * s;
                         let list_x = x0;
                         let list_y = y;
@@ -1231,84 +1219,16 @@ impl PopupInner {
                             content_w
                         };
 
-                        ctx.push_clip(list_x, list_y, rows_w, animated_list_h);
+                        ctx.push_clip(list_x, list_y, rows_w, viewport_h);
                         let mut cur_y = list_y - scroll_offset;
 
                         for row in &other_rows {
-                            if cur_y + row_h >= list_y && cur_y <= list_y + animated_list_h {
-                                let action = HitAction::SwitchAccount(row.id.clone());
-                                let is_hov =
-                                    row.can_switch && hovered_action.as_ref() == Some(&action);
-
-                                if is_hov {
-                                    ctx.fill_rounded_rect(
-                                        list_x,
-                                        cur_y,
-                                        rows_w,
-                                        row_h,
-                                        7.0 * s,
-                                        ROW_HOVER_COLOR,
-                                    );
-                                }
-
+                            if cur_y + row_h >= list_y && cur_y <= list_y + viewport_h {
                                 let ix = list_x + 7.0 * s;
                                 let iw = rows_w - 14.0 * s;
                                 let ry = cur_y + 5.0 * s;
 
                                 let mut right_edge = ix + iw;
-                                if row.show_switch {
-                                    let (sw_tw, sw_th) =
-                                        ctx.measure(None, true, 10.0 * s, &row.switch_text, None);
-                                    let sw_w = (sw_tw + 12.0 * s).ceil();
-                                    let sw_h = 17.0 * s;
-                                    let sw_x = right_edge - sw_w;
-                                    let sw_bg = if is_hov {
-                                        SWITCH_BG_HOVER
-                                    } else {
-                                        SWITCH_BG_IDLE
-                                    };
-                                    let sw_border = if is_hov {
-                                        SWITCH_BORDER_HOVER
-                                    } else {
-                                        SWITCH_BORDER_IDLE
-                                    };
-                                    let sw_fg = if row.can_switch {
-                                        if is_hov {
-                                            Rgba::rgb(0xFF, 0xFF, 0xFF)
-                                        } else {
-                                            Rgba::rgba(
-                                                0x8C,
-                                                SWITCH_TEXT_COLOR.r,
-                                                SWITCH_TEXT_COLOR.g,
-                                                SWITCH_TEXT_COLOR.b,
-                                            )
-                                        }
-                                    } else {
-                                        Rgba::rgba(0x55, 0xFF, 0xFF, 0xFF)
-                                    };
-                                    ctx.fill_rounded_rect(sw_x, ry, sw_w, sw_h, 5.0 * s, sw_bg);
-                                    ctx.stroke_rounded_rect(
-                                        sw_x,
-                                        ry,
-                                        sw_w,
-                                        sw_h,
-                                        5.0 * s,
-                                        1.0 * s,
-                                        sw_border,
-                                    );
-                                    ctx.draw_text(
-                                        None,
-                                        true,
-                                        10.0 * s,
-                                        &row.switch_text,
-                                        sw_x + (sw_w - sw_tw) / 2.0,
-                                        ry + (sw_h - sw_th) / 2.0,
-                                        sw_fg,
-                                        None,
-                                    );
-                                    right_edge = sw_x - 5.0 * s;
-                                }
-
                                 if let Some((ref label, dot_col)) = row.badge {
                                     let bw = 54.0 * s;
                                     let bh = 17.0 * s;
@@ -1342,34 +1262,17 @@ impl PopupInner {
                                     &row.weekly,
                                     s,
                                 );
-
-                                // Entire row is clickable to switch (only once fully visible/open)
-                                if anim_t > 0.7 {
-                                    let vis_top = cur_y.max(list_y);
-                                    let vis_bot = (cur_y + row_h).min(list_y + animated_list_h);
-                                    if vis_bot > vis_top {
-                                        new_hitboxes.push(Hitbox {
-                                            x: list_x,
-                                            y: vis_top,
-                                            w: rows_w,
-                                            h: vis_bot - vis_top,
-                                            action,
-                                            enabled: row.can_switch,
-                                        });
-                                    }
-                                }
                             }
                             cur_y += row_h + row_gap;
                         }
                         ctx.pop_clip();
 
-                        if has_scroll && total_others_h > 0.0 && anim_t > 0.9 {
+                        if has_scroll && total_others_h > 0.0 {
                             let track_x = list_x + rows_w + 2.0 * s;
-                            let thumb_h =
-                                ((animated_list_h / total_others_h) * animated_list_h).max(18.0 * s);
-                            let max_off = (total_others_h - full_viewport_h).max(1.0);
+                            let thumb_h = ((viewport_h / total_others_h) * viewport_h).max(18.0 * s);
+                            let max_off = (total_others_h - viewport_h).max(1.0);
                             let thumb_y =
-                                list_y + (scroll_offset / max_off) * (animated_list_h - thumb_h);
+                                list_y + (scroll_offset / max_off) * (viewport_h - thumb_h);
                             ctx.fill_rounded_rect(
                                 track_x,
                                 thumb_y,
@@ -1379,83 +1282,46 @@ impl PopupInner {
                                 SCROLL_THUMB_COLOR,
                             );
                         }
-
-                        y += animated_list_h;
                     }
+                    y = others_start_y + others_section_h;
                 }
 
                 // --- External Providers (Codex / Claude) ---
+                let has_preceding_body =
+                    has_empty_notice || ag_section_h > 0.0 || show_ctx || !other_rows.is_empty();
+                let mut visible_ext_idx = 0usize;
                 for ext in &external_providers {
                     if !ext.is_visible() {
                         continue;
                     }
-                    y += 9.0 * s;
-                    ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
-                    y += 8.0 * s;
+                    if visible_ext_idx == 0 && !has_preceding_body {
+                        y += 9.0 * s;
+                    } else {
+                        y += 9.0 * s;
+                        ctx.fill_rect(x0, y, content_w, (1.0 * s).max(1.0), DIVIDER_COLOR);
+                        y += 8.0 * s;
+                    }
+                    visible_ext_idx += 1;
 
                     let sec_start_y = y;
-                    let dot_col = match ext.status {
-                        ExternalProviderStatus::Ready if ext.is_stale => WARN_COLOR,
-                        ExternalProviderStatus::Ready => GOOD_COLOR,
-                        ExternalProviderStatus::Loading => WARN_COLOR,
-                        ExternalProviderStatus::SignedOut
-                        | ExternalProviderStatus::Unsupported => MUTED_COLOR,
-                        _ => BAD_COLOR,
-                    };
-                    ctx.fill_ellipse(x0 + 4.0 * s, y + 9.0 * s, 3.0 * s, 3.0 * s, dot_col);
-
-                    let (name_w, name_h) =
-                        ctx.measure(None, true, 12.0 * s, &ext.display_name, None);
-                    ctx.draw_text(
-                        None,
-                        true,
-                        12.0 * s,
-                        &ext.display_name,
-                        x0 + 13.0 * s,
-                        y + (18.0 * s - name_h) / 2.0,
-                        TEXT_COLOR,
-                        None,
-                    );
-
                     let badge = if ext.is_stale {
                         Some(("STALE".to_string(), WARN_COLOR))
                     } else {
                         ext.subscription_tier.as_deref().and_then(format_tier_badge)
                     };
-
-                    let mut right_edge = x0 + content_w;
-                    if let Some((ref label, badge_dot)) = badge {
-                        let bw = 54.0 * s;
-                        let bh = 17.0 * s;
-                        let bx = right_edge - bw;
-                        draw_style2_badge(ctx, bx, y + 0.5 * s, bw, bh, label, badge_dot, s);
-                        right_edge = bx - 6.0 * s;
-                    }
-
-                    if let Some(ref raw_email) = ext.email {
-                        let (local, _) = split_email_for_display(raw_email);
-                        let short_email = if local.is_empty() {
-                            raw_email.as_str()
-                        } else {
-                            local.as_str()
-                        };
-                        let email_x = x0 + 13.0 * s + name_w + 6.0 * s;
-                        let email_max_w = right_edge - email_x;
-                        if email_max_w > 18.0 * s {
-                            let (_, eh) = ctx.measure(None, false, 10.5 * s, short_email, None);
-                            ctx.draw_text_ellipsis(
-                                None,
-                                false,
-                                10.5 * s,
-                                short_email,
-                                email_x,
-                                y + (18.0 * s - eh) / 2.0,
-                                email_max_w,
-                                EMAIL_SUB_COLOR,
-                            );
-                        }
-                    }
-                    y += 18.0 * s;
+                    draw_provider_section_header(
+                        ctx,
+                        x0,
+                        y,
+                        content_w,
+                        ext.provider,
+                        provider_icon_color_for_external(ext),
+                        &ext.display_name,
+                        ext.email.as_deref(),
+                        badge.as_ref(),
+                        s,
+                    );
+                    y += PROVIDER_HEADER_HEIGHT_DIP * s;
 
                     if let Some((ref note_text, note_col)) = external_note_text_and_color(ext) {
                         y += 2.0 * s;
@@ -1500,13 +1366,265 @@ impl PopupInner {
                 }
 
                 Ok(())
-            },
-        );
+        };
+
+        let old_hwnd = self.hwnd;
+        let standby_hwnd = self.standby_hwnd;
+        let (win_x, win_y, win_w, win_h) = target_rect;
+
+        let res = if let Some(hdc) = target_hdc {
+            let mut renderer = self.renderer.borrow_mut();
+            renderer.render_into_hdc(hdc, win_w, win_h, draw_frame)
+        } else {
+            match strategy {
+                PresentStrategy::FirstShowCloaked => {
+                    let cloaked = set_window_cloaked(old_hwnd, true);
+                    unsafe {
+                        SetWindowPos(
+                            old_hwnd as _,
+                            HWND_TOPMOST,
+                            win_x,
+                            win_y,
+                            win_w,
+                            win_h,
+                            SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                        );
+                        ShowWindow(old_hwnd as _, SW_SHOWNA);
+                    }
+                    let present_res = {
+                        let mut renderer = self.renderer.borrow_mut();
+                        renderer.render_and_present_popup(old_hwnd, win_w, win_h, draw_frame, || {})
+                    };
+                    if cloaked {
+                        unsafe {
+                            DwmFlush();
+                        }
+                        set_window_cloaked(old_hwnd, false);
+                    }
+                    present_res
+                }
+                PresentStrategy::DoubleBufferSwap => {
+                    if set_window_cloaked(standby_hwnd, true) {
+                        unsafe {
+                            SetWindowPos(
+                                standby_hwnd as _,
+                                HWND_TOPMOST,
+                                win_x,
+                                win_y,
+                                win_w,
+                                win_h,
+                                SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                            );
+                            ShowWindow(standby_hwnd as _, SW_SHOWNA);
+                        }
+                        let present_res = {
+                            let mut renderer = self.renderer.borrow_mut();
+                            renderer.render_and_present_popup(
+                                standby_hwnd,
+                                win_w,
+                                win_h,
+                                draw_frame,
+                                || {},
+                            )
+                        };
+                        unsafe {
+                            DwmFlush();
+                        }
+                        set_window_cloaked(standby_hwnd, false);
+                        set_window_cloaked(old_hwnd, true);
+                        unsafe {
+                            DwmFlush();
+                            ShowWindow(old_hwnd as _, SW_HIDE);
+                        }
+                        set_window_cloaked(old_hwnd, false);
+
+                        self.hwnd = standby_hwnd;
+                        self.standby_hwnd = old_hwnd;
+
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let inside = unsafe { GetCursorPos(&mut pt) } != 0
+                            && pt.x >= win_x
+                            && pt.x < win_x + win_w
+                            && pt.y >= win_y
+                            && pt.y < win_y + win_h;
+                        if inside {
+                            self.hovering_window = true;
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: standby_hwnd as _,
+                                dwHoverTime: 0,
+                            };
+                            unsafe {
+                                TrackMouseEvent(&mut tme);
+                            }
+                        } else if self.hovering_window {
+                            self.hovering_window = false;
+                            self.hovered_action = None;
+                            PENDING_POPUP_EVENTS
+                                .with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(false)));
+                        }
+                        present_res
+                    } else {
+                        let mut renderer = self.renderer.borrow_mut();
+                        renderer.render_and_present_popup(old_hwnd, win_w, win_h, draw_frame, || {
+                            if geometry_changed {
+                                unsafe {
+                                    DwmFlush();
+                                    SetWindowPos(
+                                        old_hwnd as _,
+                                        HWND_TOPMOST,
+                                        win_x,
+                                        win_y,
+                                        win_w,
+                                        win_h,
+                                        SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                                    );
+                                }
+                            }
+                        })
+                    }
+                }
+                PresentStrategy::InPlace => {
+                    let mut renderer = self.renderer.borrow_mut();
+                    renderer.render_and_present_popup(old_hwnd, win_w, win_h, draw_frame, || {
+                        if geometry_changed {
+                            unsafe {
+                                DwmFlush();
+                                SetWindowPos(
+                                    old_hwnd as _,
+                                    HWND_TOPMOST,
+                                    win_x,
+                                    win_y,
+                                    win_w,
+                                    win_h,
+                                    SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                                );
+                            }
+                        }
+                    })
+                }
+            }
+        };
 
         if res.is_ok() {
             self.hitboxes = new_hitboxes;
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentStrategy {
+    InPlace,
+    FirstShowCloaked,
+    DoubleBufferSwap,
+}
+
+fn choose_present_strategy(
+    was_visible: bool,
+    geometry_changed: bool,
+    has_standby: bool,
+) -> PresentStrategy {
+    if !was_visible {
+        PresentStrategy::FirstShowCloaked
+    } else if geometry_changed && has_standby {
+        PresentStrategy::DoubleBufferSwap
+    } else {
+        PresentStrategy::InPlace
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_provider_section_header(
+    ctx: &mut DrawCtx<'_>,
+    x0: f32,
+    y: f32,
+    content_w: f32,
+    provider: ProviderKind,
+    icon_color: Rgba,
+    display_name: &str,
+    email: Option<&str>,
+    badge: Option<&(String, Rgba)>,
+    s: f32,
+) {
+    let header_h = PROVIDER_HEADER_HEIGHT_DIP * s;
+    let title_right_x = draw_provider_title_with_icon(
+        ctx,
+        x0,
+        y,
+        header_h,
+        Some((provider, icon_color)),
+        display_name,
+        s,
+    );
+
+    let mut right_edge = x0 + content_w;
+    if let Some((label, badge_dot)) = badge {
+        let bw = 54.0 * s;
+        let bh = 17.0 * s;
+        let bx = right_edge - bw;
+        let by = y + (header_h - bh) / 2.0;
+        draw_style2_badge(ctx, bx, by, bw, bh, label, *badge_dot, s);
+        right_edge = bx - 6.0 * s;
+    }
+
+    if let Some(raw_email) = email {
+        let (local, _) = split_email_for_display(raw_email);
+        let short_email = if local.is_empty() {
+            raw_email.trim()
+        } else {
+            local.as_str()
+        };
+        if !short_email.is_empty() {
+            let email_x = title_right_x + 6.0 * s;
+            let email_max_w = right_edge - email_x;
+            if email_max_w > 18.0 * s {
+                let (_, eh) = ctx.measure(None, false, 11.0 * s, short_email, None);
+                ctx.draw_text_ellipsis(
+                    None,
+                    false,
+                    11.0 * s,
+                    short_email,
+                    email_x,
+                    y + (header_h - eh) / 2.0 + 0.5 * s,
+                    email_max_w,
+                    EMAIL_SUB_COLOR,
+                );
+            }
+        }
+    }
+}
+
+fn draw_provider_title_with_icon(
+    ctx: &mut DrawCtx<'_>,
+    x: f32,
+    row_y: f32,
+    row_h: f32,
+    icon: Option<(ProviderKind, Rgba)>,
+    title: &str,
+    s: f32,
+) -> f32 {
+    let title_sz = PROVIDER_TITLE_FONT_DIP * s;
+    let title_x = if let Some((provider, icon_col)) = icon {
+        let icon_sz = PROVIDER_ICON_SIZE_DIP * s;
+        let icon_y = (row_y + (row_h - icon_sz) / 2.0).round();
+        ctx.draw_provider_icon(provider, x.round(), icon_y, icon_sz, icon_col);
+        x + (PROVIDER_ICON_SIZE_DIP + PROVIDER_ICON_GAP_DIP) * s
+    } else {
+        x
+    };
+    let (title_w, title_h) = ctx.measure(None, true, title_sz, title, None);
+    ctx.draw_text(
+        None,
+        true,
+        title_sz,
+        title,
+        title_x,
+        row_y + (row_h - title_h) / 2.0,
+        TEXT_COLOR,
+        None,
+    );
+    title_x + title_w
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,7 +1865,7 @@ pub(crate) fn measure_external_section_height(ext: &ExternalProviderSnapshot, s:
     } else {
         0.0
     };
-    (18.0 * s + note_h + rows_h).ceil()
+    (PROVIDER_HEADER_HEIGHT_DIP * s + note_h + rows_h).ceil()
 }
 
 fn build_external_rows(
@@ -1811,10 +1929,30 @@ fn to_row(
     }
 }
 
+pub(crate) fn compute_others_viewport_and_section_height(
+    row_count: usize,
+    expanded: bool,
+    s: f32,
+) -> (f32, f32, f32) {
+    if row_count == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let total_others_h = row_count as f32 * (42.0 * s + 2.0 * s);
+    let full_viewport_h = total_others_h.min(OTHER_LIST_MAX_H_DIP * s);
+    if !expanded {
+        (total_others_h, 0.0, (24.0 * s).ceil())
+    } else {
+        (
+            total_others_h,
+            full_viewport_h,
+            (24.0 * s + 4.0 * s + full_viewport_h).ceil(),
+        )
+    }
+}
+
 fn build_other_row(
     acc: &AccountQuotaState,
     now_ms: i64,
-    switching_account_id: Option<&str>,
     color_levels: bool,
 ) -> OtherAccountRowData {
     let badge = if acc.disabled {
@@ -1844,28 +1982,100 @@ fn build_other_row(
         }
     };
 
-    let is_switching_this = switching_account_id == Some(acc.id.as_str());
-    let can_switch = !acc.disabled && switching_account_id.is_none();
     let (local, _) = split_email_for_display(&acc.email);
 
     OtherAccountRowData {
-        id: acc.id.clone(),
         email_short: if local.is_empty() {
             acc.email.clone()
         } else {
             local
         },
         badge,
-        show_switch: !acc.disabled,
-        can_switch,
-        switch_text: if is_switching_this {
-            "…".to_string()
-        } else {
-            "Switch".to_string()
-        },
         five_hour: to_row("5h", acc.five_hour.as_ref(), now_ms, color_levels),
         weekly: to_row("Week", acc.weekly.as_ref(), now_ms, color_levels),
         health_dot,
+    }
+}
+
+fn provider_icon_color_for_connection(state: ConnectionState) -> Rgba {
+    match state {
+        ConnectionState::Connected => TEXT_COLOR,
+        ConnectionState::Connecting => WARN_COLOR,
+        ConnectionState::Disconnected => MUTED_COLOR,
+        _ => BAD_COLOR,
+    }
+}
+
+fn provider_icon_color_for_external(ext: &ExternalProviderSnapshot) -> Rgba {
+    match ext.status {
+        ExternalProviderStatus::Ready if ext.is_stale => WARN_COLOR,
+        ExternalProviderStatus::Ready => TEXT_COLOR,
+        ExternalProviderStatus::Loading => WARN_COLOR,
+        ExternalProviderStatus::SignedOut
+        | ExternalProviderStatus::Unsupported
+        | ExternalProviderStatus::Disabled
+        | ExternalProviderStatus::NotInstalled => MUTED_COLOR,
+        _ => BAD_COLOR,
+    }
+}
+
+fn antigravity_offline_note_and_color(snapshot: &OverlaySnapshot) -> (String, Rgba) {
+    if snapshot.state == ConnectionState::Connected {
+        return ("No Antigravity accounts".to_string(), MUTED_COLOR);
+    }
+    let text = snapshot
+        .status_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match snapshot.state {
+            ConnectionState::Connecting => "Connecting to Cockpit Tools…".to_string(),
+            ConnectionState::Disconnected => "Cockpit Tools is not running".to_string(),
+            _ => "Antigravity error".to_string(),
+        });
+    let col = match snapshot.state {
+        ConnectionState::Connecting => WARN_COLOR,
+        ConnectionState::Disconnected => MUTED_COLOR,
+        _ => BAD_COLOR,
+    };
+    (text, col)
+}
+
+pub(crate) fn measure_antigravity_section_height(
+    antigravity_enabled: bool,
+    snapshot: &OverlaySnapshot,
+    s: f32,
+) -> f32 {
+    if !antigravity_enabled {
+        return 0.0;
+    }
+    if snapshot.state == ConnectionState::Connected {
+        if let Some(ref active) = snapshot.active_account {
+            let note_h = if format_account_note(active).is_some() {
+                16.0 * s
+            } else {
+                0.0
+            };
+            let row_count = 2 + active.extra_windows.len();
+            let rows_h = 4.0 * s + row_count as f32 * (20.0 * s);
+            return (PROVIDER_HEADER_HEIGHT_DIP * s + note_h + rows_h).ceil();
+        }
+    }
+    (PROVIDER_HEADER_HEIGHT_DIP * s + 16.0 * s).ceil()
+}
+
+fn compute_empty_notice(
+    antigravity_enabled: bool,
+    external_providers: &[ExternalProviderSnapshot],
+) -> Option<(String, String)> {
+    if antigravity_enabled || external_providers.iter().any(|p| p.is_visible()) {
+        None
+    } else {
+        Some((
+            "No quota providers enabled".to_string(),
+            "Enable at least one provider in the right-click Providers menu.".to_string(),
+        ))
     }
 }
 
@@ -2025,99 +2235,89 @@ unsafe extern "system" fn wnd_proc(
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(h, &mut ps);
-                rc.borrow_mut().paint_to_hdc(hdc);
+                if let Ok(mut inner) = rc.try_borrow_mut() {
+                    if hwnd_val == inner.hwnd {
+                        inner.paint_to_hdc(hdc);
+                    }
+                }
                 EndPaint(h, &ps);
                 return 0;
-            }
-            WM_TIMER => {
-                if w == ANIM_TIMER_ID {
-                    let mut inner = rc.borrow_mut();
-                    let done = if let Some(start) = inner.others_anim_start {
-                        let raw_t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
-                        let eased = 1.0 - (1.0 - raw_t).powi(3);
-                        inner.others_anim_progress =
-                            inner.others_anim_from + (inner.others_anim_to - inner.others_anim_from) * eased;
-                        raw_t >= 1.0
-                    } else {
-                        true
-                    };
-                    if done {
-                        inner.others_anim_progress = inner.others_anim_to;
-                        inner.others_anim_start = None;
-                        KillTimer(h, ANIM_TIMER_ID);
-                    }
-                    inner.render(true);
-                    return 0;
-                }
             }
             WM_MOUSEMOVE => {
                 let px = (l as usize & 0xFFFF) as i16 as f32;
                 let py = ((l as usize >> 16) & 0xFFFF) as i16 as f32;
-                let mut inner = rc.borrow_mut();
+                if let Ok(mut inner) = rc.try_borrow_mut() {
+                    if hwnd_val != inner.hwnd {
+                        return 0;
+                    }
 
-                if !inner.hovering_window {
-                    inner.hovering_window = true;
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: h,
-                        dwHoverTime: 0,
+                    if !inner.hovering_window {
+                        inner.hovering_window = true;
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: h,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut tme);
+                        PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(true)));
+                    }
+
+                    let hit = inner
+                        .hitboxes
+                        .iter()
+                        .find(|hb| hb.contains(px, py))
+                        .cloned();
+                    let next_hover = hit.as_ref().filter(|hb| hb.enabled).map(|hb| hb.action.clone());
+                    let cursor_id = if next_hover.is_some() {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
                     };
-                    TrackMouseEvent(&mut tme);
-                    PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(true)));
-                }
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
 
-                let hit = inner
-                    .hitboxes
-                    .iter()
-                    .find(|hb| hb.contains(px, py))
-                    .cloned();
-                let next_hover = hit.as_ref().filter(|hb| hb.enabled).map(|hb| hb.action.clone());
-                let cursor_id = if next_hover.is_some() {
-                    IDC_HAND
-                } else {
-                    IDC_ARROW
-                };
-                SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
-
-                if inner.hovered_action != next_hover {
-                    inner.hovered_action = next_hover;
-                    inner.render(true);
+                    if inner.hovered_action != next_hover {
+                        inner.hovered_action = next_hover;
+                        inner.render();
+                    }
                 }
             }
             WM_MOUSELEAVE => {
-                let mut inner = rc.borrow_mut();
-                inner.hovering_window = false;
-                if inner.hovered_action.is_some() {
-                    inner.hovered_action = None;
-                    inner.render(true);
+                if let Ok(mut inner) = rc.try_borrow_mut() {
+                    if hwnd_val != inner.hwnd {
+                        return 0;
+                    }
+                    inner.hovering_window = false;
+                    if inner.hovered_action.is_some() {
+                        inner.hovered_action = None;
+                        inner.render();
+                    }
+                    PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(false)));
                 }
-                PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(false)));
             }
             WM_LBUTTONUP => {
                 let px = (l as usize & 0xFFFF) as i16 as f32;
                 let py = ((l as usize >> 16) & 0xFFFF) as i16 as f32;
-                let action = {
-                    let inner = rc.borrow();
+                let action = rc.try_borrow().ok().and_then(|inner| {
+                    if hwnd_val != inner.hwnd {
+                        return None;
+                    }
                     inner
                         .hitboxes
                         .iter()
                         .find(|hb| hb.enabled && hb.contains(px, py))
                         .map(|hb| hb.action.clone())
-                };
+                });
                 if let Some(act) = action {
                     match act {
                         HitAction::ToggleOthers => {
-                            let mut inner = rc.borrow_mut();
-                            inner.toggle_others();
-                            inner.render(true);
+                            if let Ok(mut inner) = rc.try_borrow_mut() {
+                                inner.toggle_others();
+                                inner.render();
+                            }
                         }
                         HitAction::Refresh => {
                             PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::Refresh));
-                        }
-                        HitAction::SwitchAccount(id) => {
-                            PENDING_POPUP_EVENTS
-                                .with(|q| q.borrow_mut().push(PopupEvent::SwitchAccount(id)));
                         }
                     }
                 }
@@ -2125,13 +2325,17 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((w >> 16) as i16) as f32 / 120.0;
-                let mut inner = rc.borrow_mut();
-                if inner.others_expanded && inner.max_scroll > 0.0 {
-                    let s = inner.scale() as f32;
-                    let next = (inner.scroll_offset - delta * 36.0 * s).clamp(0.0, inner.max_scroll);
-                    if (next - inner.scroll_offset).abs() > 0.5 {
-                        inner.scroll_offset = next;
-                        inner.render(true);
+                if let Ok(mut inner) = rc.try_borrow_mut() {
+                    if hwnd_val != inner.hwnd {
+                        return 0;
+                    }
+                    if inner.others_expanded && inner.max_scroll > 0.0 {
+                        let s = inner.scale() as f32;
+                        let next = (inner.scroll_offset - delta * 36.0 * s).clamp(0.0, inner.max_scroll);
+                        if (next - inner.scroll_offset).abs() > 0.5 {
+                            inner.scroll_offset = next;
+                            inner.render();
+                        }
                     }
                 }
                 return 0;
@@ -2150,7 +2354,6 @@ fn to_wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::ProviderKind;
 
     #[test]
     fn formats_compact_tokens_and_local_hms() {
@@ -2242,7 +2445,7 @@ mod tests {
             ExternalProviderStatus::Loading,
             Some("Checking Claude quotas…".into()),
         );
-        assert_eq!(measure_external_section_height(&loading, 1.0), 34.0);
+        assert_eq!(measure_external_section_height(&loading, 1.0), 36.0);
 
         let mut ready = ExternalProviderSnapshot::empty(
             ProviderKind::Codex,
@@ -2263,10 +2466,197 @@ mod tests {
             reset_at: None,
             is_exhausted: false,
         });
-        assert_eq!(measure_external_section_height(&ready, 1.0), 62.0);
+        assert_eq!(measure_external_section_height(&ready, 1.0), 64.0);
 
         ready.is_stale = true;
         ready.status_message = Some("Timeout".into());
-        assert_eq!(measure_external_section_height(&ready, 1.0), 78.0);
+        assert_eq!(measure_external_section_height(&ready, 1.0), 80.0);
+    }
+
+    #[test]
+    fn measures_antigravity_section_and_unified_status_helpers() {
+        let mut snap = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: None,
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: Vec::new(),
+        };
+
+        assert_eq!(measure_antigravity_section_height(false, &snap, 1.0), 0.0);
+        assert_eq!(measure_antigravity_section_height(true, &snap, 1.0), 36.0);
+        assert_eq!(
+            antigravity_offline_note_and_color(&snap),
+            ("Cockpit Tools is not running".to_string(), MUTED_COLOR)
+        );
+        assert_eq!(
+            provider_icon_color_for_connection(ConnectionState::Disconnected),
+            MUTED_COLOR
+        );
+
+        snap.state = ConnectionState::Connecting;
+        assert_eq!(
+            antigravity_offline_note_and_color(&snap),
+            ("Connecting to Cockpit Tools…".to_string(), WARN_COLOR)
+        );
+        assert_eq!(
+            provider_icon_color_for_connection(ConnectionState::Connecting),
+            WARN_COLOR
+        );
+
+        snap.state = ConnectionState::Error;
+        snap.status_message = Some("WS failed".into());
+        assert_eq!(
+            antigravity_offline_note_and_color(&snap),
+            ("WS failed".to_string(), BAD_COLOR)
+        );
+        assert_eq!(
+            provider_icon_color_for_connection(ConnectionState::Error),
+            BAD_COLOR
+        );
+
+        snap.state = ConnectionState::Connected;
+        snap.status_message = None;
+        assert_eq!(measure_antigravity_section_height(true, &snap, 1.0), 36.0);
+        assert_eq!(
+            antigravity_offline_note_and_color(&snap),
+            ("No Antigravity accounts".to_string(), MUTED_COLOR)
+        );
+        assert_eq!(
+            provider_icon_color_for_connection(ConnectionState::Connected),
+            TEXT_COLOR
+        );
+
+        snap.active_account = Some(AccountQuotaState {
+            id: "a1".into(),
+            email: "user@gmail.com".into(),
+            name: None,
+            is_current: true,
+            disabled: false,
+            subscription_tier: Some("ULTRA".into()),
+            quota_status: "ok".into(),
+            updated_at: None,
+            is_stale: false,
+            is_forbidden: false,
+            five_hour: None,
+            weekly: None,
+            extra_windows: Vec::new(),
+        });
+        assert_eq!(measure_antigravity_section_height(true, &snap, 1.0), 64.0);
+
+        snap.active_account.as_mut().unwrap().is_stale = true;
+        assert_eq!(measure_antigravity_section_height(true, &snap, 1.0), 80.0);
+
+        // Empty notice appears only when both Antigravity and all external providers are off/hidden.
+        let hidden_codex = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Disabled,
+            None,
+        );
+        let ready_codex = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Ready,
+            None,
+        );
+        let mut stale_codex = ready_codex.clone();
+        stale_codex.is_stale = true;
+        let loading_claude = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::Loading,
+            None,
+        );
+        let signed_out_codex = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::SignedOut,
+            None,
+        );
+        let err_claude = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::Error,
+            Some("err".into()),
+        );
+
+        assert!(compute_empty_notice(true, &[hidden_codex.clone()]).is_none());
+        assert!(compute_empty_notice(false, &[ready_codex.clone()]).is_none());
+        let notice = compute_empty_notice(false, &[hidden_codex]).unwrap();
+        assert_eq!(notice.0, "No quota providers enabled");
+
+        assert_eq!(provider_icon_color_for_external(&ready_codex), TEXT_COLOR);
+        assert_eq!(provider_icon_color_for_external(&stale_codex), WARN_COLOR);
+        assert_eq!(provider_icon_color_for_external(&loading_claude), WARN_COLOR);
+        assert_eq!(provider_icon_color_for_external(&signed_out_codex), MUTED_COLOR);
+        assert_eq!(provider_icon_color_for_external(&err_claude), BAD_COLOR);
+    }
+
+    #[test]
+    fn builds_read_only_other_account_rows_and_computes_others_section_height() {
+        assert_eq!(compute_others_viewport_and_section_height(0, false, 1.0), (0.0, 0.0, 0.0));
+        assert_eq!(compute_others_viewport_and_section_height(0, true, 1.0), (0.0, 0.0, 0.0));
+        assert_eq!(compute_others_viewport_and_section_height(2, false, 1.0), (88.0, 0.0, 24.0));
+        assert_eq!(compute_others_viewport_and_section_height(2, true, 1.0), (88.0, 88.0, 116.0));
+        // 8 rows * 44 DIP = 352 DIP, clamped to OTHER_LIST_MAX_H_DIP (240 DIP)
+        assert_eq!(
+            compute_others_viewport_and_section_height(8, true, 1.0),
+            (352.0, OTHER_LIST_MAX_H_DIP, 24.0 + 4.0 + OTHER_LIST_MAX_H_DIP)
+        );
+
+        let acc = AccountQuotaState {
+            id: "acc-2".into(),
+            email: "second.user@example.com".into(),
+            name: None,
+            is_current: false,
+            disabled: false,
+            subscription_tier: Some("g1-pro-tier".into()),
+            quota_status: "ok".into(),
+            updated_at: None,
+            is_stale: false,
+            is_forbidden: false,
+            five_hour: Some(QuotaWindow {
+                id: "5h".into(),
+                label: "5h".into(),
+                percentage: 82,
+                reset_at: None,
+                is_exhausted: false,
+            }),
+            weekly: Some(QuotaWindow {
+                id: "week".into(),
+                label: "Week".into(),
+                percentage: 40,
+                reset_at: None,
+                is_exhausted: false,
+            }),
+            extra_windows: Vec::new(),
+        };
+        let row = build_other_row(&acc, 0, true);
+        assert_eq!(row.email_short, "second.user");
+        assert_eq!(row.badge, Some(("PRO".to_string(), PRO_DOT_COLOR)));
+        assert_eq!(row.five_hour.percent_text, "82%");
+        assert_eq!(row.weekly.percent_text, "40%");
+        assert_eq!(row.health_dot, WARN_COLOR);
+    }
+
+    #[test]
+    fn chooses_popup_present_strategy_for_first_show_resize_and_in_place() {
+        assert_eq!(
+            choose_present_strategy(false, true, true),
+            PresentStrategy::FirstShowCloaked
+        );
+        assert_eq!(
+            choose_present_strategy(false, false, false),
+            PresentStrategy::FirstShowCloaked
+        );
+        assert_eq!(
+            choose_present_strategy(true, true, true),
+            PresentStrategy::DoubleBufferSwap
+        );
+        assert_eq!(
+            choose_present_strategy(true, true, false),
+            PresentStrategy::InPlace
+        );
+        assert_eq!(
+            choose_present_strategy(true, false, true),
+            PresentStrategy::InPlace
+        );
     }
 }

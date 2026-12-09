@@ -94,8 +94,12 @@ public sealed class OverlayConfig
     public double DashboardZoom { get; set; } = 1.0;
     public string PopupBlurMode { get; set; } = PopupBlurAcrylic;
     public int PopupOpacity { get; set; } = DefaultPopupOpacity;
+    public bool AntigravityEnabled { get; set; } = true;
     public bool CodexEnabled { get; set; } = true;
     public bool ClaudeEnabled { get; set; } = true;
+    public bool WidgetAntigravityEnabled { get; set; } = true;
+    public bool WidgetCodexEnabled { get; set; } = true;
+    public bool WidgetClaudeEnabled { get; set; } = true;
     public int CodexPollIntervalSeconds { get; set; } = DefaultCodexPollIntervalSeconds;
     public int ClaudePollIntervalSeconds { get; set; } = DefaultClaudePollIntervalSeconds;
     public string? CodexCliPath { get; set; } = null;

@@ -3,15 +3,19 @@ use std::ffi::c_void;
 use windows::core::{w, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::RECT;
+use crate::ipc::ProviderKind;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -25,8 +29,9 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC as GDI_HDC, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    ReleaseDC, SelectObject, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HDC as GDI_HDC, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, UpdateLayeredWindow, HWND_TOPMOST, SWP_NOACTIVATE, ULW_ALPHA,
@@ -67,6 +72,9 @@ pub struct D2dRenderer {
     dwrite_factory: IDWriteFactory,
     dc_target: ID2D1DCRenderTarget,
     icon_geometry: ID2D1PathGeometry,
+    codex_icon_geometry: ID2D1PathGeometry,
+    claude_icon_geometry: ID2D1PathGeometry,
+    icon_stroke_style: ID2D1StrokeStyle,
     font_cache: HashMap<(String, bool, i32), IDWriteTextFormat>,
     resolved_default_font: String,
 }
@@ -109,6 +117,22 @@ impl D2dRenderer {
         }
 
         let icon_geometry = build_antigravity_icon(&d2d_factory)?;
+        let codex_icon_geometry = build_codex_icon(&d2d_factory)?;
+        let claude_icon_geometry = build_claude_icon(&d2d_factory)?;
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_FLAT,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_SOLID,
+            dashOffset: 0.0,
+        };
+        let icon_stroke_style = unsafe {
+            d2d_factory
+                .CreateStrokeStyle(&stroke_props, None)
+                .map_err(|e| format!("CreateStrokeStyle failed: {e}"))?
+        };
         let resolved_default_font = resolve_default_font(&dwrite_factory);
 
         Ok(Self {
@@ -116,6 +140,9 @@ impl D2dRenderer {
             dwrite_factory,
             dc_target,
             icon_geometry,
+            codex_icon_geometry,
+            claude_icon_geometry,
+            icon_stroke_style,
             font_cache: HashMap::new(),
             resolved_default_font,
         })
@@ -219,7 +246,7 @@ impl D2dRenderer {
     ) -> Result<(), String>
     where
         F: FnOnce(&mut DrawCtx<'_>) -> Result<(), String>,
-        A: FnOnce(GDI_HDC, GDI_HDC),
+        A: FnOnce(GDI_HDC, GDI_HDC, &[u8]),
     {
         if w <= 0 || h <= 0 {
             return Ok(());
@@ -294,7 +321,12 @@ impl D2dRenderer {
         };
 
         if draw_res.is_ok() {
-            after_draw(screen, mem);
+            let pixels = if bits.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize) }
+            };
+            after_draw(screen, mem, pixels);
         }
 
         unsafe {
@@ -325,7 +357,7 @@ impl D2dRenderer {
         if hwnd == 0 {
             return Ok(());
         }
-        self.render_to_dib(w, h, draw_fn, |screen, mem| {
+        self.render_to_dib(w, h, draw_fn, |screen, mem, _| {
             let mut pos = POINT { x, y };
             if child && taskbar != 0 {
                 unsafe {
@@ -382,8 +414,41 @@ impl D2dRenderer {
         if target_hdc.is_null() {
             return Ok(());
         }
-        self.render_to_dib(w, h, draw_fn, |_screen, mem| unsafe {
+        self.render_to_dib(w, h, draw_fn, |_screen, mem, _| unsafe {
             BitBlt(target_hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        })
+    }
+
+    pub fn render_and_present_popup<F, B>(
+        &mut self,
+        hwnd: isize,
+        w: i32,
+        h: i32,
+        draw_fn: F,
+        before_blit: B,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut DrawCtx<'_>) -> Result<(), String>,
+        B: FnOnce(),
+    {
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        self.render_to_dib(w, h, draw_fn, |_screen, mem, _| {
+            before_blit();
+            if hwnd == 0 {
+                return;
+            }
+            let target_hdc = unsafe { GetDC(hwnd as _) };
+            if target_hdc.is_null() {
+                return;
+            }
+            unsafe {
+                BitBlt(target_hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                GdiFlush();
+                ReleaseDC(hwnd as _, target_hdc);
+                ValidateRect(hwnd as _, std::ptr::null());
+            }
         })
     }
 }
@@ -551,7 +616,20 @@ impl<'a> DrawCtx<'a> {
     }
 
     pub fn draw_antigravity_icon(&self, x: f32, y: f32, size: f32, color: Rgba) {
-        let Ok(brush) = (unsafe { self.renderer.dc_target.CreateSolidColorBrush(&color.to_d2d(), None) }) else {
+        self.draw_provider_icon(ProviderKind::Antigravity, x, y, size, color);
+    }
+
+    pub fn draw_provider_icon(
+        &self,
+        provider: ProviderKind,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: Rgba,
+    ) {
+        let Ok(brush) =
+            (unsafe { self.renderer.dc_target.CreateSolidColorBrush(&color.to_d2d(), None) })
+        else {
             return;
         };
         let s = size / 24.0;
@@ -573,9 +651,28 @@ impl<'a> DrawCtx<'a> {
         };
         unsafe {
             self.renderer.dc_target.SetTransform(&xform);
-            self.renderer
-                .dc_target
-                .FillGeometry(&self.renderer.icon_geometry, &brush, None);
+            match provider {
+                ProviderKind::Antigravity => {
+                    self.renderer
+                        .dc_target
+                        .FillGeometry(&self.renderer.icon_geometry, &brush, None);
+                }
+                ProviderKind::Codex => {
+                    self.renderer.dc_target.DrawGeometry(
+                        &self.renderer.codex_icon_geometry,
+                        &brush,
+                        1.9,
+                        &self.renderer.icon_stroke_style,
+                    );
+                }
+                ProviderKind::Claude => {
+                    self.renderer.dc_target.FillGeometry(
+                        &self.renderer.claude_icon_geometry,
+                        &brush,
+                        None,
+                    );
+                }
+            }
             self.renderer.dc_target.SetTransform(&identity);
         }
     }
@@ -663,6 +760,103 @@ fn build_antigravity_icon(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry, S
     Ok(path)
 }
 
+fn build_codex_icon(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry, String> {
+    let geo = unsafe {
+        factory
+            .CreatePathGeometry()
+            .map_err(|e| format!("CreatePathGeometry failed: {e}"))?
+    };
+    let sink = unsafe {
+        geo.Open()
+            .map_err(|e| format!("GeometrySink Open failed: {e}"))?
+    };
+
+    let arc_cx = -1.6_f32;
+    let arc_cy = 5.0_f32;
+    let arc_r = 4.2_f32;
+    let rot60_cos = 0.5_f32;
+    let rot60_sin = 3.0_f32.sqrt() * 0.5;
+    let c2x = arc_cx * rot60_cos - arc_cy * rot60_sin;
+    let c2y = arc_cx * rot60_sin + arc_cy * rot60_cos;
+    let dx = c2x - arc_cx;
+    let dy = c2y - arc_cy;
+    let dist = dx.hypot(dy);
+    let mut base_angle = dy.atan2(dx);
+    if base_angle < 0.0 {
+        base_angle += std::f32::consts::TAU;
+    }
+    let end_angle = base_angle - (dist / (2.0 * arc_r)).clamp(-1.0, 1.0).acos();
+    let segments = 16usize;
+
+    unsafe {
+        for k in 0..6 {
+            let rot = (k as f32) * (std::f32::consts::TAU / 6.0);
+            let (sin_r, cos_r) = rot.sin_cos();
+            let to_screen = |mx: f32, my: f32| D2D_POINT_2F {
+                x: 12.0 + (mx * cos_r - my * sin_r),
+                y: 12.0 - (mx * sin_r + my * cos_r),
+            };
+
+            sink.BeginFigure(to_screen(2.6, -1.501), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(to_screen(2.6, 5.0));
+            for step in 1..=segments {
+                let theta = end_angle * (step as f32) / (segments as f32);
+                let (sin_t, cos_t) = theta.sin_cos();
+                sink.AddLine(to_screen(arc_cx + arc_r * cos_t, arc_cy + arc_r * sin_t));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        sink.Close()
+            .map_err(|e| format!("GeometrySink Close failed: {e}"))?;
+    }
+
+    Ok(geo)
+}
+
+fn build_claude_icon(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry, String> {
+    let geo = unsafe {
+        factory
+            .CreatePathGeometry()
+            .map_err(|e| format!("CreatePathGeometry failed: {e}"))?
+    };
+    let sink = unsafe {
+        geo.Open()
+            .map_err(|e| format!("GeometrySink Open failed: {e}"))?
+    };
+
+    let rays = 10usize;
+    let step = std::f32::consts::TAU / (rays as f32);
+    let half_step = step * 0.5;
+    let r_in = 3.0_f32;
+    let shoulder = 0.085_f32;
+    let to_screen = |angle: f32, radius: f32| {
+        let (sin_a, cos_a) = angle.sin_cos();
+        D2D_POINT_2F {
+            x: 12.0 + radius * cos_a,
+            y: 12.0 - radius * sin_a,
+        }
+    };
+
+    unsafe {
+        sink.BeginFigure(to_screen(0.2 - half_step, r_in), D2D1_FIGURE_BEGIN_FILLED);
+        for k in 0..rays {
+            let angle = 0.2 + (k as f32) * step;
+            let r_out = if k % 2 == 0 { 10.0 } else { 8.4 };
+            sink.AddLine(to_screen(angle - shoulder, r_out));
+            sink.AddLine(to_screen(angle, r_out + 0.5));
+            sink.AddLine(to_screen(angle + shoulder, r_out));
+            if k + 1 < rays {
+                sink.AddLine(to_screen(angle + half_step, r_in));
+            }
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()
+            .map_err(|e| format!("GeometrySink Close failed: {e}"))?;
+    }
+
+    Ok(geo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +867,65 @@ mod tests {
         let (w, h) = r.measure_text(None, true, 15.0, "100%", None);
         assert!(w > 10.0, "expected width > 10, got {w}");
         assert!(h > 10.0, "expected height > 10, got {h}");
+    }
+
+    #[test]
+    fn draws_all_provider_icons_with_visible_pixels() {
+        let mut r = D2dRenderer::new().expect("D2dRenderer::new");
+        let color = Rgba::rgb(255, 255, 255);
+        for provider in [
+            ProviderKind::Antigravity,
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+        ] {
+            let mut non_zero_alpha = 0usize;
+            r.render_to_dib(
+                24,
+                24,
+                |ctx| {
+                    ctx.draw_provider_icon(provider, 2.0, 2.0, 20.0, color);
+                    Ok(())
+                },
+                |_screen, _mem, pixels| {
+                    for px in pixels.chunks_exact(4) {
+                        if px[3] > 0 {
+                            non_zero_alpha += 1;
+                        }
+                    }
+                },
+            )
+            .expect("render_to_dib");
+            assert!(
+                non_zero_alpha > 20,
+                "expected visible icon pixels for {provider:?}, got {non_zero_alpha}"
+            );
+        }
+    }
+
+    #[test]
+    fn present_popup_completes_draw_before_before_blit_hook() {
+        let mut r = D2dRenderer::new().expect("D2dRenderer::new");
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        r.render_and_present_popup(
+            0,
+            32,
+            32,
+            |ctx| {
+                events.borrow_mut().push("draw");
+                ctx.draw_provider_icon(
+                    ProviderKind::Codex,
+                    4.0,
+                    4.0,
+                    20.0,
+                    Rgba::rgb(255, 255, 255),
+                );
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("before_blit");
+            },
+        )
+        .expect("render_and_present_popup");
+        assert_eq!(&*events.borrow(), &["draw", "before_blit"]);
     }
 }

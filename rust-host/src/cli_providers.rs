@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::config::OverlayConfig;
+use crate::discovery;
 use crate::ipc::{ExternalProviderSnapshot, ExternalProviderStatus, ProviderKind, QuotaWindow};
 use crate::reset_time::{format_rfc3339_utc, now_utc_ms, parse_reset_time};
 
@@ -18,6 +20,9 @@ const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const MISSING_BINARY_RETRY_SECS: u64 = 600;
+const CLAUDE_USAGE_SETTINGS_JSON: &str =
+    r#"{"env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":""}}"#;
+const CLAUDE_PROBE_SETTINGS_FILENAME: &str = "cockpit-overlay-claude-probe-settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalProvidersConfig {
@@ -40,6 +45,14 @@ impl From<&OverlayConfig> for ExternalProvidersConfig {
             claude_cli_path: cfg.claude_cli_path.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCliProvider {
+    pub provider: ProviderKind,
+    pub display_name: String,
+    pub binary_path: PathBuf,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,14 +137,16 @@ fn cleanup_child(child: &mut Child, stdin: Option<ChildStdin>, mut reader: Child
     }
 }
 
-fn build_cli_command(exe_path: &Path, args: &[&str]) -> Command {
-    let is_batch = exe_path
+fn is_batch_script(exe_path: &Path) -> bool {
+    exe_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
 
-    let mut cmd = if is_batch {
+fn build_cli_command(exe_path: &Path, args: &[&str]) -> Command {
+    let mut cmd = if is_batch_script(exe_path) {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(exe_path);
         for a in args {
@@ -146,6 +161,191 @@ fn build_cli_command(exe_path: &Path, args: &[&str]) -> Command {
 
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+fn claude_usage_args(is_batch: bool, settings_file: Option<&Path>) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--no-session-persistence".to_string(),
+        "--disable-slash-commands".to_string(),
+        "--strict-mcp-config".to_string(),
+        "--tools".to_string(),
+        String::new(),
+    ];
+    if !is_batch {
+        args.push("--settings".to_string());
+        args.push(CLAUDE_USAGE_SETTINGS_JSON.to_string());
+    } else if let Some(path) = settings_file {
+        args.push("--settings".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    } else {
+        args.push("--setting-sources".to_string());
+        args.push(String::new());
+    }
+    args
+}
+
+fn ensure_claude_probe_settings_file() -> Option<PathBuf> {
+    let path = std::env::temp_dir().join(CLAUDE_PROBE_SETTINGS_FILENAME);
+    if fs::read_to_string(&path).ok().as_deref() == Some(CLAUDE_USAGE_SETTINGS_JSON) {
+        return Some(path);
+    }
+    fs::write(&path, CLAUDE_USAGE_SETTINGS_JSON).ok()?;
+    Some(path)
+}
+
+fn build_claude_usage_command(exe_path: &Path) -> Command {
+    let is_batch = is_batch_script(exe_path);
+    let settings_file = if is_batch {
+        ensure_claude_probe_settings_file()
+    } else {
+        None
+    };
+    let args = claude_usage_args(is_batch, settings_file.as_deref());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cmd = build_cli_command(exe_path, &arg_refs);
+
+    // Always clear any inherited env block; `--settings` overrides user settings.json.
+    cmd.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+    if is_batch && settings_file.is_none() {
+        cmd.env("DISABLE_TELEMETRY", "1")
+            .env("DISABLE_ERROR_REPORTING", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
+            .env("DO_NOT_TRACK", "1");
+    }
+    cmd
+}
+
+pub fn build_detected_cli_providers(
+    antigravity_source: Option<PathBuf>,
+    codex_bin: Option<PathBuf>,
+    claude_bin: Option<PathBuf>,
+    antigravity_enabled: bool,
+    codex_enabled: bool,
+    claude_enabled: bool,
+) -> Vec<DetectedCliProvider> {
+    let mut out = Vec::new();
+    if let Some(binary_path) = antigravity_source {
+        out.push(DetectedCliProvider {
+            provider: ProviderKind::Antigravity,
+            display_name: ProviderKind::Antigravity.display_name().to_string(),
+            binary_path,
+            enabled: antigravity_enabled,
+        });
+    }
+    if let Some(binary_path) = codex_bin {
+        out.push(DetectedCliProvider {
+            provider: ProviderKind::Codex,
+            display_name: ProviderKind::Codex.display_name().to_string(),
+            binary_path,
+            enabled: codex_enabled,
+        });
+    }
+    if let Some(binary_path) = claude_bin {
+        out.push(DetectedCliProvider {
+            provider: ProviderKind::Claude,
+            display_name: ProviderKind::Claude.display_name().to_string(),
+            binary_path,
+            enabled: claude_enabled,
+        });
+    }
+    out
+}
+
+pub fn detect_installed_cli_providers(cfg: &OverlayConfig) -> Vec<DetectedCliProvider> {
+    let antigravity_source = detect_antigravity_presence(cfg);
+    let codex_bin = resolve_codex_binary(cfg.codex_cli_path.as_deref()).filter(|p| p.is_file());
+    let claude_bin = resolve_claude_binary(cfg.claude_cli_path.as_deref()).filter(|p| p.is_file());
+    build_detected_cli_providers(
+        antigravity_source,
+        codex_bin,
+        claude_bin,
+        cfg.antigravity_enabled,
+        cfg.codex_enabled,
+        cfg.claude_enabled,
+    )
+}
+
+pub fn resolve_antigravity_binary() -> Option<PathBuf> {
+    let mut fallbacks = Vec::new();
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        fallbacks.push(
+            PathBuf::from(local_app)
+                .join("agy")
+                .join("bin")
+                .join("agy.exe"),
+        );
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        fallbacks.push(
+            PathBuf::from(profile)
+                .join(".local")
+                .join("bin")
+                .join("agy.exe"),
+        );
+    }
+    if let Ok(app_data) = std::env::var("APPDATA") {
+        fallbacks.push(PathBuf::from(app_data).join("npm").join("agy.cmd"));
+    }
+
+    resolve_binary_in_path_or_fallbacks(&["agy.exe", "agy.cmd"], &fallbacks)
+}
+
+pub fn detect_antigravity_presence(cfg: &OverlayConfig) -> Option<PathBuf> {
+    let home = discovery::user_profile_dir();
+    let env_dir = std::env::var(discovery::DATA_DIR_ENV_VAR).ok();
+    detect_antigravity_presence_with(
+        cfg,
+        home.as_deref(),
+        env_dir.as_deref(),
+        resolve_antigravity_binary(),
+    )
+}
+
+fn detect_antigravity_presence_with(
+    cfg: &OverlayConfig,
+    home: Option<&Path>,
+    env_dir: Option<&str>,
+    agy_bin: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(d) = discovery::discover(home, env_dir, cfg.cockpit_data_dir.as_deref()) {
+        return Some(d.server_json_path);
+    }
+    if let Some(bin) = agy_bin.filter(|p| p.is_file()) {
+        return Some(bin);
+    }
+    for dir_opt in [
+        &cfg.cockpit_data_dir,
+        &cfg.antigravity_data_dir,
+        &cfg.antigravity_cli_data_dir,
+    ] {
+        if let Some(raw) = dir_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(h) = home {
+        let candidates = [
+            h.join(".cockpit_tools"),
+            h.join(".antigravity_cockpit"),
+            h.join(".gemini").join("antigravity"),
+            h.join(".gemini").join("antigravity-cli"),
+        ];
+        for p in candidates {
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 pub fn resolve_codex_binary(override_path: Option<&str>) -> Option<PathBuf> {
@@ -788,20 +988,7 @@ pub fn probe_claude(exe_path: &Path, cached_identity: &mut Option<ClaudeIdentity
         }
     }
 
-    let args = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--no-session-persistence",
-        "--disable-slash-commands",
-        "--strict-mcp-config",
-        "--tools",
-        "",
-    ];
-    let mut cmd = build_cli_command(exe_path, &args);
+    let mut cmd = build_claude_usage_command(exe_path);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1287,18 +1474,18 @@ impl ExternalProvidersHandle {
     }
 
     pub fn update_config(&self, cfg: ExternalProvidersConfig) {
-        wake_worker(&self.codex_ctrl, |s| {
-            s.enabled = cfg.codex_enabled;
-            s.interval_secs = cfg.codex_poll_interval_secs;
-            s.cli_path = cfg.codex_cli_path;
-            s.config_changed = true;
-        });
-        wake_worker(&self.claude_ctrl, |s| {
-            s.enabled = cfg.claude_enabled;
-            s.interval_secs = cfg.claude_poll_interval_secs;
-            s.cli_path = cfg.claude_cli_path;
-            s.config_changed = true;
-        });
+        wake_worker_if_config_changed(
+            &self.codex_ctrl,
+            cfg.codex_enabled,
+            cfg.codex_poll_interval_secs,
+            cfg.codex_cli_path,
+        );
+        wake_worker_if_config_changed(
+            &self.claude_ctrl,
+            cfg.claude_enabled,
+            cfg.claude_poll_interval_secs,
+            cfg.claude_cli_path,
+        );
     }
 
     pub fn shutdown(&mut self) {
@@ -1328,6 +1515,29 @@ where
         update(&mut guard);
         cvar.notify_all();
     }
+}
+
+fn wake_worker_if_config_changed(
+    pair: &Arc<(Mutex<WorkerControl>, Condvar)>,
+    enabled: bool,
+    interval_secs: u64,
+    cli_path: Option<String>,
+) -> bool {
+    let (lock, cvar) = &**pair;
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    let changed =
+        guard.enabled != enabled || guard.interval_secs != interval_secs || guard.cli_path != cli_path;
+    if !changed {
+        return false;
+    }
+    guard.enabled = enabled;
+    guard.interval_secs = interval_secs;
+    guard.cli_path = cli_path;
+    guard.config_changed = true;
+    cvar.notify_all();
+    true
 }
 
 fn emit_snapshot(
@@ -1466,6 +1676,17 @@ fn run_worker(
                 None,
             )),
         };
+
+        {
+            let (lock, _) = &*ctrl;
+            let guard = lock.lock().unwrap();
+            if guard.shutdown {
+                break;
+            }
+            if !guard.enabled {
+                continue;
+            }
+        }
 
         let (next_snap, wait_dur) = apply_probe_outcome(
             &mut prev_good,
@@ -1743,5 +1964,180 @@ mod tests {
             &mut errs,
         );
         assert_eq!(d3, Duration::from_secs(1200));
+    }
+
+    #[test]
+    fn claude_usage_args_include_settings_override_without_breaking_cmd_wrappers() {
+        let exe_args = claude_usage_args(false, None);
+        let idx = exe_args.iter().position(|a| a == "--settings").unwrap();
+        assert_eq!(exe_args[idx + 1], CLAUDE_USAGE_SETTINGS_JSON);
+        assert!(!exe_args.iter().any(|a| a == "--setting-sources"));
+
+        let settings_path = Path::new(r"C:\Temp\claude-probe.json");
+        let cmd_args = claude_usage_args(true, Some(settings_path));
+        let cmd_idx = cmd_args.iter().position(|a| a == "--settings").unwrap();
+        assert_eq!(cmd_args[cmd_idx + 1], r"C:\Temp\claude-probe.json");
+
+        let fallback_args = claude_usage_args(true, None);
+        let src_idx = fallback_args
+            .iter()
+            .position(|a| a == "--setting-sources")
+            .unwrap();
+        assert_eq!(fallback_args[src_idx + 1], "");
+        assert!(!fallback_args.iter().any(|a| a == "--settings"));
+    }
+
+    #[test]
+    fn builds_detected_cli_providers_with_enabled_flags() {
+        let all_three = build_detected_cli_providers(
+            Some(PathBuf::from(r"C:\Users\me\.cockpit_tools\server.json")),
+            Some(PathBuf::from(r"C:\bin\codex.exe")),
+            Some(PathBuf::from(r"C:\bin\claude.exe")),
+            false,
+            true,
+            false,
+        );
+        assert_eq!(all_three.len(), 3);
+        assert_eq!(all_three[0].provider, ProviderKind::Antigravity);
+        assert_eq!(all_three[0].display_name, "Antigravity");
+        assert!(!all_three[0].enabled);
+        assert_eq!(all_three[1].provider, ProviderKind::Codex);
+        assert_eq!(all_three[1].display_name, "Codex");
+        assert!(all_three[1].enabled);
+        assert_eq!(all_three[2].provider, ProviderKind::Claude);
+        assert_eq!(all_three[2].display_name, "Claude");
+        assert!(!all_three[2].enabled);
+
+        let only_codex = build_detected_cli_providers(
+            None,
+            Some(PathBuf::from(r"C:\bin\codex.exe")),
+            None,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(only_codex.len(), 1);
+        assert_eq!(only_codex[0].provider, ProviderKind::Codex);
+        assert!(!only_codex[0].enabled);
+
+        let only_claude = build_detected_cli_providers(
+            None,
+            None,
+            Some(PathBuf::from(r"C:\bin\claude.exe")),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(only_claude.len(), 1);
+        assert_eq!(only_claude[0].provider, ProviderKind::Claude);
+
+        let only_antigravity = build_detected_cli_providers(
+            Some(PathBuf::from(r"C:\bin\agy.exe")),
+            None,
+            None,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(only_antigravity.len(), 1);
+        assert_eq!(only_antigravity[0].provider, ProviderKind::Antigravity);
+        assert!(only_antigravity[0].enabled);
+
+        let none = build_detected_cli_providers(None, None, None, true, true, true);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn detect_installed_cli_providers_and_antigravity_presence() {
+        let dir = std::env::temp_dir().join(format!(
+            "cockpit_cli_detect_{}",
+            crate::reset_time::now_utc_ms()
+        ));
+        let empty_home = dir.join("empty_home");
+        let cockpit_dir = dir.join("cockpit");
+        fs::create_dir_all(&empty_home).unwrap();
+        fs::create_dir_all(&cockpit_dir).unwrap();
+
+        let server_json = cockpit_dir.join("server.json");
+        fs::write(
+            &server_json,
+            r#"{"ws_port":19528,"started_at":100,"auth_token":"tok","automation_version":1}"#,
+        )
+        .unwrap();
+
+        let fake_codex = dir.join("codex.exe");
+        fs::write(&fake_codex, b"").unwrap();
+        let fake_agy = dir.join("agy.exe");
+        fs::write(&fake_agy, b"").unwrap();
+        let missing_claude = dir.join("missing_claude.exe");
+
+        let mut cfg = OverlayConfig::default();
+        cfg.cockpit_data_dir = Some(cockpit_dir.to_string_lossy().into_owned());
+        cfg.codex_cli_path = Some(fake_codex.to_string_lossy().into_owned());
+        cfg.claude_cli_path = Some(missing_claude.to_string_lossy().into_owned());
+        cfg.antigravity_enabled = false;
+        cfg.codex_enabled = false;
+        cfg.claude_enabled = true;
+
+        let detected = detect_installed_cli_providers(&cfg);
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[0].provider, ProviderKind::Antigravity);
+        assert_eq!(detected[0].binary_path, server_json);
+        assert!(!detected[0].enabled);
+        assert_eq!(detected[1].provider, ProviderKind::Codex);
+        assert_eq!(detected[1].binary_path, fake_codex);
+        assert!(!detected[1].enabled);
+
+        // Verify isolated presence detection across server.json, agy binary, data dirs, and none
+        let mut isolated_cfg = OverlayConfig::default();
+        assert_eq!(
+            detect_antigravity_presence_with(&isolated_cfg, Some(&empty_home), None, None),
+            None
+        );
+        assert_eq!(
+            detect_antigravity_presence_with(
+                &isolated_cfg,
+                Some(&empty_home),
+                None,
+                Some(fake_agy.clone())
+            ),
+            Some(fake_agy)
+        );
+        let gemini_dir = empty_home.join(".gemini").join("antigravity");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        assert_eq!(
+            detect_antigravity_presence_with(&isolated_cfg, Some(&empty_home), None, None),
+            Some(gemini_dir)
+        );
+        isolated_cfg.cockpit_data_dir = Some(cockpit_dir.to_string_lossy().into_owned());
+        assert_eq!(
+            detect_antigravity_presence_with(&isolated_cfg, Some(&empty_home), None, None),
+            Some(server_json)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_worker_if_config_changed_only_wakes_on_real_diff() {
+        let ctrl = Arc::new((
+            Mutex::new(WorkerControl {
+                enabled: true,
+                interval_secs: 120,
+                cli_path: None,
+                refresh_requested: false,
+                config_changed: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        assert!(!wake_worker_if_config_changed(&ctrl, true, 120, None));
+        assert!(!ctrl.0.lock().unwrap().config_changed);
+
+        assert!(wake_worker_if_config_changed(&ctrl, false, 120, None));
+        let guard = ctrl.0.lock().unwrap();
+        assert!(guard.config_changed);
+        assert!(!guard.enabled);
     }
 }

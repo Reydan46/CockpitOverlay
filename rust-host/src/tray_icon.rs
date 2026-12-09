@@ -17,7 +17,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
-use crate::ipc::{ConnectionState, ExternalProviderSnapshot, OverlaySnapshot};
+use crate::cli_providers::DetectedCliProvider;
+use crate::ipc::{
+    ConnectionState, ExternalProviderSnapshot, ExternalProviderStatus, OverlaySnapshot,
+    ProviderKind,
+};
 use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 use crate::taskbar_discovery::TaskbarTarget;
 
@@ -35,11 +39,13 @@ const CMD_PIN: u32 = 1007;
 const CMD_FIXED_POSITION: u32 = 1008;
 const CMD_CENTER_WIDGET: u32 = 1009;
 const CMD_DISPLAY_BASE: u32 = 2000;
+const CMD_PROVIDER_BASE: u32 = 3000;
+const CMD_WIDGET_PROVIDER_BASE: u32 = 4000;
 
 static APP_ICO_BYTES: &[u8] = include_bytes!("../../Assets/app.ico");
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     TogglePopup,
     OpenTokenUsage,
@@ -50,6 +56,8 @@ pub enum TrayEvent {
     CenterWidget,
     OpenWidgetAppearance,
     DisplayToggled { device_name: String, enabled: bool },
+    ProviderToggled { provider: ProviderKind, enabled: bool },
+    WidgetProviderToggled { provider: ProviderKind, enabled: bool },
     ToggleAutostart,
     MenuOpened,
     Exit,
@@ -69,8 +77,8 @@ struct TrayInner {
     hicon: isize,
     taskbar_created_msg: u32,
     app_version: String,
-    account_text: String,
-    quota_text: String,
+    account_text: Option<String>,
+    quota_text: Option<String>,
     extra_menu_lines: Vec<String>,
     tooltip_text: String,
     refresh_enabled: bool,
@@ -80,6 +88,8 @@ struct TrayInner {
     autostart: bool,
     is_menu_open: bool,
     displays: Vec<(String, String, bool)>,
+    providers: Vec<(ProviderKind, String, bool)>,
+    widget_providers: Vec<(ProviderKind, String, bool, bool)>,
 }
 
 pub struct TrayIcon {
@@ -121,8 +131,8 @@ impl TrayIcon {
             hicon,
             taskbar_created_msg,
             app_version: app_version.to_string(),
-            account_text: "Antigravity: —".to_string(),
-            quota_text: "Quotas: —".to_string(),
+            account_text: Some("Antigravity: —".to_string()),
+            quota_text: Some("Quotas: —".to_string()),
             extra_menu_lines: Vec::new(),
             tooltip_text: initial_tip,
             refresh_enabled: false,
@@ -132,6 +142,8 @@ impl TrayIcon {
             autostart: false,
             is_menu_open: false,
             displays: Vec::new(),
+            providers: Vec::new(),
+            widget_providers: Vec::new(),
         }));
 
         if hwnd != 0 {
@@ -163,8 +175,37 @@ impl TrayIcon {
         self.inner.borrow_mut().displays = updated;
     }
 
+    pub fn update_providers(&self, providers: &[DetectedCliProvider]) {
+        let updated: Vec<(ProviderKind, String, bool)> = providers
+            .iter()
+            .map(|p| (p.provider, escape_menu_text(&p.display_name), p.enabled))
+            .collect();
+        self.inner.borrow_mut().providers = updated;
+    }
+
+    pub fn update_widget_providers<F>(&self, providers: &[DetectedCliProvider], is_widget_enabled: F)
+    where
+        F: Fn(ProviderKind) -> bool,
+    {
+        let updated: Vec<(ProviderKind, String, bool, bool)> = providers
+            .iter()
+            .map(|p| {
+                let available = p.enabled;
+                let checked = available && is_widget_enabled(p.provider);
+                let label = if available {
+                    escape_menu_text(&p.display_name)
+                } else {
+                    escape_menu_text(&format!("{} (disabled)", p.display_name))
+                };
+                (p.provider, label, checked, available)
+            })
+            .collect();
+        self.inner.borrow_mut().widget_providers = updated;
+    }
+
     pub fn update_state(
         &self,
+        antigravity_enabled: bool,
         snapshot: &OverlaySnapshot,
         external_providers: &[ExternalProviderSnapshot],
         is_refreshing: bool,
@@ -179,111 +220,20 @@ impl TrayIcon {
         inner.widget_fixed_position = widget_fixed_position;
         inner.autostart = autostart;
 
-        let any_ext_visible = external_providers.iter().any(|p| p.is_visible());
-        let any_ext_refreshing = external_providers.iter().any(|p| p.is_refreshing);
-        inner.refresh_enabled =
-            (snapshot.state == ConnectionState::Connected || any_ext_visible)
-                && !is_refreshing
-                && !any_ext_refreshing;
+        let summary = build_tray_summary(
+            &inner.app_version,
+            antigravity_enabled,
+            snapshot,
+            external_providers,
+            is_refreshing,
+        );
+        inner.refresh_enabled = summary.refresh_enabled;
+        inner.account_text = summary.account_text;
+        inner.quota_text = summary.quota_text;
+        inner.extra_menu_lines = summary.extra_menu_lines;
 
-        let mut extra_menu_lines = Vec::new();
-        let mut tip_extra_parts = Vec::new();
-        for ext in external_providers {
-            if !ext.is_visible() || !ext.has_quotas() {
-                continue;
-            }
-            let tier = ext
-                .subscription_tier
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|t| format!(" [{}]", t.to_ascii_uppercase()))
-                .unwrap_or_default();
-
-            let mut menu_parts = Vec::new();
-            let mut tip_parts = Vec::new();
-            if let Some(ref w) = ext.five_hour {
-                menu_parts.push(format!("5h {}%", w.percentage));
-                tip_parts.push(format!("5h {}%", w.percentage));
-            }
-            if let Some(ref w) = ext.weekly {
-                menu_parts.push(format!("Week {}%", w.percentage));
-                tip_parts.push(format!("W {}%", w.percentage));
-            }
-            if menu_parts.is_empty() {
-                if let Some(ex) = ext.extra_windows.first() {
-                    menu_parts.push(format!("{} {}%", ex.label, ex.percentage));
-                    tip_parts.push(format!("{} {}%", ex.label, ex.percentage));
-                }
-            }
-            if !menu_parts.is_empty() {
-                extra_menu_lines.push(escape_menu_text(&format!(
-                    "{}{}: {}",
-                    ext.display_name,
-                    tier,
-                    menu_parts.join("  •  ")
-                )));
-                tip_extra_parts.push(format!("{}: {}", ext.display_name, tip_parts.join(" ")));
-            }
-        }
-        inner.extra_menu_lines = extra_menu_lines;
-
-        let base_tip = if snapshot.state != ConnectionState::Connected {
-            let status = snapshot
-                .status_message
-                .as_deref()
-                .unwrap_or("Waiting for Cockpit Tools");
-            inner.account_text = "Antigravity: offline".to_string();
-            inner.quota_text = escape_menu_text(status);
-            format!(
-                "CockpitOverlay v{} — {}",
-                inner.app_version,
-                snapshot.status_message.as_deref().unwrap_or("offline")
-            )
-        } else if let Some(ref active) = snapshot.active_account {
-            let tier = active
-                .subscription_tier
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|t| format!(" [{t}]"))
-                .unwrap_or_default();
-            inner.account_text = escape_menu_text(&format!("{}{tier}", active.email));
-
-            let now = now_utc_ms();
-            let s5 = active
-                .five_hour
-                .as_ref()
-                .map(|w| {
-                    let cd = format_compact(parse_reset_time(w.reset_at.as_deref()), now);
-                    format!("5h: {}% ({cd})", w.percentage)
-                })
-                .unwrap_or_else(|| "5h: —".to_string());
-            let sw = active
-                .weekly
-                .as_ref()
-                .map(|w| {
-                    let cd = format_compact(parse_reset_time(w.reset_at.as_deref()), now);
-                    format!("Week: {}% ({cd})", w.percentage)
-                })
-                .unwrap_or_else(|| "Week: —".to_string());
-
-            inner.quota_text = escape_menu_text(&format!("{s5}  •  {sw}"));
-            format!("{}\n{s5} | {sw}", active.email)
-        } else {
-            inner.account_text = "Antigravity: no accounts".to_string();
-            inner.quota_text = "Quotas: —".to_string();
-            "CockpitOverlay — no accounts".to_string()
-        };
-
-        let next_tip = if tip_extra_parts.is_empty() {
-            truncate_tooltip(&base_tip)
-        } else {
-            truncate_tooltip(&format!("{base_tip}\n{}", tip_extra_parts.join(" | ")))
-        };
-
-        if inner.tooltip_text != next_tip {
-            inner.tooltip_text = next_tip;
+        if inner.tooltip_text != summary.tooltip_text {
+            inner.tooltip_text = summary.tooltip_text;
             if inner.hwnd != 0 {
                 inner.update_tooltip();
             }
@@ -294,7 +244,7 @@ impl TrayIcon {
     where
         F: FnOnce(),
     {
-        show_menu_internal(&self.inner, Some(on_menu_opening));
+        show_menu_internal(&self.inner, on_menu_opening);
     }
 }
 
@@ -328,7 +278,7 @@ impl Drop for TrayIcon {
     }
 }
 
-fn show_menu_internal<F>(inner_rc: &Rc<RefCell<TrayInner>>, on_menu_opening: Option<F>)
+fn show_menu_internal<F>(inner_rc: &Rc<RefCell<TrayInner>>, on_menu_opening: F)
 where
     F: FnOnce(),
 {
@@ -352,17 +302,36 @@ where
         )
     };
 
-    if let Some(cb) = on_menu_opening {
-        cb();
-    } else {
-        PENDING_TRAY_EVENTS.with(|q| q.borrow_mut().push(TrayEvent::MenuOpened));
-    }
+    on_menu_opening();
 
-    let display_snapshot = inner_rc.borrow().displays.clone();
+    let (display_snapshot, provider_snapshot, widget_provider_snapshot) = {
+        let inner = inner_rc.borrow();
+        (
+            inner.displays.clone(),
+            inner.providers.clone(),
+            inner.widget_providers.clone(),
+        )
+    };
 
     let hmenu = unsafe { CreatePopupMenu() };
     let hdisplays = unsafe { CreatePopupMenu() };
-    if hmenu.is_null() || hdisplays.is_null() {
+    let hproviders = unsafe { CreatePopupMenu() };
+    let hwidget_providers = unsafe { CreatePopupMenu() };
+    if hmenu.is_null()
+        || hdisplays.is_null()
+        || hproviders.is_null()
+        || hwidget_providers.is_null()
+    {
+        if !hwidget_providers.is_null() {
+            unsafe {
+                DestroyMenu(hwidget_providers);
+            }
+        }
+        if !hproviders.is_null() {
+            unsafe {
+                DestroyMenu(hproviders);
+            }
+        }
         if !hdisplays.is_null() {
             unsafe {
                 DestroyMenu(hdisplays);
@@ -390,8 +359,16 @@ where
         0,
         &format!("CockpitOverlay v{app_ver}"),
     );
-    append_str(hmenu, MF_STRING | MF_GRAYED, 0, &acc_text);
-    append_str(hmenu, MF_STRING | MF_GRAYED, 0, &q_text);
+    if let Some(ref line) = acc_text {
+        if !line.is_empty() {
+            append_str(hmenu, MF_STRING | MF_GRAYED, 0, line);
+        }
+    }
+    if let Some(ref line) = q_text {
+        if !line.is_empty() {
+            append_str(hmenu, MF_STRING | MF_GRAYED, 0, line);
+        }
+    }
     for line in &extra_lines {
         append_str(hmenu, MF_STRING | MF_GRAYED, 0, line);
     }
@@ -406,12 +383,65 @@ where
         CMD_REFRESH as usize,
         "Refresh quotas",
     );
+
+    if provider_snapshot.is_empty() {
+        append_str(hproviders, MF_STRING | MF_GRAYED, 0, "No providers found");
+    } else {
+        for (idx, (_, label, enabled)) in provider_snapshot.iter().enumerate() {
+            let flags = MF_STRING | if *enabled { MF_CHECKED } else { 0 };
+            append_str(hproviders, flags, (CMD_PROVIDER_BASE as usize) + idx, label);
+        }
+    }
+
+    let providers_title = to_wide("Providers");
+    let providers_attached = unsafe {
+        AppendMenuW(
+            hmenu,
+            MF_POPUP,
+            hproviders as usize,
+            providers_title.as_ptr(),
+        ) != 0
+    };
+
     append_str(
         hmenu,
         MF_STRING | if widget_on { MF_CHECKED } else { 0 },
         CMD_WIDGET as usize,
         "Taskbar widget",
     );
+
+    if widget_provider_snapshot.is_empty() {
+        append_str(
+            hwidget_providers,
+            MF_STRING | MF_GRAYED,
+            0,
+            "No providers found",
+        );
+    } else {
+        for (idx, (_, label, checked, available)) in widget_provider_snapshot.iter().enumerate() {
+            if *available {
+                let flags = MF_STRING | if *checked { MF_CHECKED } else { 0 };
+                append_str(
+                    hwidget_providers,
+                    flags,
+                    (CMD_WIDGET_PROVIDER_BASE as usize) + idx,
+                    label,
+                );
+            } else {
+                append_str(hwidget_providers, MF_STRING | MF_GRAYED, 0, label);
+            }
+        }
+    }
+
+    let widget_providers_title = to_wide("Widget providers");
+    let widget_providers_attached = unsafe {
+        AppendMenuW(
+            hmenu,
+            MF_POPUP,
+            hwidget_providers as usize,
+            widget_providers_title.as_ptr(),
+        ) != 0
+    };
 
     if display_snapshot.is_empty() {
         append_str(hdisplays, MF_STRING | MF_GRAYED, 0, "No taskbars found");
@@ -423,7 +453,7 @@ where
     }
 
     let displays_title = to_wide("Displays");
-    let attached = unsafe {
+    let displays_attached = unsafe {
         AppendMenuW(
             hmenu,
             MF_POPUP,
@@ -484,7 +514,13 @@ where
     } as u32;
     unsafe {
         PostMessageW(hwnd as _, WM_NULL, 0, 0);
-        if !attached {
+        if !widget_providers_attached {
+            DestroyMenu(hwidget_providers);
+        }
+        if !providers_attached {
+            DestroyMenu(hproviders);
+        }
+        if !displays_attached {
             DestroyMenu(hdisplays);
         }
         DestroyMenu(hmenu);
@@ -496,7 +532,206 @@ where
         return;
     }
 
-    let ev = match cmd {
+    if let Some(e) = resolve_menu_command(
+        cmd,
+        &display_snapshot,
+        &provider_snapshot,
+        &widget_provider_snapshot,
+    ) {
+        PENDING_TRAY_EVENTS.with(|q| q.borrow_mut().push(e));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraySummary {
+    refresh_enabled: bool,
+    account_text: Option<String>,
+    quota_text: Option<String>,
+    extra_menu_lines: Vec<String>,
+    tooltip_text: String,
+}
+
+fn build_tray_summary(
+    app_version: &str,
+    antigravity_enabled: bool,
+    snapshot: &OverlaySnapshot,
+    external_providers: &[ExternalProviderSnapshot],
+    is_refreshing: bool,
+) -> TraySummary {
+    let any_ext_visible = external_providers.iter().any(|p| p.is_visible());
+    let any_ext_refreshing = external_providers.iter().any(|p| p.is_refreshing);
+    let refresh_enabled = ((antigravity_enabled && snapshot.state == ConnectionState::Connected)
+        || any_ext_visible)
+        && !(antigravity_enabled && is_refreshing)
+        && !any_ext_refreshing;
+
+    let mut extra_menu_lines = Vec::new();
+    let mut tip_extra_parts = Vec::new();
+    for ext in external_providers {
+        if !ext.is_visible() || !ext.has_quotas() {
+            continue;
+        }
+        let tier = ext
+            .subscription_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| format!(" [{}]", t.to_ascii_uppercase()))
+            .unwrap_or_default();
+
+        let mut menu_parts = Vec::new();
+        let mut tip_parts = Vec::new();
+        if let Some(ref w) = ext.five_hour {
+            menu_parts.push(format!("5h {}%", w.percentage));
+            tip_parts.push(format!("5h {}%", w.percentage));
+        }
+        if let Some(ref w) = ext.weekly {
+            menu_parts.push(format!("Week {}%", w.percentage));
+            tip_parts.push(format!("W {}%", w.percentage));
+        }
+        if menu_parts.is_empty() {
+            if let Some(ex) = ext.extra_windows.first() {
+                menu_parts.push(format!("{} {}%", ex.label, ex.percentage));
+                tip_parts.push(format!("{} {}%", ex.label, ex.percentage));
+            }
+        }
+        if !menu_parts.is_empty() {
+            extra_menu_lines.push(escape_menu_text(&format!(
+                "{}{}: {}",
+                ext.display_name,
+                tier,
+                menu_parts.join("  •  ")
+            )));
+            tip_extra_parts.push(format!("{}: {}", ext.display_name, tip_parts.join(" ")));
+        }
+    }
+
+    if !antigravity_enabled {
+        if !extra_menu_lines.is_empty() {
+            let tooltip_text = truncate_tooltip(&format!(
+                "CockpitOverlay v{app_version}\n{}",
+                tip_extra_parts.join(" | ")
+            ));
+            return TraySummary {
+                refresh_enabled,
+                account_text: None,
+                quota_text: None,
+                extra_menu_lines,
+                tooltip_text,
+            };
+        }
+
+        if let Some(first_vis) = external_providers.iter().find(|p| p.is_visible()) {
+            let status = match first_vis.status {
+                ExternalProviderStatus::Loading => "loading…",
+                ExternalProviderStatus::SignedOut => "signed out",
+                ExternalProviderStatus::Error => "error",
+                ExternalProviderStatus::Unsupported => "no limits",
+                ExternalProviderStatus::Ready => "ready",
+                _ => "unavailable",
+            };
+            return TraySummary {
+                refresh_enabled,
+                account_text: Some(escape_menu_text(&format!(
+                    "{}: {status}",
+                    first_vis.display_name
+                ))),
+                quota_text: None,
+                extra_menu_lines,
+                tooltip_text: truncate_tooltip(&format!(
+                    "CockpitOverlay v{app_version} — {}: {status}",
+                    first_vis.display_name
+                )),
+            };
+        }
+
+        return TraySummary {
+            refresh_enabled,
+            account_text: Some("No quota providers enabled".to_string()),
+            quota_text: None,
+            extra_menu_lines,
+            tooltip_text: truncate_tooltip(&format!(
+                "CockpitOverlay v{app_version} — no providers enabled"
+            )),
+        };
+    }
+
+    let (account_text, quota_text, base_tip) = if snapshot.state != ConnectionState::Connected {
+        let status = snapshot
+            .status_message
+            .as_deref()
+            .unwrap_or("Waiting for Cockpit Tools");
+        (
+            Some("Antigravity: offline".to_string()),
+            Some(escape_menu_text(status)),
+            format!(
+                "CockpitOverlay v{app_version} — {}",
+                snapshot.status_message.as_deref().unwrap_or("offline")
+            ),
+        )
+    } else if let Some(ref active) = snapshot.active_account {
+        let tier = active
+            .subscription_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
+        let acc_line = escape_menu_text(&format!("{}{tier}", active.email));
+
+        let now = now_utc_ms();
+        let s5 = active
+            .five_hour
+            .as_ref()
+            .map(|w| {
+                let cd = format_compact(parse_reset_time(w.reset_at.as_deref()), now);
+                format!("5h: {}% ({cd})", w.percentage)
+            })
+            .unwrap_or_else(|| "5h: —".to_string());
+        let sw = active
+            .weekly
+            .as_ref()
+            .map(|w| {
+                let cd = format_compact(parse_reset_time(w.reset_at.as_deref()), now);
+                format!("Week: {}% ({cd})", w.percentage)
+            })
+            .unwrap_or_else(|| "Week: —".to_string());
+
+        (
+            Some(acc_line),
+            Some(escape_menu_text(&format!("{s5}  •  {sw}"))),
+            format!("{}\n{s5} | {sw}", active.email),
+        )
+    } else {
+        (
+            Some("Antigravity: no accounts".to_string()),
+            Some("Quotas: —".to_string()),
+            "CockpitOverlay — no accounts".to_string(),
+        )
+    };
+
+    let tooltip_text = if tip_extra_parts.is_empty() {
+        truncate_tooltip(&base_tip)
+    } else {
+        truncate_tooltip(&format!("{base_tip}\n{}", tip_extra_parts.join(" | ")))
+    };
+
+    TraySummary {
+        refresh_enabled,
+        account_text,
+        quota_text,
+        extra_menu_lines,
+        tooltip_text,
+    }
+}
+
+fn resolve_menu_command(
+    cmd: u32,
+    displays: &[(String, String, bool)],
+    providers: &[(ProviderKind, String, bool)],
+    widget_providers: &[(ProviderKind, String, bool, bool)],
+) -> Option<TrayEvent> {
+    match cmd {
         CMD_TOKEN_USAGE => Some(TrayEvent::OpenTokenUsage),
         CMD_REFRESH => Some(TrayEvent::ForceRefresh),
         CMD_WIDGET => Some(TrayEvent::ToggleWidget),
@@ -506,20 +741,40 @@ where
         CMD_WIDGET_APPEARANCE => Some(TrayEvent::OpenWidgetAppearance),
         CMD_AUTOSTART => Some(TrayEvent::ToggleAutostart),
         CMD_EXIT => Some(TrayEvent::Exit),
-        c if c >= CMD_DISPLAY_BASE => {
+        c if (CMD_DISPLAY_BASE..CMD_PROVIDER_BASE).contains(&c) => {
             let idx = (c - CMD_DISPLAY_BASE) as usize;
-            display_snapshot
+            displays
                 .get(idx)
                 .map(|(dev, _, enabled)| TrayEvent::DisplayToggled {
                     device_name: dev.clone(),
                     enabled: !*enabled,
                 })
         }
+        c if (CMD_PROVIDER_BASE..CMD_WIDGET_PROVIDER_BASE).contains(&c) => {
+            let idx = (c - CMD_PROVIDER_BASE) as usize;
+            providers
+                .get(idx)
+                .map(|(provider, _, enabled)| TrayEvent::ProviderToggled {
+                    provider: *provider,
+                    enabled: !*enabled,
+                })
+        }
+        c if c >= CMD_WIDGET_PROVIDER_BASE => {
+            let idx = (c - CMD_WIDGET_PROVIDER_BASE) as usize;
+            widget_providers
+                .get(idx)
+                .and_then(|(provider, _, checked, available)| {
+                    if *available {
+                        Some(TrayEvent::WidgetProviderToggled {
+                            provider: *provider,
+                            enabled: !*checked,
+                        })
+                    } else {
+                        None
+                    }
+                })
+        }
         _ => None,
-    };
-
-    if let Some(e) = ev {
-        PENDING_TRAY_EVENTS.with(|q| q.borrow_mut().push(e));
     }
 }
 
@@ -702,7 +957,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             if mouse_msg == WM_LBUTTONUP {
                 PENDING_TRAY_EVENTS.with(|q| q.borrow_mut().push(TrayEvent::TogglePopup));
             } else if mouse_msg == WM_RBUTTONUP {
-                show_menu_internal(&rc, None::<fn()>);
+                PENDING_TRAY_EVENTS.with(|q| q.borrow_mut().push(TrayEvent::MenuOpened));
             }
             return 0;
         }
@@ -717,4 +972,202 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_standard_display_and_provider_menu_commands() {
+        let displays = vec![
+            (r"\\.\DISPLAY1".to_string(), "Display 1".to_string(), true),
+            (r"\\.\DISPLAY2".to_string(), "Display 2".to_string(), false),
+        ];
+        let providers = vec![
+            (ProviderKind::Antigravity, "Antigravity".to_string(), true),
+            (ProviderKind::Codex, "Codex".to_string(), true),
+            (ProviderKind::Claude, "Claude".to_string(), false),
+        ];
+        let widget_providers = vec![
+            (
+                ProviderKind::Antigravity,
+                "Antigravity".to_string(),
+                true,
+                true,
+            ),
+            (ProviderKind::Codex, "Codex".to_string(), false, true),
+            (
+                ProviderKind::Claude,
+                "Claude (disabled)".to_string(),
+                false,
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_menu_command(CMD_REFRESH, &displays, &providers, &widget_providers),
+            Some(TrayEvent::ForceRefresh)
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_EXIT, &displays, &providers, &widget_providers),
+            Some(TrayEvent::Exit)
+        );
+
+        assert_eq!(
+            resolve_menu_command(CMD_DISPLAY_BASE, &displays, &providers, &widget_providers),
+            Some(TrayEvent::DisplayToggled {
+                device_name: r"\\.\DISPLAY1".to_string(),
+                enabled: false,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_DISPLAY_BASE + 1, &displays, &providers, &widget_providers),
+            Some(TrayEvent::DisplayToggled {
+                device_name: r"\\.\DISPLAY2".to_string(),
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_DISPLAY_BASE + 2, &displays, &providers, &widget_providers),
+            None
+        );
+
+        assert_eq!(
+            resolve_menu_command(CMD_PROVIDER_BASE, &displays, &providers, &widget_providers),
+            Some(TrayEvent::ProviderToggled {
+                provider: ProviderKind::Antigravity,
+                enabled: false,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_PROVIDER_BASE + 1, &displays, &providers, &widget_providers),
+            Some(TrayEvent::ProviderToggled {
+                provider: ProviderKind::Codex,
+                enabled: false,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_PROVIDER_BASE + 2, &displays, &providers, &widget_providers),
+            Some(TrayEvent::ProviderToggled {
+                provider: ProviderKind::Claude,
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_PROVIDER_BASE + 3, &displays, &providers, &widget_providers),
+            None
+        );
+
+        assert_eq!(
+            resolve_menu_command(
+                CMD_WIDGET_PROVIDER_BASE,
+                &displays,
+                &providers,
+                &widget_providers
+            ),
+            Some(TrayEvent::WidgetProviderToggled {
+                provider: ProviderKind::Antigravity,
+                enabled: false,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(
+                CMD_WIDGET_PROVIDER_BASE + 1,
+                &displays,
+                &providers,
+                &widget_providers
+            ),
+            Some(TrayEvent::WidgetProviderToggled {
+                provider: ProviderKind::Codex,
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            resolve_menu_command(
+                CMD_WIDGET_PROVIDER_BASE + 2,
+                &displays,
+                &providers,
+                &widget_providers
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_menu_command(
+                CMD_WIDGET_PROVIDER_BASE + 3,
+                &displays,
+                &providers,
+                &widget_providers
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn build_tray_summary_omits_antigravity_offline_when_disabled() {
+        use crate::ipc::QuotaWindow;
+
+        let offline_snap = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: Some("Antigravity disabled".into()),
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: vec![],
+        };
+
+        let mut codex = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Ready,
+            None,
+        );
+        codex.subscription_tier = Some("plus".into());
+        codex.five_hour = Some(QuotaWindow {
+            id: "codex-5h".into(),
+            label: "5h".into(),
+            percentage: 91,
+            reset_at: None,
+            is_exhausted: false,
+        });
+        codex.weekly = Some(QuotaWindow {
+            id: "codex-week".into(),
+            label: "Week".into(),
+            percentage: 71,
+            reset_at: None,
+            is_exhausted: false,
+        });
+
+        let summary_with_codex =
+            build_tray_summary("0.14.0", false, &offline_snap, &[codex], false);
+        assert!(summary_with_codex.refresh_enabled);
+        assert_eq!(summary_with_codex.account_text, None);
+        assert_eq!(summary_with_codex.quota_text, None);
+        assert_eq!(summary_with_codex.extra_menu_lines.len(), 1);
+        assert!(summary_with_codex.extra_menu_lines[0].contains("Codex [PLUS]"));
+        assert!(!summary_with_codex.tooltip_text.contains("Antigravity"));
+        assert!(summary_with_codex.tooltip_text.contains("Codex: 5h 91% W 71%"));
+
+        let loading_claude = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::Loading,
+            None,
+        );
+        let summary_loading =
+            build_tray_summary("0.14.0", false, &offline_snap, &[loading_claude], false);
+        assert!(summary_loading.refresh_enabled);
+        assert_eq!(
+            summary_loading.account_text.as_deref(),
+            Some("Claude: loading…")
+        );
+        assert_eq!(summary_loading.quota_text, None);
+
+        let summary_none = build_tray_summary("0.14.0", false, &offline_snap, &[], false);
+        assert!(!summary_none.refresh_enabled);
+        assert_eq!(
+            summary_none.account_text.as_deref(),
+            Some("No quota providers enabled")
+        );
+        assert_eq!(summary_none.quota_text, None);
+        assert!(summary_none.tooltip_text.contains("no providers enabled"));
+    }
 }
