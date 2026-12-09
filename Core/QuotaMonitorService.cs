@@ -26,6 +26,7 @@ public sealed class QuotaMonitorService : IDisposable
     private volatile bool isRefreshing;
     private string? switchingAccountId;
     private string? lastErrorMessage;
+    private bool preferCredentialsSwitchFallback;
     private OverlaySnapshot current = new(
         ConnectionState.Connecting,
         null,
@@ -63,6 +64,10 @@ public sealed class QuotaMonitorService : IDisposable
         pollTask ??= Task.Run(RunPollLoopAsync);
     }
 
+    public static bool ShouldFallbackToCredentialsSwitch(string platform, string? errorCode) =>
+        string.Equals(platform, CockpitProtocol.AntigravityIdePlatform, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(errorCode, "APP_PATH_NOT_FOUND", StringComparison.OrdinalIgnoreCase);
+
     public async Task<(bool Ok, string? Error)> SwitchAccountAsync(
         string accountId,
         CancellationToken externalCt = default)
@@ -87,7 +92,21 @@ public sealed class QuotaMonitorService : IDisposable
             if (string.IsNullOrWhiteSpace(platform))
                 platform = CockpitProtocol.AntigravityIdePlatform;
 
-            var res = await client.SwitchAccountAsync(accountId, platform, linked.Token).ConfigureAwait(false);
+            if (!string.Equals(platform, CockpitProtocol.AntigravityIdePlatform, StringComparison.OrdinalIgnoreCase))
+                preferCredentialsSwitchFallback = false;
+
+            var effectivePlatform = preferCredentialsSwitchFallback &&
+                string.Equals(platform, CockpitProtocol.AntigravityIdePlatform, StringComparison.OrdinalIgnoreCase)
+                    ? CockpitProtocol.AntigravityPlatform
+                    : platform;
+
+            var res = await client.SwitchAccountAsync(accountId, effectivePlatform, linked.Token).ConfigureAwait(false);
+            if (!res.IsOk && ShouldFallbackToCredentialsSwitch(effectivePlatform, res.Error?.Code))
+            {
+                res = await client.SwitchAccountAsync(accountId, CockpitProtocol.AntigravityPlatform, linked.Token).ConfigureAwait(false);
+                if (res.IsOk)
+                    preferCredentialsSwitchFallback = true;
+            }
             if (!res.IsOk)
             {
                 if (res.Error?.Code == "unauthorized")
@@ -365,6 +384,7 @@ public sealed class QuotaMonitorService : IDisposable
     private void OnConnected(ServerStatus server)
     {
         lastErrorMessage = null;
+        preferCredentialsSwitchFallback = false;
         Publish(current with
         {
             State = ConnectionState.Connected,

@@ -36,6 +36,14 @@ fn main() {
     }
     println!("cargo:rustc-env=COCKPIT_APP_VERSION={version}");
 
+    println!("cargo:rerun-if-env-changed=COCKPIT_UPDATE_REPO");
+    let update_repo = std::env::var("COCKPIT_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ZarenOFF/CockpitOverlay".to_string());
+    println!("cargo:rustc-env=COCKPIT_UPDATE_REPO={update_repo}");
+
     println!("cargo:rerun-if-changed=../Assets/app.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();

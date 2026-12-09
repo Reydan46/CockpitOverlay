@@ -23,6 +23,7 @@ const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(180);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const DATA_CHANGED_DEBOUNCE: Duration = Duration::from_millis(500);
 const RECONNECT_DELAYS_SECS: [u64; 5] = [3, 5, 10, 15, 30];
+const APP_PATH_NOT_FOUND_CODE: &str = "APP_PATH_NOT_FOUND";
 
 #[derive(Debug, Clone)]
 pub enum MonitorCommand {
@@ -114,6 +115,7 @@ struct MonitorRunner {
     override_dir: Option<String>,
     poll_interval_secs: u64,
     switch_platform: String,
+    prefer_credentials_switch_fallback: bool,
     cmd_rx: Receiver<MonitorCommand>,
     on_update: Box<dyn FnMut(MonitorUpdate) + Send>,
 
@@ -163,6 +165,7 @@ impl MonitorRunner {
             override_dir,
             poll_interval_secs: clamped_poll,
             switch_platform: platform,
+            prefer_credentials_switch_fallback: false,
             cmd_rx,
             on_update,
             next_req_seq: AtomicU64::new(1),
@@ -292,6 +295,7 @@ impl MonitorRunner {
             fail_count = 0;
             self.current_server = Some(server.clone());
             self.last_error_message = None;
+            self.prefer_credentials_switch_fallback = false;
             self.current.state = ConnectionState::Connected;
             self.current.server_version = server.version.clone();
             self.current.status_message = None;
@@ -719,6 +723,20 @@ impl MonitorRunner {
         Ok(Some(build_account_state(acc, &quota, false)))
     }
 
+    fn send_switch_request(
+        &mut self,
+        ws: &mut WebSocket<TcpStream>,
+        token: &str,
+        account_id: &str,
+        platform: &str,
+    ) -> Result<protocol::AutomationSwitchResult, SessionOpError> {
+        let req_id = self.next_request_id();
+        let req_json =
+            protocol::build_automation_switch_request(&req_id, token, account_id, platform);
+        let payload = self.send_request(ws, &req_id, req_json, Duration::from_secs(30))?;
+        Ok(protocol::parse_automation_switch_response(&payload))
+    }
+
     fn switch_account(
         &mut self,
         ws: &mut WebSocket<TcpStream>,
@@ -738,24 +756,38 @@ impl MonitorRunner {
             return Err("Missing auth_token in server.json".to_string());
         };
 
+        let initial_platform = if self.prefer_credentials_switch_fallback
+            && self
+                .switch_platform
+                .eq_ignore_ascii_case(ANTIGRAVITY_IDE_PLATFORM)
+        {
+            ANTIGRAVITY_PLATFORM.to_string()
+        } else {
+            self.switch_platform.clone()
+        };
+
         self.switching_account_id = Some(trimmed_id.to_string());
         self.last_error_message = None;
         self.emit();
 
-        let req_id = self.next_request_id();
-        let req_json = protocol::build_automation_switch_request(
-            &req_id,
-            &token,
-            trimmed_id,
-            &self.switch_platform,
-        );
-
-        let reply = self.send_request(ws, &req_id, req_json, Duration::from_secs(30));
+        let mut result = self.send_switch_request(ws, &token, trimmed_id, &initial_platform);
+        if let Ok(ref parsed) = result {
+            if !parsed.is_ok
+                && parsed
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| should_fallback_to_credentials_switch(&initial_platform, &e.code))
+            {
+                result = self.send_switch_request(ws, &token, trimmed_id, ANTIGRAVITY_PLATFORM);
+                if matches!(result, Ok(ref fb) if fb.is_ok) {
+                    self.prefer_credentials_switch_fallback = true;
+                }
+            }
+        }
         self.switching_account_id = None;
 
-        match reply {
-            Ok(payload) => {
-                let parsed = protocol::parse_automation_switch_response(&payload);
+        match result {
+            Ok(parsed) => {
                 if !parsed.is_ok {
                     let is_unauth = parsed
                         .error
@@ -860,8 +892,10 @@ impl MonitorRunner {
             MIN_POLL_INTERVAL_SECONDS as u64,
             MAX_POLL_INTERVAL_SECONDS as u64,
         );
-        if !switch_platform.trim().is_empty() {
-            self.switch_platform = switch_platform.trim().to_string();
+        let next_platform = switch_platform.trim();
+        if !next_platform.is_empty() && next_platform != self.switch_platform {
+            self.switch_platform = next_platform.to_string();
+            self.prefer_credentials_switch_fallback = false;
         }
         (enabled_changed, dir_changed)
     }
@@ -873,6 +907,7 @@ impl MonitorRunner {
         self.is_refreshing = false;
         self.switching_account_id = None;
         self.last_error_message = None;
+        self.prefer_credentials_switch_fallback = false;
         self.current = OverlaySnapshot {
             state: ConnectionState::Disconnected,
             server_version: None,
@@ -970,6 +1005,11 @@ impl MonitorRunner {
             }
         }
     }
+}
+
+fn should_fallback_to_credentials_switch(attempted_platform: &str, error_code: &str) -> bool {
+    attempted_platform.eq_ignore_ascii_case(ANTIGRAVITY_IDE_PLATFORM)
+        && error_code.eq_ignore_ascii_case(APP_PATH_NOT_FOUND_CODE)
 }
 
 fn backoff_delay(fail_count: usize) -> Duration {
@@ -1237,6 +1277,236 @@ mod tests {
             }
         }
         assert!(reenabled_ok, "UpdateConfig(enabled=true) did not reconnect monitor");
+
+        handle.shutdown();
+        let _ = srv_thread.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_fallback_to_credentials_switch_matches_only_ide_app_path_not_found() {
+        assert!(should_fallback_to_credentials_switch(
+            "antigravity_ide",
+            "APP_PATH_NOT_FOUND"
+        ));
+        assert!(should_fallback_to_credentials_switch(
+            "ANTIGRAVITY_IDE",
+            "app_path_not_found"
+        ));
+        assert!(!should_fallback_to_credentials_switch(
+            "antigravity",
+            "APP_PATH_NOT_FOUND"
+        ));
+        assert!(!should_fallback_to_credentials_switch(
+            "antigravity_ide",
+            "unauthorized"
+        ));
+        assert!(!should_fallback_to_credentials_switch(
+            "antigravity_ide",
+            "switch_busy"
+        ));
+        assert!(!should_fallback_to_credentials_switch(
+            "antigravity_ide",
+            "APP_PATH_MISSING_AFTER_SWITCH"
+        ));
+    }
+
+    #[test]
+    fn monitor_falls_back_to_antigravity_on_app_path_not_found_and_caches_in_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let dir = std::env::temp_dir().join(format!(
+            "cockpit_ws_fallback_test_{}",
+            crate::reset_time::now_utc_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("server.json"),
+            format!(
+                r#"{{"ws_port":{port},"version":"0.9.9","pid":123,"started_at":100,"auth_token":"secret","automation_version":1}}"#
+            ),
+        )
+        .unwrap();
+
+        let current_acc = Arc::new(Mutex::new("acc-1".to_string()));
+        let current_srv = Arc::clone(&current_acc);
+        let switch_platforms = Arc::new(Mutex::new(Vec::<String>::new()));
+        let switch_platforms_srv = Arc::clone(&switch_platforms);
+
+        let srv_thread = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = accept(tcp).unwrap();
+            loop {
+                let msg = match ws.read() {
+                    Ok(Message::Text(t)) => t,
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => continue,
+                };
+                let val: Value = serde_json::from_str(&msg).unwrap();
+                let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind == "request.get_accounts" {
+                    let req_id = val["payload"]["request_id"].as_str().unwrap();
+                    let active = current_srv.lock().unwrap().clone();
+                    let resp = serde_json::json!({
+                        "type": "response.accounts",
+                        "payload": {
+                            "request_id": req_id,
+                            "current_account_id": active,
+                            "accounts": [
+                                { "id": "acc-1", "email": "one@test.dev", "is_current": active == "acc-1" },
+                                { "id": "acc-2", "email": "two@test.dev", "is_current": active == "acc-2" }
+                            ]
+                        }
+                    });
+                    ws.send(Message::Text(resp.to_string().into())).unwrap();
+                } else if kind == "request.automation" {
+                    let req_id = val["payload"]["requestId"].as_str().unwrap();
+                    let op = val["payload"]["command"]["operation"].as_str().unwrap();
+                    if op == "quota" {
+                        let acc_id = val["payload"]["command"]["accountId"].as_str().unwrap();
+                        let pct = if acc_id == "acc-1" { 80 } else { 90 };
+                        let resp = serde_json::json!({
+                            "type": "response.automation",
+                            "payload": {
+                                "version": 1,
+                                "requestId": req_id,
+                                "status": "ok",
+                                "data": {
+                                    "accountId": acc_id,
+                                    "quota": {
+                                        "status": "ok",
+                                        "updatedAt": 1700000000,
+                                        "data": {
+                                            "models": [
+                                                { "name": "gemini-5h", "percentage": pct, "reset_time": "2099-01-01T05:00:00Z" },
+                                                { "name": "gemini-weekly", "percentage": 75, "reset_time": "2099-01-07T00:00:00Z" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ws.send(Message::Text(resp.to_string().into())).unwrap();
+                    } else if op == "switch" {
+                        let platform = val["payload"]["command"]["platform"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        let target_id = val["payload"]["command"]["accountId"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        switch_platforms_srv.lock().unwrap().push(platform.clone());
+                        let resp = if platform == "antigravity_ide" {
+                            serde_json::json!({
+                                "type": "response.automation",
+                                "payload": {
+                                    "version": 1,
+                                    "requestId": req_id,
+                                    "status": "error",
+                                    "code": "APP_PATH_NOT_FOUND",
+                                    "message": "Укажите путь к клиенту в Cockpit Tools и повторите переключение"
+                                }
+                            })
+                        } else {
+                            *current_srv.lock().unwrap() = target_id;
+                            serde_json::json!({
+                                "type": "response.automation",
+                                "payload": {
+                                    "version": 1,
+                                    "requestId": req_id,
+                                    "status": "ok",
+                                    "data": { "effect": "client_credentials_applied", "warnings": [] }
+                                }
+                            })
+                        };
+                        ws.send(Message::Text(resp.to_string().into())).unwrap();
+                    }
+                }
+            }
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::<MonitorUpdate>::new()));
+        let updates_cb = Arc::clone(&updates);
+
+        let mut handle = QuotaMonitorHandle::start(
+            true,
+            Some(dir.to_string_lossy().into_owned()),
+            30,
+            ANTIGRAVITY_IDE_PLATFORM.to_string(),
+            Box::new(move |upd| {
+                updates_cb.lock().unwrap().push(upd);
+            }),
+        );
+
+        let mut ready = false;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(50));
+            let guard = updates.lock().unwrap();
+            if let Some(last) = guard.last() {
+                if last.snapshot.state == ConnectionState::Connected
+                    && last.snapshot.active_account.as_ref().map(|a| a.id.as_str()) == Some("acc-1")
+                    && last.snapshot.other_accounts.len() == 1
+                {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        assert!(ready, "Monitor did not reach initial Connected state in time");
+
+        handle.send(MonitorCommand::SwitchAccount {
+            account_id: "acc-2".to_string(),
+        });
+
+        let mut switched_to_2 = false;
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(50));
+            let guard = updates.lock().unwrap();
+            if let Some(last) = guard.last() {
+                if last.snapshot.active_account.as_ref().map(|a| a.id.as_str()) == Some("acc-2")
+                    && last.switching_account_id.is_none()
+                    && last.last_error_message.is_none()
+                {
+                    switched_to_2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            switched_to_2,
+            "Fallback switch to acc-2 did not succeed without error"
+        );
+
+        handle.send(MonitorCommand::SwitchAccount {
+            account_id: "acc-1".to_string(),
+        });
+
+        let mut switched_back_to_1 = false;
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(50));
+            let guard = updates.lock().unwrap();
+            if let Some(last) = guard.last() {
+                if last.snapshot.active_account.as_ref().map(|a| a.id.as_str()) == Some("acc-1")
+                    && last.switching_account_id.is_none()
+                    && last.last_error_message.is_none()
+                {
+                    switched_back_to_1 = true;
+                    break;
+                }
+            }
+        }
+        assert!(switched_back_to_1, "Second switch back to acc-1 failed");
+
+        assert_eq!(
+            *switch_platforms.lock().unwrap(),
+            vec![
+                "antigravity_ide".to_string(),
+                "antigravity".to_string(),
+                "antigravity".to_string()
+            ]
+        );
 
         handle.shutdown();
         let _ = srv_thread.join();

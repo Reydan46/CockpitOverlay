@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Create or update GitHub Release for Directory.Build.props version'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      COCKPIT_UPDATE_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-host
+
+      - name: Verify version against tag
+        shell: pwsh
+        run: |
+          $xml = [xml](Get-Content Directory.Build.props -Raw -Encoding UTF8)
+          $ver = ($xml.Project.PropertyGroup.VersionPrefix | Where-Object { $_ } | Select-Object -First 1).Trim()
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "VersionPrefix not found in Directory.Build.props"
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tagVer = $env:GITHUB_REF -replace '^refs/tags/v', ''
+            if ($tagVer -ne $ver) {
+              throw "Tag v$tagVer does not match Directory.Build.props VersionPrefix ($ver)"
+            }
+          }
+
+      - name: Build, test, and package release
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File publish.ps1
+
+      - name: Smoke check built executable
+        shell: powershell
+        run: |
+          $verOut = (& .\publish\CockpitOverlay.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $verOut -notmatch [regex]::Escape($env:APP_VERSION)) {
+            throw "Unexpected --version output: '$verOut'"
+          }
+          $chkOut = (& .\publish\CockpitOverlay.exe --check | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $chkOut -notlike 'ok:*') {
+            throw "Unexpected --check output: '$chkOut'"
+          }
+          Write-Host "Smoke check OK: $verOut | $chkOut"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CockpitOverlay-v${{ env.APP_VERSION }}-win-x64
+          path: |
+            publish/CockpitOverlay.exe
+            publish/CockpitOverlay-v${{ env.APP_VERSION }}-win-x64.zip
+            publish/CockpitOverlay-v${{ env.APP_VERSION }}-win-x64.zip.sha256
+            publish/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "v$env:APP_VERSION"
+          $files = @(
+            "publish/CockpitOverlay.exe",
+            "publish/CockpitOverlay-$tag-win-x64.zip",
+            "publish/CockpitOverlay-$tag-win-x64.zip.sha256",
+            "publish/SHA256SUMS.txt"
+          )
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($exists) {
+            & gh release upload $tag @files --clobber
+          } else {
+            & gh release create $tag @files --title "CockpitOverlay $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish GitHub Release $tag"
+          }

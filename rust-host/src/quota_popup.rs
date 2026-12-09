@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
@@ -19,10 +20,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindowVisible,
-    LoadCursorW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SW_HIDE, SW_SHOWNA, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SW_HIDE,
+    SW_SHOWNA, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{DEFAULT_POPUP_OPACITY, POPUP_BLUR_ACRYLIC, POPUP_BLUR_OFF, POPUP_BLUR_SIMPLE};
@@ -75,6 +76,32 @@ const FREE_DOT_COLOR: Rgba = Rgba::rgb(0x94, 0xA3, 0xB8);
 
 const TRACK_COLOR: Rgba = Rgba::rgba(0x1A, 0xFF, 0xFF, 0xFF);
 const SCROLL_THUMB_COLOR: Rgba = Rgba::rgba(0x33, 0xFF, 0xFF, 0xFF);
+
+const TIMER_EXPAND_GRACE: usize = 101;
+const TIMER_CONFIRM_EXPIRE: usize = 102;
+const EXPAND_GRACE_MS: u64 = 250;
+const CONFIRM_TIMEOUT_MS: u64 = 3500;
+
+const SWITCH_BTN_FG: Rgba = Rgba::rgb(0xC2, 0xD0, 0xFF);
+const SWITCH_BTN_BG_IDLE: Rgba = Rgba::rgba(0x29, 0x6E, 0x8B, 0xFF);
+const SWITCH_BTN_BG_HOVER: Rgba = Rgba::rgba(0x57, 0x6E, 0x8B, 0xFF);
+const SWITCH_BTN_BORDER_IDLE: Rgba = Rgba::rgba(0x57, 0x6E, 0x8B, 0xFF);
+const SWITCH_BTN_BORDER_HOVER: Rgba = Rgba::rgb(0x6E, 0x8B, 0xFF);
+const SWITCH_GRACE_BG: Rgba = Rgba::rgba(0x14, 0x6E, 0x8B, 0xFF);
+const SWITCH_GRACE_BORDER: Rgba = Rgba::rgba(0x73, 0xFB, 0xBF, 0x24);
+const SWITCH_GRACE_FG: Rgba = Rgba::rgba(0x73, 0xC2, 0xD0, 0xFF);
+
+const CONFIRM_ROW_BG: Rgba = Rgba::rgba(0x1A, 0x6E, 0x8B, 0xFF);
+const CONFIRM_ROW_BORDER: Rgba = Rgba::rgba(0x59, 0x6E, 0x8B, 0xFF);
+const CONFIRM_YES_BG_IDLE: Rgba = Rgba::rgba(0x38, 0x4A, 0xDE, 0x80);
+const CONFIRM_YES_BG_HOVER: Rgba = Rgba::rgba(0x61, 0x4A, 0xDE, 0x80);
+const CONFIRM_YES_BORDER: Rgba = Rgba::rgba(0x8C, 0x4A, 0xDE, 0x80);
+const CONFIRM_YES_FG: Rgba = Rgba::rgb(0xBB, 0xF7, 0xD0);
+
+const CONFIRM_NO_BG_IDLE: Rgba = Rgba::rgba(0x14, 0xFF, 0xFF, 0xFF);
+const CONFIRM_NO_BG_HOVER: Rgba = Rgba::rgba(0x47, 0xF8, 0x71, 0x71);
+const CONFIRM_NO_BORDER_IDLE: Rgba = Rgba::rgba(0x2E, 0xFF, 0xFF, 0xFF);
+const CONFIRM_NO_BORDER_HOVER: Rgba = Rgba::rgba(0x80, 0xF8, 0x71, 0x71);
 
 #[repr(C)]
 struct Margins {
@@ -201,6 +228,8 @@ fn apply_popup_backdrop(hwnd: HWND, blur_mode: &str, opacity_pct: i32) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupEvent {
     Refresh,
+    SwitchAccount(String),
+    OthersExpandedChanged(bool),
     HoverChanged(bool),
 }
 
@@ -208,6 +237,9 @@ pub enum PopupEvent {
 enum HitAction {
     Refresh,
     ToggleOthers,
+    ArmSwitch(String),
+    ConfirmSwitch(String),
+    CancelSwitch,
 }
 
 #[derive(Debug, Clone)]
@@ -247,8 +279,12 @@ struct QuotaRowData {
 
 #[derive(Debug, Clone, PartialEq)]
 struct OtherAccountRowData {
+    id: String,
     email_short: String,
     badge: Option<(String, Rgba)>,
+    show_switch: bool,
+    is_switching_this: bool,
+    can_switch: bool,
     five_hour: QuotaRowData,
     weekly: QuotaRowData,
     health_dot: Rgba,
@@ -272,11 +308,15 @@ struct PopupInner {
     last_w: i32,
     last_h: i32,
     others_expanded: bool,
+    expand_grace_until: Option<Instant>,
+    confirm_switch_account_id: Option<String>,
+    confirm_deadline: Option<Instant>,
     last_anchor: Option<AnchorRect>,
     antigravity_enabled: bool,
     snapshot: OverlaySnapshot,
     external_providers: Vec<ExternalProviderSnapshot>,
     is_refreshing: bool,
+    switching_account_id: Option<String>,
     last_error: Option<String>,
     color_levels: bool,
     session_context: Option<ActiveSessionContext>,
@@ -308,6 +348,9 @@ impl QuotaPopup {
             last_w: 0,
             last_h: 0,
             others_expanded: false,
+            expand_grace_until: None,
+            confirm_switch_account_id: None,
+            confirm_deadline: None,
             last_anchor: None,
             antigravity_enabled: true,
             snapshot: OverlaySnapshot {
@@ -320,6 +363,7 @@ impl QuotaPopup {
             },
             external_providers: Vec::new(),
             is_refreshing: false,
+            switching_account_id: None,
             last_error: None,
             color_levels: true,
             session_context: None,
@@ -383,6 +427,27 @@ impl QuotaPopup {
         x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
     }
 
+    pub fn set_others_expanded(&self, expanded: bool) {
+        let should_render = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.others_expanded == expanded {
+                return;
+            }
+            inner.others_expanded = expanded;
+            inner.scroll_offset = 0.0;
+            inner.expand_grace_until = None;
+            inner.confirm_switch_account_id = None;
+            inner.confirm_deadline = None;
+            inner.hovered_action = None;
+            inner.visible && inner.hwnd != 0
+        };
+        if should_render {
+            let mut inner = self.inner.borrow_mut();
+            inner.render();
+            inner.sync_timers();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &self,
@@ -391,6 +456,7 @@ impl QuotaPopup {
         snapshot: OverlaySnapshot,
         external_providers: Vec<ExternalProviderSnapshot>,
         is_refreshing: bool,
+        switching_account_id: Option<String>,
         last_error: Option<String>,
         color_levels: bool,
         session_context: Option<ActiveSessionContext>,
@@ -405,12 +471,15 @@ impl QuotaPopup {
         inner.snapshot = snapshot;
         inner.external_providers = external_providers;
         inner.is_refreshing = is_refreshing;
+        inner.switching_account_id = switching_account_id;
         inner.last_error = last_error;
         inner.color_levels = color_levels;
         inner.session_context = session_context;
         inner.show_context_bar = show_context_bar;
         inner.visible = true;
+        inner.reconcile_confirm_state();
         inner.render_with_visibility(was_visible);
+        inner.sync_timers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -420,6 +489,7 @@ impl QuotaPopup {
         snapshot: OverlaySnapshot,
         external_providers: Vec<ExternalProviderSnapshot>,
         is_refreshing: bool,
+        switching_account_id: Option<String>,
         last_error: Option<String>,
         color_levels: bool,
         session_context: Option<ActiveSessionContext>,
@@ -433,26 +503,29 @@ impl QuotaPopup {
         inner.snapshot = snapshot;
         inner.external_providers = external_providers;
         inner.is_refreshing = is_refreshing;
+        inner.switching_account_id = switching_account_id;
         inner.last_error = last_error;
         inner.color_levels = color_levels;
         inner.session_context = session_context;
         inner.show_context_bar = show_context_bar;
-        if (!antigravity_enabled || inner.snapshot.other_accounts.is_empty())
-            && inner.others_expanded
-        {
-            inner.others_expanded = false;
+        if !antigravity_enabled || inner.snapshot.other_accounts.is_empty() {
             inner.scroll_offset = 0.0;
         }
+        inner.reconcile_confirm_state();
         inner.render();
+        inner.sync_timers();
     }
 
     pub fn hide(&self) {
         let (hwnd, standby_hwnd) = {
             let mut inner = self.inner.borrow_mut();
+            inner.kill_all_timers();
             inner.visible = false;
             inner.hovering_window = false;
             inner.hovered_action = None;
-            inner.others_expanded = false;
+            inner.expand_grace_until = None;
+            inner.confirm_switch_account_id = None;
+            inner.confirm_deadline = None;
             inner.scroll_offset = 0.0;
             inner.last_x = i32::MIN;
             inner.last_y = i32::MIN;
@@ -475,6 +548,7 @@ impl Drop for QuotaPopup {
     fn drop(&mut self) {
         let (hwnd, standby_hwnd) = {
             let mut inner = self.inner.borrow_mut();
+            inner.kill_all_timers();
             let h1 = inner.hwnd;
             let h2 = inner.standby_hwnd;
             inner.hwnd = 0;
@@ -604,15 +678,156 @@ impl PopupInner {
         1.0
     }
 
-    fn toggle_others(&mut self) {
+    fn kill_all_timers(&self) {
+        for h in [self.hwnd, self.standby_hwnd] {
+            if h != 0 {
+                unsafe {
+                    KillTimer(h as _, TIMER_EXPAND_GRACE);
+                    KillTimer(h as _, TIMER_CONFIRM_EXPIRE);
+                }
+            }
+        }
+    }
+
+    fn sync_timers(&self) {
+        if self.standby_hwnd != 0 {
+            unsafe {
+                KillTimer(self.standby_hwnd as _, TIMER_EXPAND_GRACE);
+                KillTimer(self.standby_hwnd as _, TIMER_CONFIRM_EXPIRE);
+            }
+        }
         if self.hwnd == 0 {
             return;
         }
+        let now = Instant::now();
+        unsafe {
+            if let Some(until) = self.expand_grace_until {
+                let ms = until
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(16, EXPAND_GRACE_MS as u128) as u32;
+                SetTimer(self.hwnd as _, TIMER_EXPAND_GRACE, ms, None);
+            } else {
+                KillTimer(self.hwnd as _, TIMER_EXPAND_GRACE);
+            }
+            if let Some(deadline) = self.confirm_deadline {
+                let ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(50, CONFIRM_TIMEOUT_MS as u128) as u32;
+                SetTimer(self.hwnd as _, TIMER_CONFIRM_EXPIRE, ms, None);
+            } else {
+                KillTimer(self.hwnd as _, TIMER_CONFIRM_EXPIRE);
+            }
+        }
+    }
+
+    fn reconcile_confirm_state(&mut self) {
+        let Some(ref target_id) = self.confirm_switch_account_id else {
+            return;
+        };
+        let still_valid = self.antigravity_enabled
+            && self.others_expanded
+            && self.switching_account_id.is_none()
+            && self.snapshot.state == ConnectionState::Connected
+            && self.snapshot.active_account.is_some()
+            && self
+                .snapshot
+                .other_accounts
+                .iter()
+                .any(|a| a.id == *target_id && !a.disabled);
+        if !still_valid {
+            self.confirm_switch_account_id = None;
+            self.confirm_deadline = None;
+        }
+    }
+
+    fn toggle_others_at(&mut self, now: Instant) -> bool {
         self.others_expanded = !self.others_expanded;
         self.hovered_action = None;
-        if !self.others_expanded {
+        self.confirm_switch_account_id = None;
+        self.confirm_deadline = None;
+        if self.others_expanded {
+            self.expand_grace_until = Some(now + Duration::from_millis(EXPAND_GRACE_MS));
+        } else {
+            self.expand_grace_until = None;
             self.scroll_offset = 0.0;
         }
+        self.others_expanded
+    }
+
+    fn is_in_expand_grace(&self, now: Instant) -> bool {
+        self.expand_grace_until.map(|u| now < u).unwrap_or(false)
+    }
+
+    fn arm_switch_at(&mut self, account_id: &str, now: Instant) -> bool {
+        if self.is_in_expand_grace(now) || self.switching_account_id.is_some() {
+            return false;
+        }
+        let can_switch = self
+            .snapshot
+            .other_accounts
+            .iter()
+            .any(|a| a.id == account_id && !a.disabled);
+        if !can_switch {
+            return false;
+        }
+        self.confirm_switch_account_id = Some(account_id.to_string());
+        self.confirm_deadline = Some(now + Duration::from_millis(CONFIRM_TIMEOUT_MS));
+        self.hovered_action = None;
+        true
+    }
+
+    fn confirm_switch(&mut self, account_id: &str) -> Option<String> {
+        if self.switching_account_id.is_some() {
+            return None;
+        }
+        if self.confirm_switch_account_id.as_deref() != Some(account_id) {
+            return None;
+        }
+        self.confirm_switch_account_id = None;
+        self.confirm_deadline = None;
+        self.hovered_action = None;
+        Some(account_id.to_string())
+    }
+
+    fn cancel_confirm(&mut self) -> bool {
+        if self.confirm_switch_account_id.is_none() && self.confirm_deadline.is_none() {
+            return false;
+        }
+        self.confirm_switch_account_id = None;
+        self.confirm_deadline = None;
+        if matches!(
+            self.hovered_action,
+            Some(HitAction::ConfirmSwitch(_)) | Some(HitAction::CancelSwitch)
+        ) {
+            self.hovered_action = None;
+        }
+        true
+    }
+
+    fn expire_timers_at(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(until) = self.expand_grace_until {
+            if now >= until {
+                self.expand_grace_until = None;
+                changed = true;
+            }
+        }
+        if let Some(deadline) = self.confirm_deadline {
+            if now >= deadline {
+                self.confirm_deadline = None;
+                self.confirm_switch_account_id = None;
+                if matches!(
+                    self.hovered_action,
+                    Some(HitAction::ConfirmSwitch(_)) | Some(HitAction::CancelSwitch)
+                ) {
+                    self.hovered_action = None;
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn render(&mut self) {
@@ -673,11 +888,19 @@ impl PopupInner {
         };
         self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
 
-        let status_banner = self
-            .last_error
-            .as_ref()
-            .map(|err| (err.clone(), BAD_COLOR));
-        let status_h = if status_banner.is_some() { 18.0 * s } else { 0.0 };
+        let status_banner = compute_status_banner(
+            self.last_error.as_deref(),
+            self.antigravity_enabled,
+            self.switching_account_id.as_deref(),
+        );
+        let status_h = if let Some((ref banner_str, _)) = status_banner {
+            let banner_w = (content_w - 4.0 * s).max(40.0);
+            let mut r = self.renderer.borrow_mut();
+            let (_, bh) = r.measure_text(None, false, 11.0 * s, banner_str, Some(banner_w));
+            compute_status_banner_height(bh, s)
+        } else {
+            0.0
+        };
 
         let header_h = 26.0 * s;
         let mut total_content_h = header_h;
@@ -813,7 +1036,14 @@ impl PopupInner {
             self.snapshot
                 .other_accounts
                 .iter()
-                .map(|acc| build_other_row(acc, now_ms, self.color_levels))
+                .map(|acc| {
+                    build_other_row(
+                        acc,
+                        now_ms,
+                        self.switching_account_id.as_deref(),
+                        self.color_levels,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -825,16 +1055,18 @@ impl PopupInner {
             compute_others_viewport_and_section_height(other_rows.len(), self.others_expanded, s);
         let has_scroll = total_others_h > viewport_h + 0.5;
 
-        let status_banner = self
-            .last_error
-            .as_ref()
-            .map(|err| (err.clone(), BAD_COLOR));
+        let status_banner = compute_status_banner(
+            self.last_error.as_deref(),
+            self.antigravity_enabled,
+            self.switching_account_id.as_deref(),
+        );
 
         let mut new_hitboxes: Vec<Hitbox> = Vec::new();
         let antigravity_enabled = self.antigravity_enabled;
         let snapshot = self.snapshot.clone();
         let external_providers = self.external_providers.clone();
         let is_refreshing = self.is_refreshing;
+        let switching_account_id = self.switching_account_id.clone();
         let color_levels = self.color_levels;
         let session_ctx = self.session_context.clone();
         let hovered_action = self.hovered_action.clone();
@@ -843,6 +1075,8 @@ impl PopupInner {
         let blur_mode = self.blur_mode.clone();
         let opacity_pct = self.opacity_pct;
         let others_expanded = self.others_expanded;
+        let in_expand_grace = self.is_in_expand_grace(Instant::now());
+        let confirm_account_id = self.confirm_switch_account_id.clone();
 
         let draw_frame = |ctx: &mut DrawCtx<'_>| -> Result<(), String> {
                 // Background tint (DWM clips to rounded corners on Win11)
@@ -893,7 +1127,7 @@ impl PopupInner {
                 let any_ext_refreshing = external_providers.iter().any(|p| p.is_refreshing);
                 let refresh_enabled = ((antigravity_enabled && snapshot.state == ConnectionState::Connected)
                     || has_visible_ext)
-                    && !(antigravity_enabled && is_refreshing)
+                    && !(antigravity_enabled && (is_refreshing || switching_account_id.is_some()))
                     && !any_ext_refreshing;
                 let refresh_hovered =
                     refresh_enabled && hovered_action == Some(HitAction::Refresh);
@@ -1227,14 +1461,226 @@ impl PopupInner {
                                 let ix = list_x + 7.0 * s;
                                 let iw = rows_w - 14.0 * s;
                                 let ry = cur_y + 5.0 * s;
+                                let top_h = 17.0 * s;
+                                let is_confirming =
+                                    confirm_account_id.as_deref() == Some(row.id.as_str());
+
+                                if is_confirming {
+                                    ctx.fill_rounded_rect(
+                                        list_x,
+                                        cur_y,
+                                        rows_w,
+                                        row_h,
+                                        7.0 * s,
+                                        CONFIRM_ROW_BG,
+                                    );
+                                    ctx.stroke_rounded_rect(
+                                        list_x + 0.5,
+                                        cur_y + 0.5,
+                                        rows_w - 1.0,
+                                        row_h - 1.0,
+                                        7.0 * s,
+                                        (1.0 * s).max(1.0),
+                                        CONFIRM_ROW_BORDER,
+                                    );
+                                }
 
                                 let mut right_edge = ix + iw;
-                                if let Some((ref label, dot_col)) = row.badge {
-                                    let bw = 54.0 * s;
-                                    let bh = 17.0 * s;
-                                    let bx = right_edge - bw;
-                                    draw_style2_badge(ctx, bx, ry, bw, bh, label, dot_col, s);
-                                    right_edge = bx - 6.0 * s;
+                                let vis_top = ry.max(list_y);
+                                let vis_bot = (ry + top_h).min(list_y + viewport_h);
+
+                                if is_confirming {
+                                    let no_w = 20.0 * s;
+                                    let no_x = right_edge - no_w;
+                                    let no_hovered = hovered_action == Some(HitAction::CancelSwitch);
+                                    let no_bg = if no_hovered {
+                                        CONFIRM_NO_BG_HOVER
+                                    } else {
+                                        CONFIRM_NO_BG_IDLE
+                                    };
+                                    let no_border = if no_hovered {
+                                        CONFIRM_NO_BORDER_HOVER
+                                    } else {
+                                        CONFIRM_NO_BORDER_IDLE
+                                    };
+                                    let no_fg = if no_hovered {
+                                        Rgba::rgb(0xFF, 0xFF, 0xFF)
+                                    } else {
+                                        Rgba::rgb(0xCB, 0xD5, 0xE1)
+                                    };
+                                    draw_action_pill(
+                                        ctx,
+                                        no_x,
+                                        ry,
+                                        no_w,
+                                        top_h,
+                                        5.0 * s,
+                                        no_bg,
+                                        no_border,
+                                        s,
+                                    );
+                                    let x_sz = 9.0 * s;
+                                    ctx.draw_close_icon(
+                                        no_x + (no_w - x_sz) / 2.0,
+                                        ry + (top_h - x_sz) / 2.0,
+                                        x_sz,
+                                        (1.3 * s).max(1.0),
+                                        no_fg,
+                                    );
+
+                                    let yes_w = 24.0 * s;
+                                    let yes_x = no_x - 4.0 * s - yes_w;
+                                    let yes_hovered = row.can_switch
+                                        && hovered_action
+                                            == Some(HitAction::ConfirmSwitch(row.id.clone()));
+                                    let yes_bg = if yes_hovered {
+                                        CONFIRM_YES_BG_HOVER
+                                    } else {
+                                        CONFIRM_YES_BG_IDLE
+                                    };
+                                    let yes_fg = if yes_hovered {
+                                        Rgba::rgb(0xFF, 0xFF, 0xFF)
+                                    } else {
+                                        CONFIRM_YES_FG
+                                    };
+                                    draw_action_pill(
+                                        ctx,
+                                        yes_x,
+                                        ry,
+                                        yes_w,
+                                        top_h,
+                                        5.0 * s,
+                                        yes_bg,
+                                        CONFIRM_YES_BORDER,
+                                        s,
+                                    );
+                                    let chk_sz = 10.0 * s;
+                                    ctx.draw_check_icon(
+                                        yes_x + (yes_w - chk_sz) / 2.0,
+                                        ry + (top_h - chk_sz) / 2.0,
+                                        chk_sz,
+                                        (1.45 * s).max(1.1),
+                                        yes_fg,
+                                    );
+
+                                    if vis_bot > vis_top {
+                                        new_hitboxes.push(Hitbox {
+                                            x: yes_x,
+                                            y: vis_top,
+                                            w: yes_w,
+                                            h: vis_bot - vis_top,
+                                            action: HitAction::ConfirmSwitch(row.id.clone()),
+                                            enabled: row.can_switch,
+                                        });
+                                        new_hitboxes.push(Hitbox {
+                                            x: no_x,
+                                            y: vis_top,
+                                            w: no_w,
+                                            h: vis_bot - vis_top,
+                                            action: HitAction::CancelSwitch,
+                                            enabled: true,
+                                        });
+                                    }
+
+                                    right_edge = yes_x - 6.0 * s;
+                                } else {
+                                    if row.show_switch {
+                                        let sw_w = 22.0 * s;
+                                        let sw_x = right_edge - sw_w;
+                                        if row.is_switching_this {
+                                            draw_action_pill(
+                                                ctx,
+                                                sw_x,
+                                                ry,
+                                                sw_w,
+                                                top_h,
+                                                5.0 * s,
+                                                SWITCH_GRACE_BG,
+                                                SWITCH_BTN_BORDER_IDLE,
+                                                s,
+                                            );
+                                            let (dw, dh) =
+                                                ctx.measure(None, true, 10.0 * s, "…", None);
+                                            ctx.draw_text(
+                                                None,
+                                                true,
+                                                10.0 * s,
+                                                "…",
+                                                sw_x + (sw_w - dw) / 2.0,
+                                                ry + (top_h - dh) / 2.0,
+                                                SWITCH_GRACE_FG,
+                                                None,
+                                            );
+                                        } else {
+                                            let sw_enabled = row.can_switch && !in_expand_grace;
+                                            let sw_hovered = sw_enabled
+                                                && hovered_action
+                                                    == Some(HitAction::ArmSwitch(row.id.clone()));
+                                            let (sw_bg, sw_border, sw_fg) = if in_expand_grace {
+                                                (
+                                                    SWITCH_GRACE_BG,
+                                                    SWITCH_GRACE_BORDER,
+                                                    SWITCH_GRACE_FG,
+                                                )
+                                            } else if sw_hovered {
+                                                (
+                                                    SWITCH_BTN_BG_HOVER,
+                                                    SWITCH_BTN_BORDER_HOVER,
+                                                    Rgba::rgb(0xFF, 0xFF, 0xFF),
+                                                )
+                                            } else if row.can_switch {
+                                                (
+                                                    SWITCH_BTN_BG_IDLE,
+                                                    SWITCH_BTN_BORDER_IDLE,
+                                                    SWITCH_BTN_FG,
+                                                )
+                                            } else {
+                                                (
+                                                    SWITCH_GRACE_BG,
+                                                    SWITCH_BTN_BORDER_IDLE,
+                                                    SWITCH_GRACE_FG,
+                                                )
+                                            };
+                                            draw_action_pill(
+                                                ctx,
+                                                sw_x,
+                                                ry,
+                                                sw_w,
+                                                top_h,
+                                                5.0 * s,
+                                                sw_bg,
+                                                sw_border,
+                                                s,
+                                            );
+                                            let ico_sz = 10.5 * s;
+                                            ctx.draw_switch_icon(
+                                                sw_x + (sw_w - ico_sz) / 2.0,
+                                                ry + (top_h - ico_sz) / 2.0,
+                                                ico_sz,
+                                                (1.25 * s).max(1.0),
+                                                sw_fg,
+                                            );
+                                            if sw_enabled && vis_bot > vis_top {
+                                                new_hitboxes.push(Hitbox {
+                                                    x: sw_x,
+                                                    y: vis_top,
+                                                    w: sw_w,
+                                                    h: vis_bot - vis_top,
+                                                    action: HitAction::ArmSwitch(row.id.clone()),
+                                                    enabled: true,
+                                                });
+                                            }
+                                        }
+                                        right_edge = sw_x - 5.0 * s;
+                                    }
+
+                                    if let Some((ref label, dot_col)) = row.badge {
+                                        let bw = 54.0 * s;
+                                        let bh = 17.0 * s;
+                                        let bx = right_edge - bw;
+                                        draw_style2_badge(ctx, bx, ry, bw, bh, label, dot_col, s);
+                                        right_edge = bx - 6.0 * s;
+                                    }
                                 }
 
                                 ctx.draw_text_ellipsis(
@@ -1353,16 +1799,21 @@ impl PopupInner {
                 // --- Transient Status / Error Banner (no Updated: footer) ---
                 if let Some((ref banner_str, banner_col)) = status_banner {
                     y += 6.0 * s;
-                    ctx.draw_text_ellipsis(
+                    let banner_w = (content_w - 4.0 * s).max(40.0);
+                    let (_, bh) = ctx.measure(None, false, 11.0 * s, banner_str, Some(banner_w));
+                    let banner_h = compute_status_banner_height(bh, s);
+                    ctx.push_clip(x0, y, content_w, banner_h);
+                    ctx.draw_text(
                         None,
                         false,
                         11.0 * s,
                         banner_str,
                         x0 + 2.0 * s,
                         y,
-                        content_w - 4.0 * s,
                         banner_col,
+                        Some(banner_w),
                     );
+                    ctx.pop_clip();
                 }
 
                 Ok(())
@@ -1593,6 +2044,42 @@ fn draw_provider_section_header(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_action_pill(
+    ctx: &mut DrawCtx<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    bg: Rgba,
+    border: Rgba,
+    s: f32,
+) {
+    ctx.fill_rounded_rect(x, y, w, h, radius, bg);
+    ctx.stroke_rounded_rect(x, y, w, h, radius, (1.0 * s).max(1.0), border);
+}
+
+fn compute_status_banner(
+    last_error: Option<&str>,
+    antigravity_enabled: bool,
+    switching_account_id: Option<&str>,
+) -> Option<(String, Rgba)> {
+    if let Some(err) = last_error {
+        return Some((err.to_string(), BAD_COLOR));
+    }
+    if antigravity_enabled && switching_account_id.is_some() {
+        return Some(("Switching account…".to_string(), MUTED_COLOR));
+    }
+    None
+}
+
+fn compute_status_banner_height(measured_text_h: f32, scale: f32) -> f32 {
+    (measured_text_h + 2.0 * scale)
+        .clamp(16.0 * scale, 54.0 * scale)
+        .ceil()
 }
 
 fn draw_provider_title_with_icon(
@@ -1953,6 +2440,7 @@ pub(crate) fn compute_others_viewport_and_section_height(
 fn build_other_row(
     acc: &AccountQuotaState,
     now_ms: i64,
+    switching_account_id: Option<&str>,
     color_levels: bool,
 ) -> OtherAccountRowData {
     let badge = if acc.disabled {
@@ -1982,15 +2470,22 @@ fn build_other_row(
         }
     };
 
+    let is_switching_this = switching_account_id == Some(acc.id.as_str());
+    let show_switch = !acc.disabled;
+    let can_switch = show_switch && switching_account_id.is_none();
     let (local, _) = split_email_for_display(&acc.email);
 
     OtherAccountRowData {
+        id: acc.id.clone(),
         email_short: if local.is_empty() {
             acc.email.clone()
         } else {
             local
         },
         badge,
+        show_switch,
+        is_switching_this,
+        can_switch,
         five_hour: to_row("5h", acc.five_hour.as_ref(), now_ms, color_levels),
         weekly: to_row("Week", acc.weekly.as_ref(), now_ms, color_levels),
         health_dot,
@@ -2295,6 +2790,21 @@ unsafe extern "system" fn wnd_proc(
                     PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::HoverChanged(false)));
                 }
             }
+            WM_TIMER => {
+                if w == TIMER_EXPAND_GRACE || w == TIMER_CONFIRM_EXPIRE {
+                    KillTimer(h, w);
+                    if let Ok(mut inner) = rc.try_borrow_mut() {
+                        if (hwnd_val == inner.hwnd || hwnd_val == inner.standby_hwnd)
+                            && inner.expire_timers_at(Instant::now())
+                            && inner.visible
+                        {
+                            inner.render();
+                            inner.sync_timers();
+                        }
+                    }
+                    return 0;
+                }
+            }
             WM_LBUTTONUP => {
                 let px = (l as usize & 0xFFFF) as i16 as f32;
                 let py = ((l as usize >> 16) & 0xFFFF) as i16 as f32;
@@ -2308,16 +2818,61 @@ unsafe extern "system" fn wnd_proc(
                         .find(|hb| hb.enabled && hb.contains(px, py))
                         .map(|hb| hb.action.clone())
                 });
-                if let Some(act) = action {
-                    match act {
-                        HitAction::ToggleOthers => {
-                            if let Ok(mut inner) = rc.try_borrow_mut() {
-                                inner.toggle_others();
+                match action {
+                    Some(HitAction::ToggleOthers) => {
+                        let expanded_opt = if let Ok(mut inner) = rc.try_borrow_mut() {
+                            let expanded = inner.toggle_others_at(Instant::now());
+                            inner.render();
+                            inner.sync_timers();
+                            Some(expanded)
+                        } else {
+                            None
+                        };
+                        if let Some(expanded) = expanded_opt {
+                            PENDING_POPUP_EVENTS.with(|q| {
+                                q.borrow_mut().push(PopupEvent::OthersExpandedChanged(expanded))
+                            });
+                        }
+                    }
+                    Some(HitAction::Refresh) => {
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            if inner.cancel_confirm() {
                                 inner.render();
+                                inner.sync_timers();
                             }
                         }
-                        HitAction::Refresh => {
-                            PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::Refresh));
+                        PENDING_POPUP_EVENTS.with(|q| q.borrow_mut().push(PopupEvent::Refresh));
+                    }
+                    Some(HitAction::ArmSwitch(id)) => {
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            if inner.arm_switch_at(&id, Instant::now()) {
+                                inner.render();
+                                inner.sync_timers();
+                            }
+                        }
+                    }
+                    Some(HitAction::ConfirmSwitch(id)) => {
+                        let confirmed = if let Ok(mut inner) = rc.try_borrow_mut() {
+                            let res = inner.confirm_switch(&id);
+                            if res.is_some() {
+                                inner.render();
+                                inner.sync_timers();
+                            }
+                            res
+                        } else {
+                            None
+                        };
+                        if let Some(acc_id) = confirmed {
+                            PENDING_POPUP_EVENTS
+                                .with(|q| q.borrow_mut().push(PopupEvent::SwitchAccount(acc_id)));
+                        }
+                    }
+                    Some(HitAction::CancelSwitch) | None => {
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            if inner.cancel_confirm() {
+                                inner.render();
+                                inner.sync_timers();
+                            }
                         }
                     }
                 }
@@ -2334,6 +2889,7 @@ unsafe extern "system" fn wnd_proc(
                         let next = (inner.scroll_offset - delta * 36.0 * s).clamp(0.0, inner.max_scroll);
                         if (next - inner.scroll_offset).abs() > 0.5 {
                             inner.scroll_offset = next;
+                            inner.hovered_action = None;
                             inner.render();
                         }
                     }
@@ -2628,12 +3184,140 @@ mod tests {
             }),
             extra_windows: Vec::new(),
         };
-        let row = build_other_row(&acc, 0, true);
+        let row = build_other_row(&acc, 0, None, true);
+        assert_eq!(row.id, "acc-2");
         assert_eq!(row.email_short, "second.user");
         assert_eq!(row.badge, Some(("PRO".to_string(), PRO_DOT_COLOR)));
+        assert!(row.show_switch);
+        assert!(row.can_switch);
+        assert!(!row.is_switching_this);
         assert_eq!(row.five_hour.percent_text, "82%");
         assert_eq!(row.weekly.percent_text, "40%");
         assert_eq!(row.health_dot, WARN_COLOR);
+
+        let switching_row = build_other_row(&acc, 0, Some("acc-2"), true);
+        assert!(switching_row.show_switch);
+        assert!(!switching_row.can_switch);
+        assert!(switching_row.is_switching_this);
+
+        let mut disabled_acc = acc.clone();
+        disabled_acc.disabled = true;
+        let disabled_row = build_other_row(&disabled_acc, 0, None, true);
+        assert!(!disabled_row.show_switch);
+        assert!(!disabled_row.can_switch);
+        assert!(!disabled_row.is_switching_this);
+    }
+
+    #[test]
+    fn two_step_switch_enforces_expand_grace_confirm_and_timeout() {
+        let renderer = Rc::new(RefCell::new(D2dRenderer::new().expect("D2dRenderer::new")));
+        let popup = QuotaPopup::new(renderer);
+        let mut inner = popup.inner.borrow_mut();
+        inner.snapshot = OverlaySnapshot {
+            state: ConnectionState::Connected,
+            server_version: Some("1.0.0".into()),
+            status_message: None,
+            last_synced_at: None,
+            active_account: Some(AccountQuotaState {
+                id: "acc-1".into(),
+                email: "active@example.com".into(),
+                name: None,
+                is_current: true,
+                disabled: false,
+                subscription_tier: None,
+                quota_status: "ok".into(),
+                updated_at: None,
+                is_stale: false,
+                is_forbidden: false,
+                five_hour: None,
+                weekly: None,
+                extra_windows: Vec::new(),
+            }),
+            other_accounts: vec![
+                AccountQuotaState {
+                    id: "acc-2".into(),
+                    email: "two@example.com".into(),
+                    name: None,
+                    is_current: false,
+                    disabled: false,
+                    subscription_tier: None,
+                    quota_status: "ok".into(),
+                    updated_at: None,
+                    is_stale: false,
+                    is_forbidden: false,
+                    five_hour: None,
+                    weekly: None,
+                    extra_windows: Vec::new(),
+                },
+                AccountQuotaState {
+                    id: "acc-off".into(),
+                    email: "off@example.com".into(),
+                    name: None,
+                    is_current: false,
+                    disabled: true,
+                    subscription_tier: None,
+                    quota_status: "ok".into(),
+                    updated_at: None,
+                    is_stale: false,
+                    is_forbidden: false,
+                    five_hour: None,
+                    weekly: None,
+                    extra_windows: Vec::new(),
+                },
+            ],
+        };
+
+        let t0 = Instant::now();
+        assert!(inner.toggle_others_at(t0));
+        assert!(inner.is_in_expand_grace(t0 + Duration::from_millis(100)));
+        assert!(!inner.arm_switch_at("acc-2", t0 + Duration::from_millis(100)));
+        assert_eq!(inner.confirm_switch_account_id, None);
+
+        let t_after_grace = t0 + Duration::from_millis(EXPAND_GRACE_MS + 10);
+        assert!(inner.expire_timers_at(t_after_grace));
+        assert!(!inner.is_in_expand_grace(t_after_grace));
+        assert!(!inner.arm_switch_at("acc-off", t_after_grace));
+
+        // First step arms confirmation; wrong id cannot confirm; matching id confirms.
+        assert!(inner.arm_switch_at("acc-2", t_after_grace));
+        assert_eq!(inner.confirm_switch_account_id.as_deref(), Some("acc-2"));
+        assert_eq!(inner.confirm_switch("acc-other"), None);
+        assert_eq!(inner.confirm_switch("acc-2").as_deref(), Some("acc-2"));
+        assert_eq!(inner.confirm_switch_account_id, None);
+
+        // Confirmation auto-expires after CONFIRM_TIMEOUT_MS.
+        assert!(inner.arm_switch_at("acc-2", t_after_grace));
+        let t_expired = t_after_grace + Duration::from_millis(CONFIRM_TIMEOUT_MS + 10);
+        assert!(inner.expire_timers_at(t_expired));
+        assert_eq!(inner.confirm_switch_account_id, None);
+
+        // Collapsing resets confirmation and grace state.
+        assert!(inner.arm_switch_at("acc-2", t_expired));
+        assert!(!inner.toggle_others_at(t_expired));
+        assert_eq!(inner.confirm_switch_account_id, None);
+        assert_eq!(inner.expand_grace_until, None);
+    }
+
+    #[test]
+    fn hide_preserves_others_expanded_and_clears_transient_switch_state() {
+        let renderer = Rc::new(RefCell::new(D2dRenderer::new().expect("D2dRenderer::new")));
+        let popup = QuotaPopup::new(renderer);
+        popup.set_others_expanded(true);
+        {
+            let mut inner = popup.inner.borrow_mut();
+            inner.confirm_switch_account_id = Some("acc-2".into());
+            inner.confirm_deadline = Some(Instant::now() + Duration::from_secs(3));
+            inner.expand_grace_until = Some(Instant::now() + Duration::from_millis(200));
+            inner.scroll_offset = 42.0;
+        }
+
+        popup.hide();
+        let inner = popup.inner.borrow();
+        assert!(inner.others_expanded);
+        assert_eq!(inner.confirm_switch_account_id, None);
+        assert_eq!(inner.confirm_deadline, None);
+        assert_eq!(inner.expand_grace_until, None);
+        assert_eq!(inner.scroll_offset, 0.0);
     }
 
     #[test]
@@ -2658,5 +3342,27 @@ mod tests {
             choose_present_strategy(true, false, true),
             PresentStrategy::InPlace
         );
+    }
+
+    #[test]
+    fn status_banner_wraps_long_error_text_and_caps_height() {
+        let mut renderer = D2dRenderer::new().expect("D2dRenderer::new");
+        let banner_w = CARD_WIDTH_DIP - 28.0;
+
+        let (_, short_h) = renderer.measure_text(None, false, 11.0, "Switching account…", Some(banner_w));
+        let short_banner_h = compute_status_banner_height(short_h, 1.0);
+        assert!(short_banner_h >= 16.0);
+
+        let long_err = "Укажите путь к клиенту в Cockpit Tools и повторите переключение";
+        let (_, long_h) = renderer.measure_text(None, false, 11.0, long_err, Some(banner_w));
+        let long_banner_h = compute_status_banner_height(long_h, 1.0);
+        assert!(
+            long_banner_h > short_banner_h,
+            "Expected wrapped multi-line height ({long_banner_h}) > single-line ({short_banner_h})"
+        );
+
+        let huge_text = "Укажите путь к клиенту в Cockpit Tools и повторите переключение. ".repeat(10);
+        let (_, huge_h) = renderer.measure_text(None, false, 11.0, &huge_text, Some(banner_w));
+        assert_eq!(compute_status_banner_height(huge_h, 1.0), 54.0);
     }
 }

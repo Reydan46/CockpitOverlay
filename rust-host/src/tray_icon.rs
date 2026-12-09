@@ -18,12 +18,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::cli_providers::DetectedCliProvider;
+use crate::config::{UPDATE_MODE_AUTO, UPDATE_MODE_NOTIFY, UPDATE_MODE_OFF};
 use crate::ipc::{
     ConnectionState, ExternalProviderSnapshot, ExternalProviderStatus, OverlaySnapshot,
     ProviderKind,
 };
 use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 use crate::taskbar_discovery::TaskbarTarget;
+use crate::updater::{UpdateSnapshot, UpdateStatus};
 
 const CLASS_NAME: &str = "CockpitOverlayTrayHost";
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -38,6 +40,12 @@ const CMD_EXIT: u32 = 1006;
 const CMD_PIN: u32 = 1007;
 const CMD_FIXED_POSITION: u32 = 1008;
 const CMD_CENTER_WIDGET: u32 = 1009;
+const CMD_UPDATE_CHECK: u32 = 1010;
+const CMD_UPDATE_INSTALL: u32 = 1011;
+const CMD_UPDATE_OPEN_PAGE: u32 = 1012;
+const CMD_UPDATE_MODE_AUTO: u32 = 1013;
+const CMD_UPDATE_MODE_NOTIFY: u32 = 1014;
+const CMD_UPDATE_MODE_OFF: u32 = 1015;
 const CMD_DISPLAY_BASE: u32 = 2000;
 const CMD_PROVIDER_BASE: u32 = 3000;
 const CMD_WIDGET_PROVIDER_BASE: u32 = 4000;
@@ -59,8 +67,161 @@ pub enum TrayEvent {
     ProviderToggled { provider: ProviderKind, enabled: bool },
     WidgetProviderToggled { provider: ProviderKind, enabled: bool },
     ToggleAutostart,
+    CheckForUpdates,
+    InstallUpdate,
+    OpenUpdateReleasePage,
+    SetUpdateMode(String),
     MenuOpened,
     Exit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayUpdateState {
+    pub mode: String,
+    pub status_label: String,
+    pub action_install_label: Option<String>,
+    pub top_action_label: Option<String>,
+    pub top_action_is_install: bool,
+    pub release_url: Option<String>,
+    pub can_check: bool,
+    pub tooltip_badge: Option<String>,
+}
+
+impl TrayUpdateState {
+    pub fn idle(mode: &str) -> Self {
+        Self {
+            mode: mode.to_string(),
+            status_label: "Status: idle".to_string(),
+            action_install_label: None,
+            top_action_label: None,
+            top_action_is_install: false,
+            release_url: None,
+            can_check: true,
+            tooltip_badge: None,
+        }
+    }
+
+    pub fn from_snapshot(snap: &UpdateSnapshot, app_version: &str) -> Self {
+        let mode = snap.mode.clone();
+        match &snap.status {
+            UpdateStatus::Idle => Self::idle(&mode),
+            UpdateStatus::Checking => Self {
+                mode,
+                status_label: "Status: checking…".to_string(),
+                action_install_label: None,
+                top_action_label: None,
+                top_action_is_install: false,
+                release_url: None,
+                can_check: false,
+                tooltip_badge: None,
+            },
+            UpdateStatus::UpToDate => Self {
+                mode,
+                status_label: format!("Up to date (v{app_version})"),
+                action_install_label: None,
+                top_action_label: None,
+                top_action_is_install: false,
+                release_url: None,
+                can_check: true,
+                tooltip_badge: None,
+            },
+            UpdateStatus::Available {
+                version,
+                release_url,
+                can_self_update,
+                ..
+            } => Self {
+                mode,
+                status_label: if *can_self_update {
+                    format!("Available: v{version}")
+                } else {
+                    format!("Available: v{version} (read-only dir)")
+                },
+                action_install_label: Some(if *can_self_update {
+                    format!("Install v{version} & restart")
+                } else {
+                    format!("Download v{version}…")
+                }),
+                top_action_label: Some(if *can_self_update {
+                    format!("Update to v{version} & restart")
+                } else {
+                    format!("Download update v{version}…")
+                }),
+                top_action_is_install: *can_self_update,
+                release_url: Some(release_url.clone()),
+                can_check: true,
+                tooltip_badge: Some(format!("Update v{version} available")),
+            },
+            UpdateStatus::Downloading {
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let progress = match total_bytes {
+                    Some(total) if *total > 0 => {
+                        let pct = ((*downloaded_bytes).saturating_mul(100) / *total).min(100);
+                        format!("{pct}%")
+                    }
+                    _ => format!("{:.1} MB", *downloaded_bytes as f64 / 1_048_576.0),
+                };
+                Self {
+                    mode,
+                    status_label: format!("Downloading v{version} ({progress})"),
+                    action_install_label: None,
+                    top_action_label: None,
+                    top_action_is_install: false,
+                    release_url: None,
+                    can_check: false,
+                    tooltip_badge: Some(format!("Downloading v{version}…")),
+                }
+            }
+            UpdateStatus::Verifying { version } => Self {
+                mode,
+                status_label: format!("Verifying v{version}…"),
+                action_install_label: None,
+                top_action_label: None,
+                top_action_is_install: false,
+                release_url: None,
+                can_check: false,
+                tooltip_badge: None,
+            },
+            UpdateStatus::ReadyToInstall {
+                version,
+                release_url,
+                ..
+            } => Self {
+                mode,
+                status_label: format!("Ready to install: v{version}"),
+                action_install_label: Some(format!("Install v{version} & restart")),
+                top_action_label: Some(format!("Install update v{version} & restart")),
+                top_action_is_install: true,
+                release_url: Some(release_url.clone()),
+                can_check: true,
+                tooltip_badge: Some(format!("Update v{version} ready")),
+            },
+            UpdateStatus::Error {
+                message,
+                release_url,
+            } => {
+                let short: String = message.trim().chars().take(48).collect();
+                let suffix = if message.trim().chars().count() > 48 {
+                    "…"
+                } else {
+                    ""
+                };
+                Self {
+                    mode,
+                    status_label: format!("Error: {short}{suffix}"),
+                    action_install_label: None,
+                    top_action_label: None,
+                    top_action_is_install: false,
+                    release_url: release_url.clone(),
+                    can_check: true,
+                    tooltip_badge: None,
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -90,6 +251,7 @@ struct TrayInner {
     displays: Vec<(String, String, bool)>,
     providers: Vec<(ProviderKind, String, bool)>,
     widget_providers: Vec<(ProviderKind, String, bool, bool)>,
+    update_state: TrayUpdateState,
 }
 
 pub struct TrayIcon {
@@ -144,6 +306,7 @@ impl TrayIcon {
             displays: Vec::new(),
             providers: Vec::new(),
             widget_providers: Vec::new(),
+            update_state: TrayUpdateState::idle(UPDATE_MODE_AUTO),
         }));
 
         if hwnd != 0 {
@@ -203,6 +366,10 @@ impl TrayIcon {
         self.inner.borrow_mut().widget_providers = updated;
     }
 
+    pub fn set_update_state(&self, update_state: TrayUpdateState) {
+        self.inner.borrow_mut().update_state = update_state;
+    }
+
     pub fn update_state(
         &self,
         antigravity_enabled: bool,
@@ -226,6 +393,7 @@ impl TrayIcon {
             snapshot,
             external_providers,
             is_refreshing,
+            inner.update_state.tooltip_badge.as_deref(),
         );
         inner.refresh_enabled = summary.refresh_enabled;
         inner.account_text = summary.account_text;
@@ -304,12 +472,13 @@ where
 
     on_menu_opening();
 
-    let (display_snapshot, provider_snapshot, widget_provider_snapshot) = {
+    let (display_snapshot, provider_snapshot, widget_provider_snapshot, update_snapshot) = {
         let inner = inner_rc.borrow();
         (
             inner.displays.clone(),
             inner.providers.clone(),
             inner.widget_providers.clone(),
+            inner.update_state.clone(),
         )
     };
 
@@ -317,11 +486,18 @@ where
     let hdisplays = unsafe { CreatePopupMenu() };
     let hproviders = unsafe { CreatePopupMenu() };
     let hwidget_providers = unsafe { CreatePopupMenu() };
+    let hupdates = unsafe { CreatePopupMenu() };
     if hmenu.is_null()
         || hdisplays.is_null()
         || hproviders.is_null()
         || hwidget_providers.is_null()
+        || hupdates.is_null()
     {
+        if !hupdates.is_null() {
+            unsafe {
+                DestroyMenu(hupdates);
+            }
+        }
         if !hwidget_providers.is_null() {
             unsafe {
                 DestroyMenu(hwidget_providers);
@@ -374,6 +550,18 @@ where
     }
     unsafe {
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+
+    if let Some(ref label) = update_snapshot.top_action_label {
+        let cmd_id = if update_snapshot.top_action_is_install {
+            CMD_UPDATE_INSTALL
+        } else {
+            CMD_UPDATE_OPEN_PAGE
+        };
+        append_str(hmenu, MF_STRING, cmd_id as usize, &escape_menu_text(label));
+        unsafe {
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+        }
     }
 
     append_str(hmenu, MF_STRING, CMD_TOKEN_USAGE as usize, "Token usage…");
@@ -486,6 +674,72 @@ where
         CMD_WIDGET_APPEARANCE as usize,
         "Customize widget…",
     );
+
+    append_str(
+        hupdates,
+        MF_STRING | MF_GRAYED,
+        0,
+        &escape_menu_text(&update_snapshot.status_label),
+    );
+    if let Some(ref install_label) = update_snapshot.action_install_label {
+        let cmd_id = if update_snapshot.top_action_is_install {
+            CMD_UPDATE_INSTALL
+        } else {
+            CMD_UPDATE_OPEN_PAGE
+        };
+        append_str(
+            hupdates,
+            MF_STRING,
+            cmd_id as usize,
+            &escape_menu_text(install_label),
+        );
+    }
+    if update_snapshot.release_url.is_some() {
+        append_str(
+            hupdates,
+            MF_STRING,
+            CMD_UPDATE_OPEN_PAGE as usize,
+            "Open release page…",
+        );
+    }
+    append_str(
+        hupdates,
+        MF_STRING | if update_snapshot.can_check { 0 } else { MF_GRAYED },
+        CMD_UPDATE_CHECK as usize,
+        "Check for updates now",
+    );
+    unsafe {
+        AppendMenuW(hupdates, MF_SEPARATOR, 0, std::ptr::null());
+    }
+    append_str(
+        hupdates,
+        MF_STRING | if update_snapshot.mode == UPDATE_MODE_AUTO { MF_CHECKED } else { 0 },
+        CMD_UPDATE_MODE_AUTO as usize,
+        "Auto-install updates",
+    );
+    append_str(
+        hupdates,
+        MF_STRING | if update_snapshot.mode == UPDATE_MODE_NOTIFY { MF_CHECKED } else { 0 },
+        CMD_UPDATE_MODE_NOTIFY as usize,
+        "Notify only",
+    );
+    append_str(
+        hupdates,
+        MF_STRING | if update_snapshot.mode == UPDATE_MODE_OFF { MF_CHECKED } else { 0 },
+        CMD_UPDATE_MODE_OFF as usize,
+        "Manual only",
+    );
+
+    let updates_title = to_wide("Updates");
+    let updates_attached = unsafe {
+        AppendMenuW(
+            hmenu,
+            MF_POPUP,
+            hupdates as usize,
+            updates_title.as_ptr(),
+        ) != 0
+    };
+
     append_str(
         hmenu,
         MF_STRING | if autostart { MF_CHECKED } else { 0 },
@@ -514,6 +768,9 @@ where
     } as u32;
     unsafe {
         PostMessageW(hwnd as _, WM_NULL, 0, 0);
+        if !updates_attached {
+            DestroyMenu(hupdates);
+        }
         if !widget_providers_attached {
             DestroyMenu(hwidget_providers);
         }
@@ -552,6 +809,27 @@ struct TraySummary {
 }
 
 fn build_tray_summary(
+    app_version: &str,
+    antigravity_enabled: bool,
+    snapshot: &OverlaySnapshot,
+    external_providers: &[ExternalProviderSnapshot],
+    is_refreshing: bool,
+    update_badge: Option<&str>,
+) -> TraySummary {
+    let mut summary = build_tray_summary_inner(
+        app_version,
+        antigravity_enabled,
+        snapshot,
+        external_providers,
+        is_refreshing,
+    );
+    if let Some(badge) = update_badge.map(str::trim).filter(|s| !s.is_empty()) {
+        summary.tooltip_text = truncate_tooltip(&format!("{}\n{badge}", summary.tooltip_text));
+    }
+    summary
+}
+
+fn build_tray_summary_inner(
     app_version: &str,
     antigravity_enabled: bool,
     snapshot: &OverlaySnapshot,
@@ -740,6 +1018,12 @@ fn resolve_menu_command(
         CMD_CENTER_WIDGET => Some(TrayEvent::CenterWidget),
         CMD_WIDGET_APPEARANCE => Some(TrayEvent::OpenWidgetAppearance),
         CMD_AUTOSTART => Some(TrayEvent::ToggleAutostart),
+        CMD_UPDATE_CHECK => Some(TrayEvent::CheckForUpdates),
+        CMD_UPDATE_INSTALL => Some(TrayEvent::InstallUpdate),
+        CMD_UPDATE_OPEN_PAGE => Some(TrayEvent::OpenUpdateReleasePage),
+        CMD_UPDATE_MODE_AUTO => Some(TrayEvent::SetUpdateMode(UPDATE_MODE_AUTO.to_string())),
+        CMD_UPDATE_MODE_NOTIFY => Some(TrayEvent::SetUpdateMode(UPDATE_MODE_NOTIFY.to_string())),
+        CMD_UPDATE_MODE_OFF => Some(TrayEvent::SetUpdateMode(UPDATE_MODE_OFF.to_string())),
         CMD_EXIT => Some(TrayEvent::Exit),
         c if (CMD_DISPLAY_BASE..CMD_PROVIDER_BASE).contains(&c) => {
             let idx = (c - CMD_DISPLAY_BASE) as usize;
@@ -1013,6 +1297,22 @@ mod tests {
             resolve_menu_command(CMD_EXIT, &displays, &providers, &widget_providers),
             Some(TrayEvent::Exit)
         );
+        assert_eq!(
+            resolve_menu_command(CMD_UPDATE_CHECK, &displays, &providers, &widget_providers),
+            Some(TrayEvent::CheckForUpdates)
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_UPDATE_INSTALL, &displays, &providers, &widget_providers),
+            Some(TrayEvent::InstallUpdate)
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_UPDATE_OPEN_PAGE, &displays, &providers, &widget_providers),
+            Some(TrayEvent::OpenUpdateReleasePage)
+        );
+        assert_eq!(
+            resolve_menu_command(CMD_UPDATE_MODE_NOTIFY, &displays, &providers, &widget_providers),
+            Some(TrayEvent::SetUpdateMode(UPDATE_MODE_NOTIFY.to_string()))
+        );
 
         assert_eq!(
             resolve_menu_command(CMD_DISPLAY_BASE, &displays, &providers, &widget_providers),
@@ -1138,7 +1438,7 @@ mod tests {
         });
 
         let summary_with_codex =
-            build_tray_summary("0.14.0", false, &offline_snap, &[codex], false);
+            build_tray_summary("0.14.0", false, &offline_snap, &[codex], false, None);
         assert!(summary_with_codex.refresh_enabled);
         assert_eq!(summary_with_codex.account_text, None);
         assert_eq!(summary_with_codex.quota_text, None);
@@ -1152,8 +1452,14 @@ mod tests {
             ExternalProviderStatus::Loading,
             None,
         );
-        let summary_loading =
-            build_tray_summary("0.14.0", false, &offline_snap, &[loading_claude], false);
+        let summary_loading = build_tray_summary(
+            "0.14.0",
+            false,
+            &offline_snap,
+            &[loading_claude],
+            false,
+            None,
+        );
         assert!(summary_loading.refresh_enabled);
         assert_eq!(
             summary_loading.account_text.as_deref(),
@@ -1161,7 +1467,14 @@ mod tests {
         );
         assert_eq!(summary_loading.quota_text, None);
 
-        let summary_none = build_tray_summary("0.14.0", false, &offline_snap, &[], false);
+        let summary_none = build_tray_summary(
+            "0.14.0",
+            false,
+            &offline_snap,
+            &[],
+            false,
+            Some("Update v0.21.0 ready"),
+        );
         assert!(!summary_none.refresh_enabled);
         assert_eq!(
             summary_none.account_text.as_deref(),
@@ -1169,5 +1482,6 @@ mod tests {
         );
         assert_eq!(summary_none.quota_text, None);
         assert!(summary_none.tooltip_text.contains("no providers enabled"));
+        assert!(summary_none.tooltip_text.contains("Update v0.21.0 ready"));
     }
 }

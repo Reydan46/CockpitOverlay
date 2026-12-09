@@ -416,6 +416,22 @@ internal static class Program
         var parsedSwitchErr = CockpitProtocol.ParseAutomationSwitchResponse(envErr.Payload);
         Assert(!parsedSwitchErr.IsOk && parsedSwitchErr.Error?.Code == "unauthorized", "Switch unauthorized parsed");
 
+        Assert(
+            QuotaMonitorService.ShouldFallbackToCredentialsSwitch("antigravity_ide", "APP_PATH_NOT_FOUND"),
+            "Fallback enabled for antigravity_ide APP_PATH_NOT_FOUND");
+        Assert(
+            QuotaMonitorService.ShouldFallbackToCredentialsSwitch("ANTIGRAVITY_IDE", "app_path_not_found"),
+            "Fallback check is case-insensitive");
+        Assert(
+            !QuotaMonitorService.ShouldFallbackToCredentialsSwitch("antigravity", "APP_PATH_NOT_FOUND"),
+            "No fallback when already using antigravity platform");
+        Assert(
+            !QuotaMonitorService.ShouldFallbackToCredentialsSwitch("antigravity_ide", "unauthorized"),
+            "No fallback on unauthorized");
+        Assert(
+            !QuotaMonitorService.ShouldFallbackToCredentialsSwitch("antigravity_ide", null),
+            "No fallback on null error code");
+
         var readyEnv = CockpitProtocol.ParseEnvelope("""{"type":"event.ready","payload":{"version":"4.2.1"}}""");
         AssertEqual(readyEnv.Kind, WsEventKind.Ready, "Ready kind");
         AssertEqual(readyEnv.Version, "4.2.1", "Ready version");
@@ -457,6 +473,7 @@ internal static class Program
                   "dashboardZoom": 2.5,
                   "popupBlurMode": "unknown",
                   "popupOpacity": 5,
+                  "popupOthersExpanded": true,
                   "antigravityEnabled": false,
                   "codexEnabled": false,
                   "widgetCodexEnabled": false,
@@ -467,6 +484,9 @@ internal static class Program
                   "codexDataDir": "  D:\\data\\codex  ",
                   "claudeDataDir": "   ",
                   "dashboardProvider": "  CODEX  ",
+                  "updateMode": "invalid-mode",
+                  "updateCheckIntervalMinutes": 5,
+                  "updateRepo": "  https://github.com/ZarenOFF/CockpitOverlay  ",
                 }
                 """);
 
@@ -494,6 +514,7 @@ internal static class Program
             AssertEqual(cfg.DashboardZoom, OverlayConfig.MaxDashboardZoom, "DashboardZoom clamped to max");
             AssertEqual(cfg.PopupBlurMode, OverlayConfig.PopupBlurAcrylic, "Invalid PopupBlurMode normalized to acrylic");
             AssertEqual(cfg.PopupOpacity, OverlayConfig.MinPopupOpacity, "PopupOpacity clamped to min");
+            AssertEqual(cfg.PopupOthersExpanded, true, "PopupOthersExpanded loaded");
             AssertEqual(cfg.AntigravityEnabled, false, "AntigravityEnabled loaded");
             AssertEqual(cfg.CodexEnabled, false, "CodexEnabled loaded");
             AssertEqual(cfg.ClaudeEnabled, true, "ClaudeEnabled default");
@@ -512,6 +533,9 @@ internal static class Program
             AssertEqual(OverlayConfig.ParseDashboardProvider("all"), (TokenProviderKind?)null, "ParseDashboardProvider all");
             AssertEqual(OverlayConfig.FormatDashboardProvider(TokenProviderKind.Codex), OverlayConfig.DashboardProviderCodex, "FormatDashboardProvider codex");
             AssertEqual(OverlayConfig.FormatDashboardProvider(null), OverlayConfig.DashboardProviderAll, "FormatDashboardProvider null");
+            AssertEqual(cfg.UpdateMode, OverlayConfig.UpdateModeAuto, "Invalid UpdateMode falls back to auto");
+            AssertEqual(cfg.UpdateCheckIntervalMinutes, OverlayConfig.MinUpdateCheckIntervalMinutes, "UpdateCheckIntervalMinutes clamped to min");
+            AssertEqual(cfg.UpdateRepo, "https://github.com/ZarenOFF/CockpitOverlay", "UpdateRepo trimmed");
 
             cfg.WidgetOffset = 120;
             cfg.WidgetStyle = " BARS ";
@@ -541,9 +565,18 @@ internal static class Program
             cfg.ClaudeCliPath = "  C:\\bin\\claude.exe  ";
             cfg.ClaudeDataDir = "  E:\\claude  ";
             cfg.DashboardProvider = " claude ";
+            cfg.UpdateMode = " NOTIFY ";
+            cfg.UpdateCheckIntervalMinutes = 99999;
+            cfg.UpdateRepo = "   ";
+            cfg.PopupOthersExpanded = false;
             cfg.Save(path);
 
             var reloaded = OverlayConfig.Load(path);
+            AssertEqual(reloaded.PopupOthersExpanded, false, "Saved PopupOthersExpanded false");
+            reloaded.PopupOthersExpanded = true;
+            reloaded.Save(path);
+            reloaded = OverlayConfig.Load(path);
+            AssertEqual(reloaded.PopupOthersExpanded, true, "Saved PopupOthersExpanded true");
             AssertEqual(reloaded.DashboardProvider, OverlayConfig.DashboardProviderClaude, "Saved DashboardProvider");
             AssertEqual(reloaded.ClaudeDataDir, @"E:\claude", "Saved ClaudeDataDir");
             AssertEqual(reloaded.WidgetOffset, 120, "Saved WidgetOffset");
@@ -573,12 +606,17 @@ internal static class Program
             AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "Saved ClaudePollIntervalSeconds");
             AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "Saved CodexCliPath");
             AssertEqual(reloaded.ClaudeCliPath, @"C:\bin\claude.exe", "Saved ClaudeCliPath trimmed");
+            AssertEqual(reloaded.UpdateMode, OverlayConfig.UpdateModeNotify, "Saved UpdateMode normalized");
+            AssertEqual(reloaded.UpdateCheckIntervalMinutes, OverlayConfig.MaxUpdateCheckIntervalMinutes, "Saved UpdateCheckIntervalMinutes clamped to max");
+            AssertEqual(reloaded.UpdateRepo, (string?)null, "Whitespace UpdateRepo normalized to null");
 
             reloaded.ResetWidgetAppearance();
             AssertEqual(reloaded.WidgetEnabled, false, "ResetWidgetAppearance preserves WidgetEnabled");
             AssertEqual(reloaded.WidgetPinned, true, "ResetWidgetAppearance preserves WidgetPinned");
             AssertEqual(reloaded.WidgetFixedPosition, true, "ResetWidgetAppearance preserves WidgetFixedPosition");
             AssertEqual(reloaded.WidgetOffset, 120, "ResetWidgetAppearance preserves WidgetOffset");
+            AssertEqual(reloaded.PopupOthersExpanded, true, "ResetWidgetAppearance preserves PopupOthersExpanded");
+            AssertEqual(new OverlayConfig().PopupOthersExpanded, false, "Default PopupOthersExpanded is false");
             AssertEqual(reloaded.WidgetStyle, OverlayConfig.WidgetStyleClassic, "ResetWidgetAppearance resets WidgetStyle");
             AssertEqual(reloaded.WidgetShowIcon, false, "ResetWidgetAppearance resets WidgetShowIcon");
             AssertEqual(reloaded.WidgetShowBarLabels, true, "ResetWidgetAppearance resets WidgetShowBarLabels");
@@ -605,6 +643,9 @@ internal static class Program
             AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "ResetWidgetAppearance preserves ClaudePollIntervalSeconds");
             AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "ResetWidgetAppearance preserves CodexCliPath");
             AssertEqual(reloaded.ClaudeCliPath, @"C:\bin\claude.exe", "ResetWidgetAppearance preserves ClaudeCliPath");
+            AssertEqual(reloaded.UpdateMode, OverlayConfig.UpdateModeNotify, "ResetWidgetAppearance preserves UpdateMode");
+            AssertEqual(new OverlayConfig().UpdateMode, OverlayConfig.UpdateModeAuto, "Default UpdateMode is auto");
+            AssertEqual(new OverlayConfig().UpdateCheckIntervalMinutes, OverlayConfig.DefaultUpdateCheckIntervalMinutes, "Default UpdateCheckIntervalMinutes is 120");
 
             // Legacy JSON without "dashboard" produces valid defaults
             AssertEqual(reloaded.Dashboard.Period, DashboardPreferences.Period30d, "Default Dashboard.Period is 30");

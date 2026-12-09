@@ -57,6 +57,12 @@ public sealed class OverlayConfig
     public const int MinPopupOpacity = 20;
     public const int MaxPopupOpacity = 100;
     public const int DefaultPopupOpacity = 55;
+    public const string UpdateModeAuto = "auto";
+    public const string UpdateModeNotify = "notify";
+    public const string UpdateModeOff = "off";
+    public const int MinUpdateCheckIntervalMinutes = 15;
+    public const int MaxUpdateCheckIntervalMinutes = 1440;
+    public const int DefaultUpdateCheckIntervalMinutes = 120;
     public static readonly string[] WidgetFontPresets =
     [
         "Segoe UI Variable Text",
@@ -102,6 +108,7 @@ public sealed class OverlayConfig
     public DashboardPreferences Dashboard { get; set; } = new();
     public string PopupBlurMode { get; set; } = PopupBlurAcrylic;
     public int PopupOpacity { get; set; } = DefaultPopupOpacity;
+    public bool PopupOthersExpanded { get; set; } = false;
     public bool AntigravityEnabled { get; set; } = true;
     public bool CodexEnabled { get; set; } = true;
     public bool ClaudeEnabled { get; set; } = true;
@@ -112,6 +119,9 @@ public sealed class OverlayConfig
     public int ClaudePollIntervalSeconds { get; set; } = DefaultClaudePollIntervalSeconds;
     public string? CodexCliPath { get; set; } = null;
     public string? ClaudeCliPath { get; set; } = null;
+    public string UpdateMode { get; set; } = UpdateModeAuto;
+    public int UpdateCheckIntervalMinutes { get; set; } = DefaultUpdateCheckIntervalMinutes;
+    public string? UpdateRepo { get; set; } = null;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -182,6 +192,16 @@ public sealed class OverlayConfig
         if (string.Equals(trimmed, DashboardProviderClaude, StringComparison.OrdinalIgnoreCase))
             return DashboardProviderClaude;
         return DashboardProviderAll;
+    }
+
+    public static string NormalizeUpdateMode(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.Equals(trimmed, UpdateModeNotify, StringComparison.OrdinalIgnoreCase))
+            return UpdateModeNotify;
+        if (string.Equals(trimmed, UpdateModeOff, StringComparison.OrdinalIgnoreCase))
+            return UpdateModeOff;
+        return UpdateModeAuto;
     }
 
     public static TokenProviderKind? ParseDashboardProvider(string? value) => NormalizeDashboardProvider(value) switch
@@ -259,6 +279,12 @@ public sealed class OverlayConfig
         ClaudePollIntervalSeconds = Math.Clamp(ClaudePollIntervalSeconds, MinClaudePollIntervalSeconds, MaxClaudePollIntervalSeconds);
         CodexCliPath = string.IsNullOrWhiteSpace(CodexCliPath) ? null : CodexCliPath.Trim();
         ClaudeCliPath = string.IsNullOrWhiteSpace(ClaudeCliPath) ? null : ClaudeCliPath.Trim();
+        UpdateMode = NormalizeUpdateMode(UpdateMode);
+        UpdateCheckIntervalMinutes = Math.Clamp(
+            UpdateCheckIntervalMinutes,
+            MinUpdateCheckIntervalMinutes,
+            MaxUpdateCheckIntervalMinutes);
+        UpdateRepo = string.IsNullOrWhiteSpace(UpdateRepo) ? null : UpdateRepo.Trim();
         SwitchPlatform = string.IsNullOrWhiteSpace(SwitchPlatform)
             ? CockpitProtocol.AntigravityIdePlatform
             : SwitchPlatform.Trim();

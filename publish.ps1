@@ -1,4 +1,4 @@
-# Release packaging & local deployment for CockpitOverlay.
+﻿# Release packaging & local deployment for CockpitOverlay.
 # Examples:
 #   powershell -ExecutionPolicy Bypass -File publish.ps1
 #   powershell -ExecutionPolicy Bypass -File publish.ps1 -Deploy
@@ -336,8 +336,12 @@ if (Test-Path $zipPath) {
 }
 Compress-Archive -Path "$stage\*" -DestinationPath $zipPath
 
+$exeHash = (Get-FileHash -LiteralPath "$stage\CockpitOverlay.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
 $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText($shaPath, "$hash *$artifactBase.zip`r`n", (New-Object Text.UTF8Encoding $false))
+$sumsPath = Join-Path $publishRoot "SHA256SUMS.txt"
+$sumsContent = "$exeHash *CockpitOverlay.exe`r`n$hash *$artifactBase.zip`r`n"
+[IO.File]::WriteAllText($sumsPath, $sumsContent, (New-Object Text.UTF8Encoding $false))
 
 # If deploying, stop running instance BEFORE updating publish\ and target install folder
 if ($Deploy) {

@@ -60,6 +60,12 @@ pub const MAX_DASHBOARD_WINDOW_HEIGHT: i32 = 2160;
 pub const MIN_POPUP_OPACITY: i32 = 20;
 pub const MAX_POPUP_OPACITY: i32 = 100;
 pub const DEFAULT_POPUP_OPACITY: i32 = 55;
+pub const UPDATE_MODE_AUTO: &str = "auto";
+pub const UPDATE_MODE_NOTIFY: &str = "notify";
+pub const UPDATE_MODE_OFF: &str = "off";
+pub const MIN_UPDATE_CHECK_INTERVAL_MINUTES: i32 = 15;
+pub const MAX_UPDATE_CHECK_INTERVAL_MINUTES: i32 = 1440;
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES: i32 = 120;
 
 const STARTUP_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "CockpitOverlay";
@@ -268,6 +274,7 @@ pub struct OverlayConfig {
     pub dashboard: DashboardPreferences,
     pub popup_blur_mode: String,
     pub popup_opacity: i32,
+    pub popup_others_expanded: bool,
     pub antigravity_enabled: bool,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -280,6 +287,10 @@ pub struct OverlayConfig {
     pub codex_cli_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_cli_path: Option<String>,
+    pub update_mode: String,
+    pub update_check_interval_minutes: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_repo: Option<String>,
 }
 
 impl Default for OverlayConfig {
@@ -317,6 +328,7 @@ impl Default for OverlayConfig {
             dashboard: DashboardPreferences::default(),
             popup_blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
             popup_opacity: DEFAULT_POPUP_OPACITY,
+            popup_others_expanded: false,
             antigravity_enabled: true,
             codex_enabled: true,
             claude_enabled: true,
@@ -327,6 +339,9 @@ impl Default for OverlayConfig {
             claude_poll_interval_seconds: DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS,
             codex_cli_path: None,
             claude_cli_path: None,
+            update_mode: UPDATE_MODE_AUTO.to_string(),
+            update_check_interval_minutes: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES,
+            update_repo: None,
         }
     }
 }
@@ -404,6 +419,17 @@ impl OverlayConfig {
             DASHBOARD_PROVIDER_CLAUDE.to_string()
         } else {
             DASHBOARD_PROVIDER_ALL.to_string()
+        }
+    }
+
+    pub fn normalize_update_mode(value: Option<&str>) -> String {
+        let trimmed = value.map(str::trim).unwrap_or("");
+        if trimmed.eq_ignore_ascii_case(UPDATE_MODE_NOTIFY) {
+            UPDATE_MODE_NOTIFY.to_string()
+        } else if trimmed.eq_ignore_ascii_case(UPDATE_MODE_OFF) {
+            UPDATE_MODE_OFF.to_string()
+        } else {
+            UPDATE_MODE_AUTO.to_string()
         }
     }
 
@@ -515,6 +541,12 @@ impl OverlayConfig {
         );
         self.codex_cli_path = normalize_opt_string(self.codex_cli_path.take());
         self.claude_cli_path = normalize_opt_string(self.claude_cli_path.take());
+        self.update_mode = Self::normalize_update_mode(Some(&self.update_mode));
+        self.update_check_interval_minutes = self.update_check_interval_minutes.clamp(
+            MIN_UPDATE_CHECK_INTERVAL_MINUTES,
+            MAX_UPDATE_CHECK_INTERVAL_MINUTES,
+        );
+        self.update_repo = normalize_opt_string(self.update_repo.take());
         let platform = self.switch_platform.trim();
         self.switch_platform = if platform.is_empty() {
             ANTIGRAVITY_IDE_PLATFORM.to_string()
@@ -674,6 +706,7 @@ fn round_decimals(value: f64, decimals: i32) -> f64 {
 /// Strips `//` line comments, `/* ... */` block comments, and trailing commas
 /// outside JSON string literals so C#-style JSONC config files parse cleanly.
 pub fn strip_jsonc(raw: &str) -> String {
+    let raw = raw.trim_start_matches('\u{feff}');
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut no_comments = String::with_capacity(len);
@@ -979,6 +1012,7 @@ mod tests {
             "colorLevels": false,
             "popupBlurMode": "BLUR",
             "popupOpacity": 5,
+            "popupOthersExpanded": true,
             "antigravityEnabled": false,
             "codexEnabled": false,
             "claudeEnabled": true,
@@ -1011,6 +1045,7 @@ mod tests {
         assert!(!cfg.color_levels);
         assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_SIMPLE);
         assert_eq!(cfg.popup_opacity, MIN_POPUP_OPACITY);
+        assert!(cfg.popup_others_expanded);
         assert!(!cfg.antigravity_enabled);
         assert!(!cfg.codex_enabled);
         assert!(cfg.claude_enabled);
@@ -1035,6 +1070,7 @@ mod tests {
         assert!(cfg.widget_fixed_position);
         assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_ACRYLIC);
         assert_eq!(cfg.popup_opacity, DEFAULT_POPUP_OPACITY);
+        assert!(cfg.popup_others_expanded);
         assert!(!cfg.antigravity_enabled);
         assert!(!cfg.codex_enabled);
         assert!(!cfg.widget_codex_enabled);
@@ -1042,6 +1078,7 @@ mod tests {
         assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
 
         let def_cfg = OverlayConfig::default();
+        assert!(!def_cfg.popup_others_expanded);
         assert_eq!(def_cfg.dashboard_provider, DASHBOARD_PROVIDER_ALL);
         assert!(def_cfg.antigravity_enabled);
         assert!(def_cfg.codex_enabled);
@@ -1211,6 +1248,44 @@ mod tests {
         cfg.save(&path).unwrap();
         let reloaded = OverlayConfig::load(&path);
         assert_eq!(reloaded.dashboard, cfg.dashboard);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_settings_roundtrip_and_normalization() {
+        let dir = std::env::temp_dir().join(format!("cockpit_rust_upd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cfg.json");
+
+        let jsonc = "\u{feff}{\n\
+            \"updateMode\": \"NOTIFY\",\n\
+            \"updateCheckIntervalMinutes\": 5,\n\
+            \"updateRepo\": \"  https://github.com/ZarenOFF/CockpitOverlay  \"\n\
+        }";
+        fs::write(&path, jsonc).unwrap();
+
+        let mut cfg = OverlayConfig::load(&path);
+        assert_eq!(cfg.update_mode, UPDATE_MODE_NOTIFY);
+        assert_eq!(cfg.update_check_interval_minutes, MIN_UPDATE_CHECK_INTERVAL_MINUTES);
+        assert_eq!(
+            cfg.update_repo.as_deref(),
+            Some("https://github.com/ZarenOFF/CockpitOverlay")
+        );
+
+        cfg.update_mode = "unknown".to_string();
+        cfg.update_check_interval_minutes = 99999;
+        cfg.update_repo = Some("   ".to_string());
+        cfg.save(&path).unwrap();
+
+        let reloaded = OverlayConfig::load(&path);
+        assert_eq!(reloaded.update_mode, UPDATE_MODE_AUTO);
+        assert_eq!(
+            reloaded.update_check_interval_minutes,
+            MAX_UPDATE_CHECK_INTERVAL_MINUTES
+        );
+        assert_eq!(reloaded.update_repo, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

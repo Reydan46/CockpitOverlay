@@ -677,6 +677,78 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
+    fn draw_icon_segments(
+        &self,
+        x: f32,
+        y: f32,
+        size: f32,
+        stroke_w: f32,
+        color: Rgba,
+        segments: &[((f32, f32), (f32, f32))],
+    ) {
+        let Ok(brush) =
+            (unsafe { self.renderer.dc_target.CreateSolidColorBrush(&color.to_d2d(), None) })
+        else {
+            return;
+        };
+        let scale = size / 10.0;
+        let pt = |px: f32, py: f32| D2D_POINT_2F {
+            x: x + px * scale,
+            y: y + py * scale,
+        };
+        unsafe {
+            for &((x0, y0), (x1, y1)) in segments {
+                self.renderer.dc_target.DrawLine(
+                    pt(x0, y0),
+                    pt(x1, y1),
+                    &brush,
+                    stroke_w,
+                    &self.renderer.icon_stroke_style,
+                );
+            }
+        }
+    }
+
+    pub fn draw_switch_icon(&self, x: f32, y: f32, size: f32, stroke_w: f32, color: Rgba) {
+        self.draw_icon_segments(
+            x,
+            y,
+            size,
+            stroke_w,
+            color,
+            &[
+                ((1.5, 3.2), (8.5, 3.2)),
+                ((6.5, 1.5), (8.5, 3.2)),
+                ((6.5, 4.9), (8.5, 3.2)),
+                ((8.5, 6.8), (1.5, 6.8)),
+                ((3.5, 5.1), (1.5, 6.8)),
+                ((3.5, 8.5), (1.5, 6.8)),
+            ],
+        );
+    }
+
+    pub fn draw_check_icon(&self, x: f32, y: f32, size: f32, stroke_w: f32, color: Rgba) {
+        self.draw_icon_segments(
+            x,
+            y,
+            size,
+            stroke_w,
+            color,
+            &[((1.8, 5.2), (4.2, 7.7)), ((4.2, 7.7), (8.4, 2.4))],
+        );
+    }
+
+    pub fn draw_close_icon(&self, x: f32, y: f32, size: f32, stroke_w: f32, color: Rgba) {
+        self.draw_icon_segments(
+            x,
+            y,
+            size,
+            stroke_w,
+            color,
+            &[((2.2, 2.2), (7.8, 7.8)), ((7.8, 2.2), (2.2, 7.8))],
+        );
+    }
+
     pub fn draw_text(
         &mut self,
         font_family: Option<&str>,
@@ -927,5 +999,38 @@ mod tests {
         )
         .expect("render_and_present_popup");
         assert_eq!(&*events.borrow(), &["draw", "before_blit"]);
+    }
+
+    #[test]
+    fn draws_popup_action_icons_with_visible_pixels() {
+        let mut r = D2dRenderer::new().expect("D2dRenderer::new");
+        let color = Rgba::rgb(255, 255, 255);
+        for name in ["switch", "check", "close"] {
+            let mut non_zero_alpha = 0usize;
+            r.render_to_dib(
+                20,
+                20,
+                |ctx| {
+                    match name {
+                        "switch" => ctx.draw_switch_icon(4.0, 4.0, 12.0, 1.4, color),
+                        "check" => ctx.draw_check_icon(4.0, 4.0, 12.0, 1.5, color),
+                        _ => ctx.draw_close_icon(4.0, 4.0, 12.0, 1.4, color),
+                    }
+                    Ok(())
+                },
+                |_screen, _mem, pixels| {
+                    for px in pixels.chunks_exact(4) {
+                        if px[3] > 0 {
+                            non_zero_alpha += 1;
+                        }
+                    }
+                },
+            )
+            .expect("render_to_dib");
+            assert!(
+                non_zero_alpha > 10,
+                "expected visible icon pixels for {name}, got {non_zero_alpha}"
+            );
+        }
     }
 }

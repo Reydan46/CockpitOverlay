@@ -13,7 +13,7 @@
 - `Native/WinSqlite3.cs` — P/Invoke-обёртка над системной `winsqlite3.dll` Windows 10/11 (чтение SQLite + `-wal` в режиме `SQLITE_OPEN_READONLY` без внешних NuGet-зависимостей).
 - `Core/`:
   - `AppVersion.cs` — чтение версии сборки (`DisplayVersion` вида `0.2.0` для трея/UI и `FullInformationalVersion` с git-ревизией).
-  - `OverlayConfig.cs` — чтение/запись `cockpit-overlay.json` (из `AppContext.BaseDirectory`), нормализация параметров (включая `DashboardPreferences` для полного сохранения состояния окна статистики токенов), управление автозапуском в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` с проверкой совпадения пути (`MatchesAutostartValue`).
+  - `OverlayConfig.cs` — чтение/запись `cockpit-overlay.json` (из `AppContext.BaseDirectory`), нормализация параметров (включая `DashboardPreferences` для полного сохранения состояния окна статистики токенов и `popupOthersExpanded` для запоминания раскрытия списка остальных аккаунтов в попапе), управление автозапуском в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` с проверкой совпадения пути (`MatchesAutostartValue`).
   - `ProtobufReader.cs` — потоковый `ref struct`-парсер бинарного формата Protocol Buffers поверх `ReadOnlySpan<byte>` без лишних аллокаций.
   - `TokenUsageModels.cs` / `TokenUsageProviderRegistry.cs` / `TokenUsageScanner.cs` / `CodexTokenUsageScanner.cs` / `ClaudeTokenUsageScanner.cs` — мультипровайдерный реестр `ITokenUsageProvider` (`Antigravity`, `Codex`, `Claude` в статусе `Ready`):
     - **Antigravity**: чтение `conversation_summaries.db` и `conversations/*.db` одновременно из `~/.gemini/antigravity` (VS Code / IDE), `~/.gemini/antigravity-cli` (`agy`) и `~/.t3/userdata/providers/antigravity`, параллельный разбор SQLite при промахе кэша (`token-usage-cache.json`);
@@ -36,10 +36,11 @@
 - `Widget/`:
   - `TaskbarDiscovery.cs` — перечисление панелей задач (`Shell_TrayWnd` и `Shell_SecondaryTrayWnd`) и сопоставление каждой с `DeviceName` и геометрией монитора.
   - `rust-host/src/d2d_renderer.rs` — программный Direct2D/DirectWrite-рендерер виджета и попапа с векторными геометриями иконок провайдеров **Antigravity**, **Codex** и **Claude** (`draw_provider_icon`).
-  - `TaskbarWidget.cs` / `rust-host/src/taskbar_widget.rs` — дочернее неактивируемое layered-окно (`WS_CHILD` в `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` на `HWND_TOP`, `MA_NOACTIVATE`) с поддержкой нескольких экземпляров на разных мониторах, мультипровайдерной полосой из 1–3 секций (`Antigravity`, `Codex`, `Claude`) с учётом раздельных флагов `widget*Enabled`, разделителями и автоматическими иконками при 2+ секциях, `Context bar` под секцией `Antigravity`, заглушками `Quotas / popup only` и `Quotas / disabled` и обработкой ховера, ЛКМ, ПКМ и перетаскивания без моргания при клике по панели задач.
-  - `TrayIcon.cs` / `rust-host/src/tray_icon.rs` — иконка в трее и нативное меню (`Displays` с чекбоксами по мониторам, `Providers` для включения опроса/попапа по обнаруженным провайдерам `Antigravity`/`Codex`/`Claude`, `Widget providers` для раздельной видимости провайдеров в виджете на панели задач, адаптивная сводка без `Antigravity: offline` при его отключении, единый путь открытия меню по ПКМ на виджете и иконке в трее).
+  - `TaskbarWidget.cs` / `rust-host/src/taskbar_widget.rs` — дочернее неактивируемое layered-окно (`WS_CHILD` в `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` на `HWND_TOP`, `MA_NOACTIVATE`) с поддержкой нескольких экземпляров на разных мониторах, мультипровайдерной полосой из 1–3 секций (`Antigravity`, `Codex`, `Claude`) с учётом раздельных флагов `widget*Enabled`, разделителями и автоматическими иконками при 2+ секциях, `Context bar` под секцией `Antigravity`, заглушками `Quotas / popup only` и `Quotas / disabled` и обработкой ховера, ЛКМ, ПКМ и перетаскивания без моргания при клике по панели задач (с освобождением `RefCell`-заимствования перед `SetCapture`/`ReleaseCapture`, защищающим от реентрантного `BorrowMutError` на `WM_CAPTURECHANGED`).
+  - `TrayIcon.cs` / `rust-host/src/tray_icon.rs` — иконка в трее и нативное меню (`Displays` с чекбоксами по мониторам, `Providers` для включения опроса/попапа по обнаруженным провайдерам `Antigravity`/`Codex`/`Claude`, `Widget providers` для раздельной видимости провайдеров в виджете на панели задач, подменю `Updates` для проверки/установки обновлений и выбора режима, адаптивная сводка без `Antigravity: offline` при его отключении, единый путь открытия меню по ПКМ на виджете и иконке в трее).
+- `rust-host/src/updater.rs` — нативный HTTPS-автоапдейтер поверх WinHTTP (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, поддержка `ETag`/`304 Not Modified`, работа с GitHub Releases и Forgejo/Gitea API), проверка целостности по `SHA256SUMS.txt` через Windows CNG (`bcrypt.dll`), smoke-check нового бинаря (`--version`), атомарный rename-swap `.exe` с откатом при ошибке запуска и передачей `--wait-pid`, плюс CLI-проверка `--check-update`.
 - `UI/`:
-  - `QuotaPopupWindow.xaml` / `.xaml.cs` — неактивируемое всплывающее окно (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), позиционируемое над виджетом с учётом рабочей области монитора и DPI.
+  - `QuotaPopupWindow.xaml` / `.xaml.cs` / `rust-host/src/quota_popup.rs` — неактивируемое всплывающее окно (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), позиционируемое над виджетом с учётом рабочей области монитора и DPI; в нативном `quota_popup.rs` реализованы запоминание раскрытия списка `Other accounts` (`popupOthersExpanded`) и безопасное двухшаговое переключение аккаунтов (`⇄` → `✓`/`×`) с 250 мс защитой от случайного клика при раскрытии и 3.5 с автоотменой.
   - `TokenUsageWindow.xaml` / `.xaml.cs` — минималистичное центрированное окно аналитики расхода токенов с пульсирующими скелетонами загрузки без сдвига макета, ранним фоновым предсканом и пре-агрегацией параллельно с `InitializeComponent()`, полным автосохранением и восстановлением пользовательского состояния через `DashboardPreferences` (`period`, `granularity`, `chartModeAll`/`chartModeSingle`, `chartMetric`, `mixShowProviders`, `heatmapSpan`, `rightBreakdown`, `detailTab`, сортировки таблиц, фильтры и размеры/состояние окна), переключателем провайдеров (`Все` / `Antigravity` / `Codex` / `Claude`) и сегментными контролами в стиле `Elevated Glass`, 4 KPI-карточками с провайдерными микро-полосками и тултипами в режиме `Все`, полосой состава (`Провайдеры | Типы`), графиком `Линия` (слоистые области `Stacked Area` по провайдерам в режиме `Все`) / `Стек` / `Провайдеры` и хитмапой с раскраской по доминирующему провайдеру и батчингом векторной геометрии (`GeometryGroup`), компактной карточкой `Провайдеры | Источники`, единой карточкой со вкладками (`Сессии` с бейджами `AG`/`CL`/`CX` / `Модели` / `Папки` с 3-цветными полосками долей) и центрированной пагинацией, ленивой привязкой неактивных вкладок и раскрывающейся детальки сессии, кастомными тултипами (сортировка провайдеров по убыванию использования) и аппаратно-ускоренной плавной прокруткой (`CompositionTarget.Rendering` с дедупликацией кадров, scoped 1 мс таймером на 144 Гц+ и отменой при внешнем скролле).
 - `App.xaml` / `App.xaml.cs` — `SingleInstance` mutex (`CockpitOverlay.SingleInstance`), глобальный обработчик исключений (лог в `cockpit-overlay-error.log`), таймеры задержки показа/скрытия попапа (180 мс / 260 мс), защита от наложения меню ПКМ на попап и аппаратный GPU-рендер (`RenderMode.Default`) для on-demand режима `--ui-host` при сохранении `SoftwareOnly` в standalone-режиме.
 - `tests/CockpitOverlay.Tests/` — автономный консольный раннер модульных тестов без сторонних тестовых пакетов.
@@ -51,7 +52,7 @@
    - Ответ: `response.accounts` (`current_account_id`, `accounts[]` с полями `id`, `email`, `name`, `is_current`, `disabled`, `last_used`, `subscription_tier`).
 2. **Automation API v1** (camelCase + `auth_token` из `server.json`):
    - Запрос квоты: `{"type":"request.automation","payload":{"version":1,"requestId":"...","authToken":"...","command":{"operation":"quota","platform":"antigravity","accountId":"...","refresh":false}}}`
-   - Переключение аккаунта: `{"type":"request.automation","payload":{"version":1,"requestId":"...","authToken":"...","command":{"operation":"switch","platform":"antigravity_ide","accountId":"..."}}}`
+   - Переключение аккаунта: `{"type":"request.automation","payload":{"version":1,"requestId":"...","authToken":"...","command":{"operation":"switch","platform":"antigravity_ide","accountId":"..."}}}` (при ошибке `APP_PATH_NOT_FOUND`, если Antigravity IDE не установлена, клиент автоматически повторяет с `"platform": "antigravity"` без перезапуска IDE и запоминает фолбэк на текущую сессию).
    - При ошибке `unauthorized` клиент принудительно переподключается и заново читает `server.json` (на случай перезапуска Cockpit Tools).
 3. **Push-события**:
    - `event.ready`, `event.data_changed`, `event.account_switched`.
@@ -82,8 +83,15 @@ dotnet run --project tests/CockpitOverlay.Tests/CockpitOverlay.Tests.csproj
 # Проверка локальных CLI-провайдеров (Codex и Claude) без запуска GUI
 .\rust-host\target\debug\cockpit-overlay-host.exe --probe-providers
 
-# Сборка релиза (прогон тестов + single-file exe + zip + .sha256 в папке publish\)
+# Разовая проверка наличия обновлений из CLI
+.\rust-host\target\debug\cockpit-overlay-host.exe --check-update
+
+# Сборка релиза (прогон тестов + single-file exe + zip + .sha256 + SHA256SUMS.txt в папке publish\)
 powershell -ExecutionPolicy Bypass -File publish.ps1
+
+# Публикация через GitHub Actions (.github/workflows/release.yml):
+# при пуше тега vX.Y.Z (совпадающего с <VersionPrefix> в Directory.Build.props) собирает релиз на windows-latest,
+# прогоняет .NET и Rust тесты и прикрепляет к GitHub Release файлы CockpitOverlay.exe, zip, .sha256 и SHA256SUMS.txt
 
 # Сборка и горячее обновление установленной копии пользователя (вне publish\) с перезапуском
 powershell -ExecutionPolicy Bypass -File publish.ps1 -Deploy

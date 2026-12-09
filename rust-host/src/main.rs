@@ -17,6 +17,7 @@ mod sqlite;
 mod taskbar_discovery;
 mod taskbar_widget;
 mod tray_icon;
+mod updater;
 mod ws_monitor;
 
 use std::cell::RefCell;
@@ -45,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::cli_providers::{ExternalProvidersConfig, ExternalProvidersHandle};
-use crate::config::OverlayConfig;
+use crate::config::{OverlayConfig, UPDATE_MODE_AUTO};
 use crate::d2d_renderer::D2dRenderer;
 use crate::ipc::{
     AccountQuotaState, ActiveSessionContext, AnchorRect, ConnectionState,
@@ -55,7 +56,8 @@ use crate::ipc::{
 use crate::ipc_server::{UiHostBridge, UiMode};
 use crate::quota_popup::{PopupEvent, QuotaPopup};
 use crate::taskbar_widget::{TaskbarWidget, WidgetAppearance, WidgetEvent, WidgetProviderSection};
-use crate::tray_icon::{TrayEvent, TrayIcon};
+use crate::tray_icon::{TrayEvent, TrayIcon, TrayUpdateState};
+use crate::updater::{AutoUpdaterHandle, UpdateSnapshot, UpdateStatus, UpdaterConfig};
 use crate::ws_monitor::{MonitorCommand, MonitorUpdate, QuotaMonitorHandle};
 
 const APP_VERSION: &str = env!("COCKPIT_APP_VERSION");
@@ -74,6 +76,7 @@ enum AppEvent {
     MonitorUpdated(MonitorUpdate),
     ExternalProviderUpdated(ExternalProviderSnapshot),
     ContextUpdated(Option<ActiveSessionContext>),
+    UpdateStatusChanged(UpdateSnapshot),
     UiMessage(UiToHostMessage),
     Wake,
     ThemeChanged,
@@ -89,9 +92,12 @@ struct CliArgs {
     config_path: Option<PathBuf>,
     ui_exe: Option<PathBuf>,
     pipe_name: String,
+    explicit_pipe: bool,
     show_version: bool,
     run_check: bool,
     probe_providers: bool,
+    check_update: bool,
+    wait_pid: Option<u32>,
     allow_multiple: bool,
 }
 
@@ -100,9 +106,12 @@ fn parse_args() -> CliArgs {
         config_path: None,
         ui_exe: None,
         pipe_name: "CockpitOverlay.Ipc".to_string(),
+        explicit_pipe: false,
         show_version: false,
         run_check: false,
         probe_providers: false,
+        check_update: false,
+        wait_pid: None,
         allow_multiple: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -112,7 +121,12 @@ fn parse_args() -> CliArgs {
             "--version" => out.show_version = true,
             "--check" => out.run_check = true,
             "--probe-providers" => out.probe_providers = true,
+            "--check-update" => out.check_update = true,
             "--allow-multiple" => out.allow_multiple = true,
+            "--wait-pid" if i + 1 < args.len() => {
+                i += 1;
+                out.wait_pid = args[i].trim().parse::<u32>().ok();
+            }
             "--config" if i + 1 < args.len() => {
                 i += 1;
                 out.config_path = Some(PathBuf::from(&args[i]));
@@ -125,6 +139,7 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 if !args[i].trim().is_empty() {
                     out.pipe_name = args[i].trim().to_string();
+                    out.explicit_pipe = true;
                 }
             }
             _ => {}
@@ -132,6 +147,35 @@ fn parse_args() -> CliArgs {
         i += 1;
     }
     out
+}
+
+fn resolve_config_path(explicit: Option<&Path>) -> PathBuf {
+    explicit.map(Path::to_path_buf).unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("cockpit-overlay.json")))
+            .unwrap_or_else(|| PathBuf::from("cockpit-overlay.json"))
+    })
+}
+
+fn build_relaunch_args(cli: &CliArgs) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ref cfg) = cli.config_path {
+        args.push("--config".to_string());
+        args.push(cfg.to_string_lossy().into_owned());
+    }
+    if let Some(ref ui) = cli.ui_exe {
+        args.push("--ui-exe".to_string());
+        args.push(ui.to_string_lossy().into_owned());
+    }
+    if cli.explicit_pipe {
+        args.push("--pipe".to_string());
+        args.push(cli.pipe_name.clone());
+    }
+    if cli.allow_multiple {
+        args.push("--allow-multiple".to_string());
+    }
+    args
 }
 
 fn main() {
@@ -148,12 +192,7 @@ fn main() {
         return;
     }
     if cli.probe_providers {
-        let config_path = cli.config_path.unwrap_or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("cockpit-overlay.json")))
-                .unwrap_or_else(|| PathBuf::from("cockpit-overlay.json"))
-        });
+        let config_path = resolve_config_path(cli.config_path.as_deref());
         let cfg = OverlayConfig::load(&config_path);
         let ext_cfg = ExternalProvidersConfig::from(&cfg);
         let snapshots = cli_providers::probe_all_once(&ext_cfg, APP_VERSION);
@@ -162,6 +201,31 @@ fn main() {
             Err(e) => eprintln!("Failed to serialize snapshots: {e}"),
         }
         return;
+    }
+    if cli.check_update {
+        let config_path = resolve_config_path(cli.config_path.as_deref());
+        let cfg = OverlayConfig::load(&config_path);
+        let snap = updater::check_once_cli(&cfg, APP_VERSION);
+        match &snap.status {
+            UpdateStatus::UpToDate => println!("up to date: v{APP_VERSION}"),
+            UpdateStatus::Available {
+                version,
+                release_url,
+                ..
+            } => {
+                println!("update available: v{version} ({release_url})");
+            }
+            UpdateStatus::Error { message, .. } => {
+                eprintln!("update check failed: {message}");
+                std::process::exit(1);
+            }
+            other => println!("{other:?}"),
+        }
+        return;
+    }
+
+    if let Some(pid) = cli.wait_pid {
+        updater::wait_for_process_exit(pid, Duration::from_secs(12));
     }
 
     unsafe {
@@ -188,14 +252,10 @@ fn main() {
         h
     };
 
-    let config_path = cli.config_path.unwrap_or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("cockpit-overlay.json")))
-            .unwrap_or_else(|| PathBuf::from("cockpit-overlay.json"))
-    });
+    let relaunch_args = build_relaunch_args(&cli);
+    let config_path = resolve_config_path(cli.config_path.as_deref());
 
-    run_host(config_path, cli.ui_exe, cli.pipe_name);
+    run_host(config_path, cli.ui_exe, cli.pipe_name, relaunch_args);
 
     if !mutex_handle.is_null() {
         unsafe {
@@ -204,7 +264,21 @@ fn main() {
     }
 }
 
-fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
+fn run_host(
+    config_path: PathBuf,
+    ui_exe: Option<PathBuf>,
+    pipe_name: String,
+    relaunch_args: Vec<String>,
+) {
+    let cleanup_thread = thread::Builder::new()
+        .name("cockpit-update-cleanup".into())
+        .spawn(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                updater::cleanup_stale_update_files(&exe);
+            }
+        })
+        .ok();
+
     let renderer = Rc::new(RefCell::new(
         D2dRenderer::new().expect("failed to initialize Direct2D software renderer"),
     ));
@@ -254,6 +328,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
     let tray = TrayIcon::new(APP_VERSION);
     let popup = QuotaPopup::new(Rc::clone(&renderer));
     popup.set_backdrop(&cfg.popup_blur_mode, cfg.popup_opacity);
+    popup.set_others_expanded(cfg.popup_others_expanded);
 
     let ctx_dirs = Arc::new(Mutex::new((
         cfg.antigravity_data_dir.clone(),
@@ -351,9 +426,27 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         )
     };
 
+    let mut updater = {
+        let tx = ev_tx.clone();
+        AutoUpdaterHandle::start(
+            UpdaterConfig::from(&cfg),
+            APP_VERSION.to_string(),
+            Box::new(move |snap| {
+                if tx.send(AppEvent::UpdateStatusChanged(snap)).is_ok() && host_hwnd != 0 {
+                    unsafe {
+                        PostMessageW(host_hwnd as _, WM_APP_EVENT, 0, 0);
+                    }
+                }
+            }),
+        )
+    };
+
     let initial_codex = initial_external_provider_snapshot(&cfg, ProviderKind::Codex);
     let initial_claude = initial_external_provider_snapshot(&cfg, ProviderKind::Claude);
     let initial_monitor = initial_antigravity_monitor_update(cfg.antigravity_enabled);
+    let initial_update = UpdateSnapshot::initial(&cfg.update_mode, false);
+
+    tray.set_update_state(TrayUpdateState::idle(&cfg.update_mode));
 
     let mut state = HostState {
         config_path: &config_path,
@@ -366,6 +459,8 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         bridge: &mut bridge,
         monitor: &mut monitor,
         external_monitor: &mut external_monitor,
+        updater: &mut updater,
+        relaunch_args,
         ctx_dirs: &ctx_dirs,
         ctx_wake: &ctx_wake,
         host_hwnd,
@@ -377,6 +472,8 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         last_monitor: initial_monitor,
         external_providers: [initial_codex, initial_claude],
         last_context: None,
+        last_update: initial_update,
+        manual_install_requested: false,
     };
 
     state.sync_widgets();
@@ -420,6 +517,10 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
     bridge.shutdown();
     monitor.shutdown();
     external_monitor.shutdown();
+    updater.shutdown();
+    if let Some(ct) = cleanup_thread {
+        let _ = ct.join();
+    }
 
     ctx_stop.store(true, Ordering::Release);
     {
@@ -466,6 +567,8 @@ struct HostState<'a> {
     bridge: &'a mut UiHostBridge,
     monitor: &'a mut QuotaMonitorHandle,
     external_monitor: &'a mut ExternalProvidersHandle,
+    updater: &'a mut AutoUpdaterHandle,
+    relaunch_args: Vec<String>,
     ctx_dirs: &'a Arc<Mutex<(Option<String>, Option<String>)>>,
     ctx_wake: &'a Arc<(Mutex<bool>, Condvar)>,
     host_hwnd: isize,
@@ -477,6 +580,8 @@ struct HostState<'a> {
     last_monitor: MonitorUpdate,
     external_providers: [ExternalProviderSnapshot; 2],
     last_context: Option<ActiveSessionContext>,
+    last_update: UpdateSnapshot,
+    manual_install_requested: bool,
 }
 
 impl HostState<'_> {
@@ -491,7 +596,9 @@ impl HostState<'_> {
         }
         let timers = TIMER_CALLBACK_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for tid in timers {
-            self.on_timer(tid);
+            if self.on_timer(tid) {
+                quit = true;
+            }
         }
         for tev in tray_icon::drain_tray_events() {
             if self.handle_tray_event(tev) {
@@ -499,7 +606,9 @@ impl HostState<'_> {
             }
         }
         while let Ok(aev) = ev_rx.try_recv() {
-            self.handle_app_event(aev);
+            if self.handle_app_event(aev) {
+                quit = true;
+            }
         }
 
         if quit {
@@ -510,11 +619,12 @@ impl HostState<'_> {
         quit
     }
 
-    fn handle_app_event(&mut self, ev: AppEvent) {
+    fn handle_app_event(&mut self, ev: AppEvent) -> bool {
         match ev {
             AppEvent::MonitorUpdated(upd) => {
                 self.last_monitor = upd;
                 self.refresh_views();
+                false
             }
             AppEvent::ExternalProviderUpdated(snap) => {
                 match snap.provider {
@@ -523,60 +633,90 @@ impl HostState<'_> {
                     ProviderKind::Antigravity => {}
                 }
                 self.refresh_views();
+                false
             }
             AppEvent::ContextUpdated(ctx) => {
                 self.last_context = ctx;
                 self.refresh_views();
+                false
+            }
+            AppEvent::UpdateStatusChanged(snap) => {
+                self.last_update = snap;
+                if matches!(
+                    self.last_update.status,
+                    UpdateStatus::Error { .. } | UpdateStatus::UpToDate
+                ) {
+                    self.manual_install_requested = false;
+                }
+                self.sync_tray_update_state();
+                if matches!(
+                    self.last_update.status,
+                    UpdateStatus::ReadyToInstall {
+                        auto_install_requested: true,
+                        ..
+                    }
+                ) {
+                    let require_idle = !self.manual_install_requested
+                        && self.cfg.update_mode == UPDATE_MODE_AUTO;
+                    return self.try_apply_pending_update(require_idle);
+                }
+                false
             }
             AppEvent::Wake => {
                 self.toggle_popup(None);
+                false
             }
             AppEvent::ThemeChanged => {
                 self.refresh_views();
+                false
             }
             AppEvent::DisplayChanged => {
                 self.sync_widgets();
                 self.refresh_views();
+                false
             }
-            AppEvent::UiMessage(msg) => match msg {
-                UiToHostMessage::Hello { .. } => {
-                    self.push_state_to_bridge();
-                }
-                UiToHostMessage::Refresh => {
-                    if self.cfg.antigravity_enabled {
-                        self.monitor.send(MonitorCommand::Refresh { force: true });
+            AppEvent::UiMessage(msg) => {
+                match msg {
+                    UiToHostMessage::Hello { .. } => {
+                        self.push_state_to_bridge();
                     }
-                    self.external_monitor.refresh_all();
-                }
-                UiToHostMessage::SwitchAccount { account_id } => {
-                    self.monitor.send(MonitorCommand::SwitchAccount { account_id });
-                }
-                UiToHostMessage::OpenDashboard => {
-                    self.popup_visible = false;
-                    self.popup_hover = false;
-                }
-                UiToHostMessage::PopupHover { inside } => {
-                    self.popup_hover = inside;
-                    if inside {
-                        self.kill_timer(TIMER_CLOSE_HOVER);
-                    } else {
-                        self.schedule_close_popup();
+                    UiToHostMessage::Refresh => {
+                        if self.cfg.antigravity_enabled {
+                            self.monitor.send(MonitorCommand::Refresh { force: true });
+                        }
+                        self.external_monitor.refresh_all();
                     }
-                }
-                UiToHostMessage::PopupVisibility { visible } => {
-                    self.popup_visible = visible;
-                    if !visible {
+                    UiToHostMessage::SwitchAccount { account_id } => {
+                        self.monitor.send(MonitorCommand::SwitchAccount { account_id });
+                    }
+                    UiToHostMessage::OpenDashboard => {
+                        self.popup_visible = false;
                         self.popup_hover = false;
                     }
+                    UiToHostMessage::PopupHover { inside } => {
+                        self.popup_hover = inside;
+                        if inside {
+                            self.kill_timer(TIMER_CLOSE_HOVER);
+                        } else {
+                            self.schedule_close_popup();
+                        }
+                    }
+                    UiToHostMessage::PopupVisibility { visible } => {
+                        self.popup_visible = visible;
+                        if !visible {
+                            self.popup_hover = false;
+                        }
+                    }
+                    UiToHostMessage::ConfigChanged => {
+                        self.reload_config_and_apply();
+                    }
+                    UiToHostMessage::CenterWidget => {
+                        let target = self.appearance_target_device.clone();
+                        self.center_widget(target.as_deref());
+                    }
                 }
-                UiToHostMessage::ConfigChanged => {
-                    self.reload_config_and_apply();
-                }
-                UiToHostMessage::CenterWidget => {
-                    let target = self.appearance_target_device.clone();
-                    self.center_widget(target.as_deref());
-                }
-            },
+                false
+            }
         }
     }
 
@@ -631,6 +771,15 @@ impl HostState<'_> {
                     self.monitor.send(MonitorCommand::Refresh { force: true });
                 }
                 self.external_monitor.refresh_all();
+            }
+            PopupEvent::SwitchAccount(account_id) => {
+                self.monitor.send(MonitorCommand::SwitchAccount { account_id });
+            }
+            PopupEvent::OthersExpandedChanged(expanded) => {
+                if self.cfg.popup_others_expanded != expanded {
+                    self.cfg.popup_others_expanded = expanded;
+                    let _ = self.cfg.save(self.config_path);
+                }
             }
             PopupEvent::HoverChanged(inside) => {
                 self.popup_hover = inside;
@@ -792,6 +941,44 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
+            TrayEvent::CheckForUpdates => {
+                self.manual_install_requested = false;
+                self.updater.check_now();
+                false
+            }
+            TrayEvent::InstallUpdate => {
+                self.manual_install_requested = true;
+                if matches!(self.last_update.status, UpdateStatus::ReadyToInstall { .. }) {
+                    return self.try_apply_pending_update(false);
+                }
+                self.updater.install_now();
+                false
+            }
+            TrayEvent::OpenUpdateReleasePage => {
+                let url = match &self.last_update.status {
+                    UpdateStatus::Available { release_url, .. }
+                    | UpdateStatus::ReadyToInstall { release_url, .. } => {
+                        Some(release_url.as_str())
+                    }
+                    UpdateStatus::Error { release_url, .. } => release_url.as_deref(),
+                    _ => None,
+                };
+                if let Some(u) = url {
+                    let _ = updater::open_url_in_browser(u);
+                }
+                false
+            }
+            TrayEvent::SetUpdateMode(mode) => {
+                let normalized = OverlayConfig::normalize_update_mode(Some(&mode));
+                if self.cfg.update_mode != normalized {
+                    self.cfg.update_mode = normalized;
+                    let _ = self.cfg.save(self.config_path);
+                    self.updater.update_config(UpdaterConfig::from(&*self.cfg));
+                    self.last_update.mode = self.cfg.update_mode.clone();
+                    self.sync_tray_update_state();
+                }
+                false
+            }
             TrayEvent::MenuOpened => {
                 self.open_context_menu(None);
                 false
@@ -870,6 +1057,7 @@ impl HostState<'_> {
 
     fn reload_config_and_apply(&mut self) {
         let prev_fixed = self.cfg.widget_fixed_position;
+        let prev_others = self.cfg.popup_others_expanded;
         let next_cfg = OverlayConfig::load(self.config_path);
         let ws_changed = next_cfg.antigravity_enabled != self.cfg.antigravity_enabled
             || next_cfg.cockpit_data_dir != self.cfg.cockpit_data_dir
@@ -883,6 +1071,9 @@ impl HostState<'_> {
             || next_cfg.claude_poll_interval_seconds != self.cfg.claude_poll_interval_seconds
             || next_cfg.codex_cli_path != self.cfg.codex_cli_path
             || next_cfg.claude_cli_path != self.cfg.claude_cli_path;
+        let update_changed = next_cfg.update_mode != self.cfg.update_mode
+            || next_cfg.update_check_interval_minutes != self.cfg.update_check_interval_minutes
+            || next_cfg.update_repo != self.cfg.update_repo;
 
         *self.cfg = next_cfg;
         if self.cfg.widget_fixed_position != prev_fixed && !self.widgets.is_empty() {
@@ -938,8 +1129,83 @@ impl HostState<'_> {
         }
         self.popup
             .set_backdrop(&self.cfg.popup_blur_mode, self.cfg.popup_opacity);
+        if self.cfg.popup_others_expanded != prev_others {
+            self.popup
+                .set_others_expanded(self.cfg.popup_others_expanded);
+        }
+        if update_changed {
+            self.updater.update_config(UpdaterConfig::from(&*self.cfg));
+            self.last_update.mode = self.cfg.update_mode.clone();
+            self.sync_tray_update_state();
+        }
         self.sync_widgets();
         self.refresh_views();
+    }
+
+    fn sync_tray_update_state(&mut self) {
+        self.tray
+            .set_update_state(TrayUpdateState::from_snapshot(&self.last_update, APP_VERSION));
+        self.tray.update_state(
+            self.cfg.antigravity_enabled,
+            &self.last_monitor.snapshot,
+            &self.external_providers,
+            self.last_monitor.is_refreshing,
+            self.cfg.widget_enabled && !self.widgets.is_empty(),
+            self.cfg.widget_pinned,
+            self.cfg.widget_fixed_position,
+            *self.autostart_enabled,
+        );
+    }
+
+    fn try_apply_pending_update(&mut self, require_idle: bool) -> bool {
+        let UpdateStatus::ReadyToInstall {
+            ref staged_path,
+            ref release_url,
+            auto_install_requested,
+            ..
+        } = self.last_update.status
+        else {
+            return false;
+        };
+
+        if !auto_install_requested && !self.manual_install_requested {
+            return false;
+        }
+
+        if require_idle
+            && (self.bridge.is_connected() || self.popup_visible || self.tray.is_menu_open())
+        {
+            return false;
+        }
+
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.manual_install_requested = false;
+            self.last_update.status = UpdateStatus::Error {
+                message: "Unable to locate current executable".to_string(),
+                release_url: Some(release_url.clone()),
+            };
+            self.sync_tray_update_state();
+            return false;
+        };
+
+        let staged_path = staged_path.clone();
+        let release_url = release_url.clone();
+        match updater::apply_staged_update_and_relaunch(
+            &current_exe,
+            &staged_path,
+            &self.relaunch_args,
+        ) {
+            Ok(()) => true,
+            Err(err) => {
+                self.manual_install_requested = false;
+                self.last_update.status = UpdateStatus::Error {
+                    message: err,
+                    release_url: Some(release_url),
+                };
+                self.sync_tray_update_state();
+                false
+            }
+        }
     }
 
     fn sync_widgets(&mut self) {
@@ -1023,6 +1289,7 @@ impl HostState<'_> {
             snap.clone(),
             self.external_providers.to_vec(),
             self.last_monitor.is_refreshing,
+            self.last_monitor.switching_account_id.clone(),
             self.last_monitor.last_error_message.clone(),
             self.cfg.color_levels,
             ctx,
@@ -1076,6 +1343,7 @@ impl HostState<'_> {
             self.last_monitor.snapshot.clone(),
             self.external_providers.to_vec(),
             self.last_monitor.is_refreshing,
+            self.last_monitor.switching_account_id.clone(),
             self.last_monitor.last_error_message.clone(),
             self.cfg.color_levels,
             self.last_context.clone(),
@@ -1204,12 +1472,12 @@ impl HostState<'_> {
         }
     }
 
-    fn on_timer(&mut self, id: usize) {
+    fn on_timer(&mut self, id: usize) -> bool {
         match id {
             TIMER_OPEN_HOVER => {
                 self.kill_timer(TIMER_OPEN_HOVER);
                 if self.tray.is_menu_open() {
-                    return;
+                    return false;
                 }
                 if self.hover_device.is_some() {
                     self.show_popup(None);
@@ -1223,12 +1491,14 @@ impl HostState<'_> {
             }
             TIMER_UI_TICK => {
                 self.refresh_views();
+                return self.try_apply_pending_update(true);
             }
             TIMER_DISPLAY_SYNC => {
                 self.sync_widgets();
             }
             _ => {}
         }
+        false
     }
 }
 

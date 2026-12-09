@@ -474,6 +474,26 @@ fn attach_widget(inner_rc: &Rc<RefCell<WidgetInner>>) {
     }
 
     let hwnd_val = hwnd as isize;
+    let tb = inner_rc.borrow().taskbar;
+    let mut is_child = false;
+    if tb != 0 {
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        let child_style =
+            (style & !(WS_POPUP as isize)) | (WS_CHILD as isize) | (WS_CLIPSIBLINGS as isize);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
+        }
+        let parented = unsafe { SetParent(hwnd, tb as _) };
+        is_child = !parented.is_null();
+        if !is_child {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOPMOST as isize));
+            }
+        }
+    }
+
     WIDGET_INSTANCES.with(|map| {
         map.borrow_mut().insert(hwnd_val, Rc::clone(inner_rc));
     });
@@ -481,26 +501,7 @@ fn attach_widget(inner_rc: &Rc<RefCell<WidgetInner>>) {
     {
         let mut inner = inner_rc.borrow_mut();
         inner.hwnd = hwnd_val;
-        inner.child = false;
-        let tb = inner.taskbar;
-        if tb != 0 {
-            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-            let child_style =
-                (style & !(WS_POPUP as isize)) | (WS_CHILD as isize) | (WS_CLIPSIBLINGS as isize);
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
-            }
-            let parented = unsafe { SetParent(hwnd, tb as _) };
-            inner.child = !parented.is_null();
-            if !inner.child {
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOPMOST as isize));
-                }
-            }
-        }
-
+        inner.child = is_child;
         inner.last_render_state = None;
         inner.last_content_w = 0;
         inner.last_rendered_x = i32::MIN;
@@ -1364,97 +1365,193 @@ impl WidgetInner {
         self.last_rendered_h = h;
     }
 
-    fn press(&mut self) {
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe {
-            GetCursorPos(&mut pt);
-        }
-        self.press_x = pt.x;
+    fn press_at(&mut self, cursor_x: i32) {
+        self.press_x = cursor_x;
         self.press_offset = self.offset;
         self.pressed = true;
     }
+}
 
-    fn drag(&mut self) {
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe {
-            GetCursorPos(&mut pt);
+fn drag_widget(rc: &Rc<RefCell<WidgetInner>>) {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut pt);
+    }
+    let threshold = unsafe { GetSystemMetrics(SM_CXDRAG) };
+
+    let mut started_hwnd = 0isize;
+    let mut hover_left_dev: Option<String> = None;
+    let should_continue = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        if !inner.pressed {
+            return;
         }
-        let dx = pt.x - self.press_x;
-        if !self.dragging {
-            let threshold = unsafe { GetSystemMetrics(SM_CXDRAG) };
-            if self.appearance.pinned || dx.abs() < threshold {
+        let dx = pt.x - inner.press_x;
+        if !inner.dragging {
+            if inner.appearance.pinned || dx.abs() < threshold {
                 return;
             }
-            self.dragging = true;
-            unsafe {
-                SetCapture(self.hwnd as _);
-            }
-            if self.hover {
-                self.hover = false;
-                let dev = self.device_name.clone();
-                PENDING_EVENTS.with(|q| {
-                    q.borrow_mut()
-                        .push(WidgetEvent::HoverLeft { device_name: dev })
-                });
+            inner.dragging = true;
+            started_hwnd = inner.hwnd;
+            if inner.hover {
+                inner.hover = false;
+                hover_left_dev = Some(inner.device_name.clone());
             }
         }
 
-        unsafe {
-            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
-        }
-        let s = self.scale();
+        let s = inner.scale();
         let safe_scale = if s > 0.0 && s.is_finite() { s } else { 1.0 };
         let (min_off, max_off) = drag_offset_bounds(
-            self.bar_left,
-            self.bar_right,
-            self.tray_left,
-            self.last_w,
+            inner.bar_left,
+            inner.bar_right,
+            inner.tray_left,
+            inner.last_w,
             safe_scale,
-            self.appearance.fixed_position,
+            inner.appearance.fixed_position,
         );
-        self.offset = ((self.press_offset as f64 - dx as f64 / safe_scale).round() as i32)
+        inner.offset = ((inner.press_offset as f64 - dx as f64 / safe_scale).round() as i32)
             .clamp(min_off, max_off);
-        self.render();
+        true
+    };
+    if !should_continue {
+        return;
     }
 
-    fn release(&mut self, click: bool) {
-        let moved = self.dragging;
-        self.pressed = false;
-        self.dragging = false;
-        if unsafe { GetCapture() } == self.hwnd as _ {
-            unsafe {
-                ReleaseCapture();
-            }
-        }
-
-        let mut pt = POINT { x: 0, y: 0 };
-        let still_inside =
-            unsafe { GetCursorPos(&mut pt) } != 0 && self.screen_rect.contains(pt.x, pt.y);
-        self.hover = still_inside;
-        if still_inside && self.hwnd != 0 {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd as _,
-                dwHoverTime: 0,
-            };
-            unsafe {
-                TrackMouseEvent(&mut tme);
-            }
-        }
-
-        self.render();
-        if moved {
-            let ev = WidgetEvent::Moved {
-                device_name: self.device_name.clone(),
-                is_primary: self.is_primary,
-                offset: self.offset,
-            };
-            PENDING_EVENTS.with(|q| q.borrow_mut().push(ev));
-        } else if click {
-            PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::Clicked));
+    if started_hwnd != 0 {
+        unsafe {
+            SetCapture(started_hwnd as _);
         }
     }
+    if let Some(dev) = hover_left_dev {
+        PENDING_EVENTS.with(|q| {
+            q.borrow_mut()
+                .push(WidgetEvent::HoverLeft { device_name: dev })
+        });
+    }
+    unsafe {
+        SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+    }
+    if let Ok(mut inner) = rc.try_borrow_mut() {
+        inner.render();
+    }
+}
+
+fn release_widget(rc: &Rc<RefCell<WidgetInner>>, click: bool) {
+    // Release the RefCell borrow before calling ReleaseCapture(), which synchronously
+    // dispatches WM_CAPTURECHANGED to wnd_proc on the same call stack.
+    let Some((hwnd, moved, dev, is_primary, offset)) = (|| {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return None;
+        };
+        if click {
+            if !inner.pressed {
+                return None;
+            }
+        } else if !inner.dragging {
+            return None;
+        }
+        let moved = inner.dragging;
+        inner.pressed = false;
+        inner.dragging = false;
+        Some((
+            inner.hwnd,
+            moved,
+            inner.device_name.clone(),
+            inner.is_primary,
+            inner.offset,
+        ))
+    })() else {
+        return;
+    };
+
+    if hwnd != 0 && unsafe { GetCapture() } == hwnd as _ {
+        unsafe {
+            ReleaseCapture();
+        }
+    }
+
+    let mut pt = POINT { x: 0, y: 0 };
+    let has_cursor = unsafe { GetCursorPos(&mut pt) } != 0;
+
+    let track_hwnd = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        let still_inside = has_cursor && inner.screen_rect.contains(pt.x, pt.y);
+        inner.hover = still_inside;
+        inner.render();
+        if still_inside {
+            inner.hwnd
+        } else {
+            0
+        }
+    };
+
+    if track_hwnd != 0 {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: track_hwnd as _,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            TrackMouseEvent(&mut tme);
+        }
+    }
+
+    if moved {
+        let ev = WidgetEvent::Moved {
+            device_name: dev,
+            is_primary,
+            offset,
+        };
+        PENDING_EVENTS.with(|q| q.borrow_mut().push(ev));
+    } else if click {
+        PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::Clicked));
+    }
+}
+
+fn handle_mouse_move(rc: &Rc<RefCell<WidgetInner>>, h: HWND) -> bool {
+    let is_pressed = match rc.try_borrow() {
+        Ok(inner) => inner.pressed,
+        Err(_) => return false,
+    };
+    if is_pressed {
+        drag_widget(rc);
+        return true;
+    }
+
+    let entered_dev = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return false;
+        };
+        if inner.hover {
+            None
+        } else {
+            inner.hover = true;
+            inner.render();
+            Some(inner.device_name.clone())
+        }
+    };
+
+    if let Some(dev) = entered_dev {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            TrackMouseEvent(&mut tme);
+        }
+        PENDING_EVENTS.with(|q| {
+            q.borrow_mut()
+                .push(WidgetEvent::HoverEntered { device_name: dev })
+        });
+    }
+    false
 }
 
 fn draw_frame_background(ctx: &DrawCtx<'_>, s: f32, light: bool, hover: bool, w: f32, h: f32) {
@@ -1950,7 +2047,8 @@ unsafe extern "system" fn wnd_proc(
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_SETCURSOR => {
                 if (l & 0xFFFF) as u32 == HTCLIENT {
-                    let cursor_id = if rc.borrow().dragging {
+                    let dragging = rc.try_borrow().map(|i| i.dragging).unwrap_or(false);
+                    let cursor_id = if dragging {
                         IDC_SIZEWE
                     } else {
                         IDC_HAND
@@ -1960,51 +2058,44 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_LBUTTONDOWN => {
-                rc.borrow_mut().press();
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                if let Ok(mut inner) = rc.try_borrow_mut() {
+                    inner.press_at(pt.x);
+                }
                 return 0;
             }
             WM_MOUSEMOVE => {
-                let mut inner = rc.borrow_mut();
-                if inner.pressed {
-                    inner.drag();
+                if handle_mouse_move(&rc, h) {
                     return 0;
-                }
-                if !inner.hover {
-                    inner.hover = true;
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: h,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&mut tme);
-                    inner.render();
-                    let dev = inner.device_name.clone();
-                    PENDING_EVENTS.with(|q| {
-                        q.borrow_mut()
-                            .push(WidgetEvent::HoverEntered { device_name: dev })
-                    });
                 }
             }
             WM_LBUTTONUP => {
-                let mut inner = rc.borrow_mut();
-                if inner.pressed {
-                    inner.release(true);
-                }
+                release_widget(&rc, true);
                 return 0;
             }
             WM_CAPTURECHANGED => {
-                let mut inner = rc.borrow_mut();
-                if inner.dragging && l != hwnd_val {
-                    inner.release(false);
+                let should_release = rc
+                    .try_borrow()
+                    .map(|i| i.dragging && l != hwnd_val)
+                    .unwrap_or(false);
+                if should_release {
+                    release_widget(&rc, false);
                 }
             }
             WM_MOUSELEAVE => {
-                let mut inner = rc.borrow_mut();
-                if !inner.pressed {
-                    inner.hover = false;
-                    inner.render();
-                    let dev = inner.device_name.clone();
+                let left_dev = if let Ok(mut inner) = rc.try_borrow_mut() {
+                    if !inner.pressed {
+                        inner.hover = false;
+                        inner.render();
+                        Some(inner.device_name.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(dev) = left_dev {
                     PENDING_EVENTS.with(|q| {
                         q.borrow_mut()
                             .push(WidgetEvent::HoverLeft { device_name: dev })
@@ -2012,20 +2103,24 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_RBUTTONDOWN => {
-                let mut inner = rc.borrow_mut();
-                if inner.hover {
-                    inner.hover = false;
-                    inner.render();
+                if let Ok(mut inner) = rc.try_borrow_mut() {
+                    if inner.hover {
+                        inner.hover = false;
+                        inner.render();
+                    }
                 }
                 PENDING_EVENTS.with(|q| q.borrow_mut().push(WidgetEvent::RightMouseDown));
                 return 0;
             }
             WM_RBUTTONUP => {
-                let dev = rc.borrow().device_name.clone();
-                PENDING_EVENTS.with(|q| {
-                    q.borrow_mut()
-                        .push(WidgetEvent::RightClicked { device_name: dev })
-                });
+                if let Ok(inner) = rc.try_borrow() {
+                    let dev = inner.device_name.clone();
+                    drop(inner);
+                    PENDING_EVENTS.with(|q| {
+                        q.borrow_mut()
+                            .push(WidgetEvent::RightClicked { device_name: dev })
+                    });
+                }
                 return 0;
             }
             _ => {}
@@ -2291,5 +2386,193 @@ mod tests {
             offline_lines_for_section(Some(&default_snap), None, false, sec, mut_col),
             ("Antigravity".into(), "offline".into(), mut_col)
         );
+    }
+
+    struct TestWidgetWindow {
+        hwnd: HWND,
+        inner: Rc<RefCell<WidgetInner>>,
+    }
+
+    impl TestWidgetWindow {
+        fn new(pressed: bool, dragging: bool, offset: i32) -> Self {
+            ensure_class_registered();
+            let renderer = Rc::new(RefCell::new(
+                D2dRenderer::new().expect("init software D2D renderer"),
+            ));
+            let cls = to_wide(CLASS_NAME);
+            let title = to_wide("CockpitOverlayTestWidget");
+            let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    cls.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    100,
+                    40,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null(), "CreateWindowExW failed in test");
+            let hwnd_val = hwnd as isize;
+            let inner = Rc::new(RefCell::new(WidgetInner {
+                renderer,
+                device_name: r"\\.\DISPLAY1".to_string(),
+                is_primary: true,
+                taskbar: 0,
+                hwnd: hwnd_val,
+                child: false,
+                offset,
+                appearance: WidgetAppearance::from(&OverlayConfig::default()),
+                sections: Vec::new(),
+                hover: false,
+                pressed,
+                dragging,
+                press_x: 0,
+                press_offset: offset,
+                last_w: 100,
+                tray_left: 0,
+                bar_left: 0,
+                bar_right: 0,
+                screen_rect: WinRect {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 40,
+                },
+                last_render_state: None,
+                last_content_w: 0,
+                last_rendered_x: i32::MIN,
+                last_rendered_y: i32::MIN,
+                last_rendered_w: 0,
+                last_rendered_h: 0,
+            }));
+            WIDGET_INSTANCES.with(|map| {
+                map.borrow_mut().insert(hwnd_val, Rc::clone(&inner));
+            });
+            Self { hwnd, inner }
+        }
+    }
+
+    impl Drop for TestWidgetWindow {
+        fn drop(&mut self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                }
+                let hwnd_val = self.hwnd as isize;
+                WIDGET_INSTANCES.with(|map| {
+                    map.borrow_mut().remove(&hwnd_val);
+                });
+                unsafe {
+                    DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn release_after_drag_does_not_reentrantly_panic_on_capture_changed() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let _ = drain_widget_events();
+        let w = TestWidgetWindow::new(true, true, 120);
+        unsafe {
+            SetCapture(w.hwnd);
+            assert_eq!(GetCapture(), w.hwnd);
+            SendMessageW(w.hwnd, WM_LBUTTONUP, 0, 0);
+        }
+
+        assert_ne!(unsafe { GetCapture() }, w.hwnd);
+        {
+            let inner = w.inner.borrow();
+            assert!(!inner.pressed);
+            assert!(!inner.dragging);
+        }
+        let events = drain_widget_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WidgetEvent::Moved {
+                device_name,
+                is_primary,
+                offset,
+            } => {
+                assert_eq!(device_name, r"\\.\DISPLAY1");
+                assert!(*is_primary);
+                assert_eq!(*offset, 120);
+            }
+            other => panic!("expected Moved event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capture_changed_while_dragging_finishes_drag_without_click() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let _ = drain_widget_events();
+        let w = TestWidgetWindow::new(true, true, 88);
+        unsafe {
+            SendMessageW(w.hwnd, WM_CAPTURECHANGED, 0, 0);
+        }
+
+        {
+            let inner = w.inner.borrow();
+            assert!(!inner.pressed);
+            assert!(!inner.dragging);
+        }
+        let events = drain_widget_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WidgetEvent::Moved { offset, .. } => assert_eq!(*offset, 88),
+            other => panic!("expected Moved event, got {other:?}"),
+        }
+
+        // Subsequent LBUTTONUP after capture loss must not emit Clicked or duplicate Moved.
+        unsafe {
+            SendMessageW(w.hwnd, WM_LBUTTONUP, 0, 0);
+        }
+        assert!(drain_widget_events().is_empty());
+    }
+
+    #[test]
+    fn simple_click_without_drag_emits_clicked_not_moved() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let _ = drain_widget_events();
+        let w = TestWidgetWindow::new(false, false, 40);
+        unsafe {
+            SendMessageW(w.hwnd, WM_LBUTTONDOWN, 0, 0);
+            SendMessageW(w.hwnd, WM_LBUTTONUP, 0, 0);
+        }
+
+        let events = drain_widget_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], WidgetEvent::Clicked));
+    }
+
+    #[test]
+    fn reentrant_wnd_proc_messages_while_inner_borrowed_do_not_panic() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let _ = drain_widget_events();
+        let w = TestWidgetWindow::new(true, true, 50);
+        let _guard = w.inner.borrow_mut();
+
+        unsafe {
+            SendMessageW(w.hwnd, WM_SETCURSOR, w.hwnd as WPARAM, HTCLIENT as LPARAM);
+            SendMessageW(w.hwnd, WM_CAPTURECHANGED, 0, 0);
+            SendMessageW(w.hwnd, WM_MOUSEMOVE, 0, 0);
+            SendMessageW(w.hwnd, WM_MOUSELEAVE, 0, 0);
+            SendMessageW(w.hwnd, WM_LBUTTONUP, 0, 0);
+            SendMessageW(w.hwnd, WM_RBUTTONDOWN, 0, 0);
+            SendMessageW(w.hwnd, WM_RBUTTONUP, 0, 0);
+        }
     }
 }
