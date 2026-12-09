@@ -33,6 +33,7 @@ pub enum MonitorCommand {
         account_id: String,
     },
     UpdateConfig {
+        enabled: bool,
         override_dir: Option<String>,
         poll_interval_secs: u64,
         switch_platform: String,
@@ -55,6 +56,7 @@ pub struct QuotaMonitorHandle {
 
 impl QuotaMonitorHandle {
     pub fn start(
+        enabled: bool,
         override_dir: Option<String>,
         poll_interval_secs: u64,
         switch_platform: String,
@@ -65,6 +67,7 @@ impl QuotaMonitorHandle {
             .name("cockpit-ws-monitor".into())
             .spawn(move || {
                 let mut runner = MonitorRunner::new(
+                    enabled,
                     override_dir,
                     poll_interval_secs,
                     switch_platform,
@@ -107,6 +110,7 @@ enum SessionOpError {
 }
 
 struct MonitorRunner {
+    enabled: bool,
     override_dir: Option<String>,
     poll_interval_secs: u64,
     switch_platform: String,
@@ -126,6 +130,7 @@ struct MonitorRunner {
 
 impl MonitorRunner {
     fn new(
+        enabled: bool,
         override_dir: Option<String>,
         poll_interval_secs: u64,
         switch_platform: String,
@@ -141,8 +146,20 @@ impl MonitorRunner {
         } else {
             switch_platform.trim().to_string()
         };
+        let (init_state, init_status) = if enabled {
+            (
+                ConnectionState::Connecting,
+                Some("Connecting to Cockpit Tools…".to_string()),
+            )
+        } else {
+            (
+                ConnectionState::Disconnected,
+                Some("Antigravity disabled".to_string()),
+            )
+        };
 
         Self {
+            enabled,
             override_dir,
             poll_interval_secs: clamped_poll,
             switch_platform: platform,
@@ -151,9 +168,9 @@ impl MonitorRunner {
             next_req_seq: AtomicU64::new(1),
             cache: HashMap::new(),
             current: OverlaySnapshot {
-                state: ConnectionState::Connecting,
+                state: init_state,
                 server_version: None,
-                status_message: Some("Connecting to Cockpit Tools…".to_string()),
+                status_message: init_status,
                 last_synced_at: None,
                 active_account: None,
                 other_accounts: Vec::new(),
@@ -194,6 +211,12 @@ impl MonitorRunner {
             self.drain_idle_commands();
             if self.shutdown_requested {
                 break;
+            }
+            if !self.enabled {
+                self.reset_to_disabled();
+                self.wait_while_disabled();
+                fail_count = 0;
+                continue;
             }
 
             let Some(discovered) = discovery::discover_default(self.override_dir.as_deref()) else {
@@ -284,6 +307,9 @@ impl MonitorRunner {
             if self.shutdown_requested {
                 break;
             }
+            if !self.enabled {
+                continue;
+            }
 
             if let Some(msg) = reconnect_reason {
                 self.publish_state(ConnectionState::Disconnected, Some(msg));
@@ -315,21 +341,22 @@ impl MonitorRunner {
                         return None;
                     }
                     Ok(MonitorCommand::UpdateConfig {
+                        enabled,
                         override_dir,
                         poll_interval_secs,
                         switch_platform,
                     }) => {
-                        let old_dir = self.override_dir.clone();
-                        self.override_dir = override_dir;
-                        self.poll_interval_secs = poll_interval_secs.clamp(
-                            MIN_POLL_INTERVAL_SECONDS as u64,
-                            MAX_POLL_INTERVAL_SECONDS as u64,
+                        let (_, dir_changed) = self.apply_config_update(
+                            enabled,
+                            override_dir,
+                            poll_interval_secs,
+                            &switch_platform,
                         );
-                        if !switch_platform.trim().is_empty() {
-                            self.switch_platform = switch_platform.trim().to_string();
+                        if !self.enabled {
+                            return None;
                         }
                         next_poll = Instant::now() + Duration::from_secs(self.poll_interval_secs);
-                        if old_dir != self.override_dir {
+                        if dir_changed {
                             return Some("Reconnecting to Cockpit Tools…".to_string());
                         }
                     }
@@ -446,9 +473,31 @@ impl MonitorRunner {
 
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Ok(MonitorCommand::Shutdown) = self.cmd_rx.try_recv() {
-                self.shutdown_requested = true;
-                return Err(SessionOpError::Cancelled);
+            loop {
+                match self.cmd_rx.try_recv() {
+                    Ok(MonitorCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
+                        self.shutdown_requested = true;
+                        return Err(SessionOpError::Cancelled);
+                    }
+                    Ok(MonitorCommand::UpdateConfig {
+                        enabled,
+                        override_dir,
+                        poll_interval_secs,
+                        switch_platform,
+                    }) => {
+                        self.apply_config_update(
+                            enabled,
+                            override_dir,
+                            poll_interval_secs,
+                            &switch_platform,
+                        );
+                        if !self.enabled {
+                            return Err(SessionOpError::Cancelled);
+                        }
+                    }
+                    Ok(MonitorCommand::Refresh { .. } | MonitorCommand::SwitchAccount { .. }) => {}
+                    Err(TryRecvError::Empty) => break,
+                }
             }
 
             match ws.read() {
@@ -796,6 +845,70 @@ impl MonitorRunner {
         self.emit();
     }
 
+    fn apply_config_update(
+        &mut self,
+        enabled: bool,
+        override_dir: Option<String>,
+        poll_interval_secs: u64,
+        switch_platform: &str,
+    ) -> (bool, bool) {
+        let enabled_changed = self.enabled != enabled;
+        let dir_changed = self.override_dir != override_dir;
+        self.enabled = enabled;
+        self.override_dir = override_dir;
+        self.poll_interval_secs = poll_interval_secs.clamp(
+            MIN_POLL_INTERVAL_SECONDS as u64,
+            MAX_POLL_INTERVAL_SECONDS as u64,
+        );
+        if !switch_platform.trim().is_empty() {
+            self.switch_platform = switch_platform.trim().to_string();
+        }
+        (enabled_changed, dir_changed)
+    }
+
+    fn reset_to_disabled(&mut self) {
+        self.cache.clear();
+        self.current_server = None;
+        self.debounce_deadline = None;
+        self.is_refreshing = false;
+        self.switching_account_id = None;
+        self.last_error_message = None;
+        self.current = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: Some("Antigravity disabled".to_string()),
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: Vec::new(),
+        };
+        self.emit();
+    }
+
+    fn wait_while_disabled(&mut self) {
+        while !self.enabled && !self.shutdown_requested {
+            match self.cmd_rx.recv() {
+                Ok(MonitorCommand::Shutdown) | Err(_) => {
+                    self.shutdown_requested = true;
+                    break;
+                }
+                Ok(MonitorCommand::UpdateConfig {
+                    enabled,
+                    override_dir,
+                    poll_interval_secs,
+                    switch_platform,
+                }) => {
+                    self.apply_config_update(
+                        enabled,
+                        override_dir,
+                        poll_interval_secs,
+                        &switch_platform,
+                    );
+                }
+                Ok(MonitorCommand::Refresh { .. } | MonitorCommand::SwitchAccount { .. }) => {}
+            }
+        }
+    }
+
     fn drain_idle_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
@@ -804,18 +917,17 @@ impl MonitorRunner {
                     break;
                 }
                 MonitorCommand::UpdateConfig {
+                    enabled,
                     override_dir,
                     poll_interval_secs,
                     switch_platform,
                 } => {
-                    self.override_dir = override_dir;
-                    self.poll_interval_secs = poll_interval_secs.clamp(
-                        MIN_POLL_INTERVAL_SECONDS as u64,
-                        MAX_POLL_INTERVAL_SECONDS as u64,
+                    self.apply_config_update(
+                        enabled,
+                        override_dir,
+                        poll_interval_secs,
+                        &switch_platform,
                     );
-                    if !switch_platform.trim().is_empty() {
-                        self.switch_platform = switch_platform.trim().to_string();
-                    }
                 }
                 MonitorCommand::Refresh { .. } | MonitorCommand::SwitchAccount { .. } => {}
             }
@@ -833,20 +945,18 @@ impl MonitorRunner {
                     break;
                 }
                 Ok(MonitorCommand::UpdateConfig {
+                    enabled,
                     override_dir,
                     poll_interval_secs,
                     switch_platform,
                 }) => {
-                    let changed_dir = self.override_dir != override_dir;
-                    self.override_dir = override_dir;
-                    self.poll_interval_secs = poll_interval_secs.clamp(
-                        MIN_POLL_INTERVAL_SECONDS as u64,
-                        MAX_POLL_INTERVAL_SECONDS as u64,
+                    let (enabled_changed, dir_changed) = self.apply_config_update(
+                        enabled,
+                        override_dir,
+                        poll_interval_secs,
+                        &switch_platform,
                     );
-                    if !switch_platform.trim().is_empty() {
-                        self.switch_platform = switch_platform.trim().to_string();
-                    }
-                    if changed_dir {
+                    if enabled_changed || dir_changed {
                         break;
                     }
                 }
@@ -941,71 +1051,73 @@ mod tests {
         let switched_srv = Arc::clone(&switched_flag);
 
         let srv_thread = thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            let mut ws = accept(tcp).unwrap();
-            loop {
-                let msg = match ws.read() {
-                    Ok(Message::Text(t)) => t,
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    _ => continue,
-                };
-                let val: Value = serde_json::from_str(&msg).unwrap();
-                let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-                if kind == "request.get_accounts" {
-                    let req_id = val["payload"]["request_id"].as_str().unwrap();
-                    let is_switched = *switched_srv.lock().unwrap();
-                    let resp = serde_json::json!({
-                        "type": "response.accounts",
-                        "payload": {
-                            "request_id": req_id,
-                            "current_account_id": if is_switched { "acc-2" } else { "acc-1" },
-                            "accounts": [
-                                { "id": "acc-1", "email": "one@test.dev", "is_current": !is_switched },
-                                { "id": "acc-2", "email": "two@test.dev", "is_current": is_switched }
-                            ]
-                        }
-                    });
-                    ws.send(Message::Text(resp.to_string().into())).unwrap();
-                } else if kind == "request.automation" {
-                    let req_id = val["payload"]["requestId"].as_str().unwrap();
-                    let op = val["payload"]["command"]["operation"].as_str().unwrap();
-                    if op == "quota" {
-                        let acc_id = val["payload"]["command"]["accountId"].as_str().unwrap();
-                        let pct = if acc_id == "acc-1" { 82 } else { 95 };
+            for _conn in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut ws = accept(tcp).unwrap();
+                loop {
+                    let msg = match ws.read() {
+                        Ok(Message::Text(t)) => t,
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => continue,
+                    };
+                    let val: Value = serde_json::from_str(&msg).unwrap();
+                    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    if kind == "request.get_accounts" {
+                        let req_id = val["payload"]["request_id"].as_str().unwrap();
+                        let is_switched = *switched_srv.lock().unwrap();
                         let resp = serde_json::json!({
-                            "type": "response.automation",
+                            "type": "response.accounts",
                             "payload": {
-                                "version": 1,
-                                "requestId": req_id,
-                                "status": "ok",
-                                "data": {
-                                    "accountId": acc_id,
-                                    "quota": {
-                                        "status": "ok",
-                                        "updatedAt": 1700000000,
-                                        "data": {
-                                            "models": [
-                                                { "name": "gemini-5h", "percentage": pct, "reset_time": "2099-01-01T05:00:00Z" },
-                                                { "name": "gemini-weekly", "percentage": 70, "reset_time": "2099-01-07T00:00:00Z" }
-                                            ]
+                                "request_id": req_id,
+                                "current_account_id": if is_switched { "acc-2" } else { "acc-1" },
+                                "accounts": [
+                                    { "id": "acc-1", "email": "one@test.dev", "is_current": !is_switched },
+                                    { "id": "acc-2", "email": "two@test.dev", "is_current": is_switched }
+                                ]
+                            }
+                        });
+                        ws.send(Message::Text(resp.to_string().into())).unwrap();
+                    } else if kind == "request.automation" {
+                        let req_id = val["payload"]["requestId"].as_str().unwrap();
+                        let op = val["payload"]["command"]["operation"].as_str().unwrap();
+                        if op == "quota" {
+                            let acc_id = val["payload"]["command"]["accountId"].as_str().unwrap();
+                            let pct = if acc_id == "acc-1" { 82 } else { 95 };
+                            let resp = serde_json::json!({
+                                "type": "response.automation",
+                                "payload": {
+                                    "version": 1,
+                                    "requestId": req_id,
+                                    "status": "ok",
+                                    "data": {
+                                        "accountId": acc_id,
+                                        "quota": {
+                                            "status": "ok",
+                                            "updatedAt": 1700000000,
+                                            "data": {
+                                                "models": [
+                                                    { "name": "gemini-5h", "percentage": pct, "reset_time": "2099-01-01T05:00:00Z" },
+                                                    { "name": "gemini-weekly", "percentage": 70, "reset_time": "2099-01-07T00:00:00Z" }
+                                                ]
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        });
-                        ws.send(Message::Text(resp.to_string().into())).unwrap();
-                    } else if op == "switch" {
-                        *switched_srv.lock().unwrap() = true;
-                        let resp = serde_json::json!({
-                            "type": "response.automation",
-                            "payload": {
-                                "version": 1,
-                                "requestId": req_id,
-                                "status": "ok",
-                                "data": { "effect": "switched", "warnings": [] }
-                            }
-                        });
-                        ws.send(Message::Text(resp.to_string().into())).unwrap();
+                            });
+                            ws.send(Message::Text(resp.to_string().into())).unwrap();
+                        } else if op == "switch" {
+                            *switched_srv.lock().unwrap() = true;
+                            let resp = serde_json::json!({
+                                "type": "response.automation",
+                                "payload": {
+                                    "version": 1,
+                                    "requestId": req_id,
+                                    "status": "ok",
+                                    "data": { "effect": "switched", "warnings": [] }
+                                }
+                            });
+                            ws.send(Message::Text(resp.to_string().into())).unwrap();
+                        }
                     }
                 }
             }
@@ -1015,6 +1127,7 @@ mod tests {
         let updates_cb = Arc::clone(&updates);
 
         let mut handle = QuotaMonitorHandle::start(
+            true,
             Some(dir.to_string_lossy().into_owned()),
             30,
             ANTIGRAVITY_IDE_PLATFORM.to_string(),
@@ -1078,6 +1191,52 @@ mod tests {
             }
         }
         assert!(switched_ok, "SwitchAccount did not update active account to acc-2");
+
+        handle.send(MonitorCommand::UpdateConfig {
+            enabled: false,
+            override_dir: Some(dir.to_string_lossy().into_owned()),
+            poll_interval_secs: 30,
+            switch_platform: ANTIGRAVITY_IDE_PLATFORM.to_string(),
+        });
+
+        let mut disabled_ok = false;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(50));
+            let guard = updates.lock().unwrap();
+            if let Some(last) = guard.last() {
+                if last.snapshot.state == ConnectionState::Disconnected
+                    && last.snapshot.status_message.as_deref() == Some("Antigravity disabled")
+                    && last.snapshot.active_account.is_none()
+                    && last.snapshot.other_accounts.is_empty()
+                {
+                    disabled_ok = true;
+                    break;
+                }
+            }
+        }
+        assert!(disabled_ok, "UpdateConfig(enabled=false) did not pause monitor cleanly");
+
+        handle.send(MonitorCommand::UpdateConfig {
+            enabled: true,
+            override_dir: Some(dir.to_string_lossy().into_owned()),
+            poll_interval_secs: 30,
+            switch_platform: ANTIGRAVITY_IDE_PLATFORM.to_string(),
+        });
+
+        let mut reenabled_ok = false;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(50));
+            let guard = updates.lock().unwrap();
+            if let Some(last) = guard.last() {
+                if last.snapshot.state == ConnectionState::Connected
+                    && last.snapshot.active_account.as_ref().map(|a| a.id.as_str()) == Some("acc-2")
+                {
+                    reenabled_ok = true;
+                    break;
+                }
+            }
+        }
+        assert!(reenabled_ok, "UpdateConfig(enabled=true) did not reconnect monitor");
 
         handle.shutdown();
         let _ = srv_thread.join();

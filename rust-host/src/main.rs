@@ -48,12 +48,13 @@ use crate::cli_providers::{ExternalProvidersConfig, ExternalProvidersHandle};
 use crate::config::OverlayConfig;
 use crate::d2d_renderer::D2dRenderer;
 use crate::ipc::{
-    ActiveSessionContext, AnchorRect, ConnectionState, ExternalProviderSnapshot,
-    ExternalProviderStatus, HostToUiMessage, OverlaySnapshot, ProviderKind, UiToHostMessage,
+    AccountQuotaState, ActiveSessionContext, AnchorRect, ConnectionState,
+    ExternalProviderSnapshot, ExternalProviderStatus, HostToUiMessage, OverlaySnapshot,
+    ProviderKind, UiToHostMessage,
 };
 use crate::ipc_server::{UiHostBridge, UiMode};
 use crate::quota_popup::{PopupEvent, QuotaPopup};
-use crate::taskbar_widget::{TaskbarWidget, WidgetAppearance, WidgetEvent};
+use crate::taskbar_widget::{TaskbarWidget, WidgetAppearance, WidgetEvent, WidgetProviderSection};
 use crate::tray_icon::{TrayEvent, TrayIcon};
 use crate::ws_monitor::{MonitorCommand, MonitorUpdate, QuotaMonitorHandle};
 
@@ -321,6 +322,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
     let mut monitor = {
         let tx = ev_tx.clone();
         QuotaMonitorHandle::start(
+            cfg.antigravity_enabled,
             cfg.cockpit_data_dir.clone(),
             cfg.poll_interval_seconds as u64,
             cfg.switch_platform.clone(),
@@ -349,24 +351,9 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         )
     };
 
-    let initial_codex = ExternalProviderSnapshot::empty(
-        ProviderKind::Codex,
-        if cfg.codex_enabled {
-            ExternalProviderStatus::Loading
-        } else {
-            ExternalProviderStatus::Disabled
-        },
-        None,
-    );
-    let initial_claude = ExternalProviderSnapshot::empty(
-        ProviderKind::Claude,
-        if cfg.claude_enabled {
-            ExternalProviderStatus::Loading
-        } else {
-            ExternalProviderStatus::Disabled
-        },
-        None,
-    );
+    let initial_codex = initial_external_provider_snapshot(&cfg, ProviderKind::Codex);
+    let initial_claude = initial_external_provider_snapshot(&cfg, ProviderKind::Claude);
+    let initial_monitor = initial_antigravity_monitor_update(cfg.antigravity_enabled);
 
     let mut state = HostState {
         config_path: &config_path,
@@ -387,19 +374,7 @@ fn run_host(config_path: PathBuf, ui_exe: Option<PathBuf>, pipe_name: String) {
         appearance_target_device: None,
         popup_visible: false,
         popup_hover: false,
-        last_monitor: MonitorUpdate {
-            snapshot: OverlaySnapshot {
-                state: ConnectionState::Connecting,
-                server_version: None,
-                status_message: Some("Connecting to Cockpit Tools…".to_string()),
-                last_synced_at: None,
-                active_account: None,
-                other_accounts: Vec::new(),
-            },
-            is_refreshing: false,
-            switching_account_id: None,
-            last_error_message: None,
-        },
+        last_monitor: initial_monitor,
         external_providers: [initial_codex, initial_claude],
         last_context: None,
     };
@@ -568,7 +543,9 @@ impl HostState<'_> {
                     self.push_state_to_bridge();
                 }
                 UiToHostMessage::Refresh => {
-                    self.monitor.send(MonitorCommand::Refresh { force: true });
+                    if self.cfg.antigravity_enabled {
+                        self.monitor.send(MonitorCommand::Refresh { force: true });
+                    }
                     self.external_monitor.refresh_all();
                 }
                 UiToHostMessage::SwitchAccount { account_id } => {
@@ -615,17 +592,7 @@ impl HostState<'_> {
                 self.hide_popup();
             }
             WidgetEvent::RightClicked { device_name } => {
-                self.kill_timer(TIMER_OPEN_HOVER);
-                self.hide_popup();
-                self.menu_target_device = Some(device_name);
-                let cfg = self.cfg.clone();
-                let tray = self.tray;
-                tray.show_menu(|| {
-                    let taskbars = taskbar_discovery::get_taskbars();
-                    tray.update_displays(&taskbars, |t| {
-                        cfg.widget_enabled && cfg.is_display_enabled(&t.device_name, t.is_primary)
-                    });
-                });
+                self.open_context_menu(Some(device_name));
             }
             WidgetEvent::HoverEntered { device_name } => {
                 if self.tray.is_menu_open() {
@@ -660,11 +627,10 @@ impl HostState<'_> {
     fn handle_popup_event(&mut self, ev: PopupEvent) {
         match ev {
             PopupEvent::Refresh => {
-                self.monitor.send(MonitorCommand::Refresh { force: true });
+                if self.cfg.antigravity_enabled {
+                    self.monitor.send(MonitorCommand::Refresh { force: true });
+                }
                 self.external_monitor.refresh_all();
-            }
-            PopupEvent::SwitchAccount(account_id) => {
-                self.monitor.send(MonitorCommand::SwitchAccount { account_id });
             }
             PopupEvent::HoverChanged(inside) => {
                 self.popup_hover = inside;
@@ -690,7 +656,9 @@ impl HostState<'_> {
                 false
             }
             TrayEvent::ForceRefresh => {
-                self.monitor.send(MonitorCommand::Refresh { force: true });
+                if self.cfg.antigravity_enabled {
+                    self.monitor.send(MonitorCommand::Refresh { force: true });
+                }
                 self.external_monitor.refresh_all();
                 false
             }
@@ -770,6 +738,52 @@ impl HostState<'_> {
                 self.refresh_views();
                 false
             }
+            TrayEvent::ProviderToggled { provider, enabled } => {
+                self.cfg.set_provider_enabled(provider, enabled);
+                let _ = self.cfg.save(self.config_path);
+                if provider == ProviderKind::Antigravity {
+                    self.last_monitor = initial_antigravity_monitor_update(enabled);
+                    self.monitor.send(MonitorCommand::UpdateConfig {
+                        enabled,
+                        override_dir: self.cfg.cockpit_data_dir.clone(),
+                        poll_interval_secs: self.cfg.poll_interval_seconds as u64,
+                        switch_platform: self.cfg.switch_platform.clone(),
+                    });
+                } else {
+                    let next_snap = if enabled {
+                        ExternalProviderSnapshot::empty(
+                            provider,
+                            ExternalProviderStatus::Loading,
+                            Some(format!("Checking {} quotas…", provider.display_name())),
+                        )
+                    } else {
+                        ExternalProviderSnapshot::empty(
+                            provider,
+                            ExternalProviderStatus::Disabled,
+                            None,
+                        )
+                    };
+                    match provider {
+                        ProviderKind::Codex => self.external_providers[0] = next_snap,
+                        ProviderKind::Claude => self.external_providers[1] = next_snap,
+                        ProviderKind::Antigravity => {}
+                    }
+                    self.external_monitor
+                        .update_config(ExternalProvidersConfig::from(&*self.cfg));
+                }
+                self.refresh_views();
+                false
+            }
+            TrayEvent::WidgetProviderToggled { provider, enabled } => {
+                self.cfg.set_widget_provider_enabled(provider, enabled);
+                if enabled && !self.cfg.widget_enabled {
+                    self.cfg.widget_enabled = true;
+                }
+                let _ = self.cfg.save(self.config_path);
+                self.sync_widgets();
+                self.refresh_views();
+                false
+            }
             TrayEvent::ToggleAutostart => {
                 let next = !*self.autostart_enabled;
                 if config::set_autostart(next, None) {
@@ -779,18 +793,28 @@ impl HostState<'_> {
                 false
             }
             TrayEvent::MenuOpened => {
-                self.kill_timer(TIMER_OPEN_HOVER);
-                self.hide_popup();
-                self.menu_target_device = None;
-                let taskbars = taskbar_discovery::get_taskbars();
-                self.tray.update_displays(&taskbars, |t| {
-                    self.cfg.widget_enabled
-                        && self.cfg.is_display_enabled(&t.device_name, t.is_primary)
-                });
+                self.open_context_menu(None);
                 false
             }
             TrayEvent::Exit => true,
         }
+    }
+
+    fn open_context_menu(&mut self, device_name: Option<String>) {
+        self.kill_timer(TIMER_OPEN_HOVER);
+        self.hide_popup();
+        self.menu_target_device = device_name;
+        let cfg = self.cfg.clone();
+        let tray = self.tray;
+        tray.show_menu(|| {
+            let taskbars = taskbar_discovery::get_taskbars();
+            tray.update_displays(&taskbars, |t| {
+                cfg.widget_enabled && cfg.is_display_enabled(&t.device_name, t.is_primary)
+            });
+            let providers = cli_providers::detect_installed_cli_providers(&cfg);
+            tray.update_providers(&providers);
+            tray.update_widget_providers(&providers, |p| cfg.is_widget_provider_enabled(p));
+        });
     }
 
     fn center_widget(&mut self, preferred_device: Option<&str>) {
@@ -847,7 +871,8 @@ impl HostState<'_> {
     fn reload_config_and_apply(&mut self) {
         let prev_fixed = self.cfg.widget_fixed_position;
         let next_cfg = OverlayConfig::load(self.config_path);
-        let ws_changed = next_cfg.cockpit_data_dir != self.cfg.cockpit_data_dir
+        let ws_changed = next_cfg.antigravity_enabled != self.cfg.antigravity_enabled
+            || next_cfg.cockpit_data_dir != self.cfg.cockpit_data_dir
             || next_cfg.poll_interval_seconds != self.cfg.poll_interval_seconds
             || next_cfg.switch_platform != self.cfg.switch_platform;
         let ctx_changed = next_cfg.antigravity_data_dir != self.cfg.antigravity_data_dir
@@ -865,13 +890,31 @@ impl HostState<'_> {
             let _ = self.cfg.save(self.config_path);
         }
         if ws_changed {
+            if !self.cfg.antigravity_enabled {
+                self.last_monitor = initial_antigravity_monitor_update(false);
+            }
             self.monitor.send(MonitorCommand::UpdateConfig {
+                enabled: self.cfg.antigravity_enabled,
                 override_dir: self.cfg.cockpit_data_dir.clone(),
                 poll_interval_secs: self.cfg.poll_interval_seconds as u64,
                 switch_platform: self.cfg.switch_platform.clone(),
             });
         }
         if ext_changed {
+            if !self.cfg.codex_enabled {
+                self.external_providers[0] = ExternalProviderSnapshot::empty(
+                    ProviderKind::Codex,
+                    ExternalProviderStatus::Disabled,
+                    None,
+                );
+            }
+            if !self.cfg.claude_enabled {
+                self.external_providers[1] = ExternalProviderSnapshot::empty(
+                    ProviderKind::Claude,
+                    ExternalProviderStatus::Disabled,
+                    None,
+                );
+            }
             self.external_monitor
                 .update_config(ExternalProvidersConfig::from(&*self.cfg));
         }
@@ -938,10 +981,14 @@ impl HostState<'_> {
                     offset,
                     appearance.clone(),
                 );
-                w.update(
-                    Some(self.last_monitor.snapshot.clone()),
-                    self.last_context.clone(),
+                let sections = build_widget_sections(
+                    self.cfg.antigravity_enabled,
+                    &self.last_monitor.snapshot,
+                    self.last_context.as_ref(),
+                    &self.external_providers,
+                    WidgetProviderVisibility::from_config(&*self.cfg),
                 );
+                w.update(sections);
                 self.widgets.insert(key, w);
             }
         }
@@ -959,16 +1006,23 @@ impl HostState<'_> {
     fn refresh_views(&mut self) {
         let snap = self.last_monitor.snapshot.clone();
         let ctx = self.last_context.clone();
+        let sections = build_widget_sections(
+            self.cfg.antigravity_enabled,
+            &snap,
+            ctx.as_ref(),
+            &self.external_providers,
+            WidgetProviderVisibility::from_config(&*self.cfg),
+        );
 
         for w in self.widgets.values() {
-            w.update(Some(snap.clone()), ctx.clone());
+            w.update(sections.clone());
         }
 
         self.popup.update_if_visible(
+            self.cfg.antigravity_enabled,
             snap.clone(),
             self.external_providers.to_vec(),
             self.last_monitor.is_refreshing,
-            self.last_monitor.switching_account_id.clone(),
             self.last_monitor.last_error_message.clone(),
             self.cfg.color_levels,
             ctx,
@@ -976,6 +1030,7 @@ impl HostState<'_> {
         );
 
         self.tray.update_state(
+            self.cfg.antigravity_enabled,
             &snap,
             &self.external_providers,
             self.last_monitor.is_refreshing,
@@ -1017,10 +1072,10 @@ impl HostState<'_> {
         let anchor = self.resolve_anchor(device.or(self.hover_device.as_deref()));
         self.popup.show(
             anchor,
+            self.cfg.antigravity_enabled,
             self.last_monitor.snapshot.clone(),
             self.external_providers.to_vec(),
             self.last_monitor.is_refreshing,
-            self.last_monitor.switching_account_id.clone(),
             self.last_monitor.last_error_message.clone(),
             self.cfg.color_levels,
             self.last_context.clone(),
@@ -1177,6 +1232,204 @@ impl HostState<'_> {
     }
 }
 
+fn initial_antigravity_monitor_update(enabled: bool) -> MonitorUpdate {
+    let (state, status_message) = if enabled {
+        (
+            ConnectionState::Connecting,
+            Some("Connecting to Cockpit Tools…".to_string()),
+        )
+    } else {
+        (
+            ConnectionState::Disconnected,
+            Some("Antigravity disabled".to_string()),
+        )
+    };
+    MonitorUpdate {
+        snapshot: OverlaySnapshot {
+            state,
+            server_version: None,
+            status_message,
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: Vec::new(),
+        },
+        is_refreshing: false,
+        switching_account_id: None,
+        last_error_message: None,
+    }
+}
+
+fn external_provider_to_overlay_snapshot(ext: &ExternalProviderSnapshot) -> OverlaySnapshot {
+    if ext.has_quotas() {
+        let account = AccountQuotaState {
+            id: ext.display_name.clone(),
+            email: ext
+                .email
+                .clone()
+                .unwrap_or_else(|| ext.display_name.clone()),
+            name: Some(ext.display_name.clone()),
+            is_current: true,
+            disabled: false,
+            subscription_tier: ext.subscription_tier.clone(),
+            quota_status: "ok".to_string(),
+            updated_at: ext.last_synced_at.clone(),
+            is_stale: ext.is_stale,
+            is_forbidden: false,
+            five_hour: ext.five_hour.clone(),
+            weekly: ext.weekly.clone(),
+            extra_windows: ext.extra_windows.clone(),
+        };
+        return OverlaySnapshot {
+            state: ConnectionState::Connected,
+            server_version: None,
+            status_message: None,
+            last_synced_at: ext.last_synced_at.clone(),
+            active_account: Some(account),
+            other_accounts: Vec::new(),
+        };
+    }
+
+    let (state, status_message) = match ext.status {
+        ExternalProviderStatus::Loading => (ConnectionState::Connecting, None),
+        ExternalProviderStatus::SignedOut => (ConnectionState::Unauthorized, None),
+        ExternalProviderStatus::Error => (ConnectionState::Error, None),
+        ExternalProviderStatus::Unsupported => {
+            (ConnectionState::Disconnected, Some("no limits".to_string()))
+        }
+        _ => (ConnectionState::Disconnected, None),
+    };
+
+    OverlaySnapshot {
+        state,
+        server_version: None,
+        status_message,
+        last_synced_at: None,
+        active_account: None,
+        other_accounts: Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WidgetProviderVisibility {
+    antigravity: bool,
+    codex: bool,
+    claude: bool,
+}
+
+impl WidgetProviderVisibility {
+    const fn all() -> Self {
+        Self {
+            antigravity: true,
+            codex: true,
+            claude: true,
+        }
+    }
+
+    fn from_config(cfg: &OverlayConfig) -> Self {
+        Self {
+            antigravity: cfg.widget_antigravity_enabled,
+            codex: cfg.widget_codex_enabled,
+            claude: cfg.widget_claude_enabled,
+        }
+    }
+
+    const fn is_enabled(self, provider: ProviderKind) -> bool {
+        match provider {
+            ProviderKind::Antigravity => self.antigravity,
+            ProviderKind::Codex => self.codex,
+            ProviderKind::Claude => self.claude,
+        }
+    }
+}
+
+fn build_widget_sections(
+    antigravity_enabled: bool,
+    monitor_snapshot: &OverlaySnapshot,
+    last_context: Option<&ActiveSessionContext>,
+    external_providers: &[ExternalProviderSnapshot],
+    widget_visibility: WidgetProviderVisibility,
+) -> Vec<WidgetProviderSection> {
+    let any_tracked = antigravity_enabled || external_providers.iter().any(|p| p.is_visible());
+
+    let mut sections = Vec::new();
+    if antigravity_enabled && widget_visibility.antigravity {
+        sections.push(WidgetProviderSection {
+            provider: ProviderKind::Antigravity,
+            title: ProviderKind::Antigravity.display_name().to_string(),
+            snapshot: monitor_snapshot.clone(),
+            session_context: last_context.cloned(),
+            is_placeholder: false,
+        });
+    }
+
+    for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+        if !widget_visibility.is_enabled(kind) {
+            continue;
+        }
+        if let Some(ext) = external_providers
+            .iter()
+            .find(|p| p.provider == kind && p.is_visible())
+        {
+            sections.push(WidgetProviderSection {
+                provider: kind,
+                title: ext.display_name.clone(),
+                snapshot: external_provider_to_overlay_snapshot(ext),
+                session_context: None,
+                is_placeholder: false,
+            });
+        }
+    }
+
+    if sections.is_empty() {
+        let placeholder_status = if any_tracked { "popup only" } else { "disabled" };
+        sections.push(WidgetProviderSection {
+            provider: ProviderKind::Antigravity,
+            title: "Quotas".to_string(),
+            snapshot: OverlaySnapshot {
+                state: ConnectionState::Disconnected,
+                server_version: None,
+                status_message: Some(placeholder_status.to_string()),
+                last_synced_at: None,
+                active_account: None,
+                other_accounts: Vec::new(),
+            },
+            session_context: None,
+            is_placeholder: true,
+        });
+    }
+
+    sections
+}
+
+fn initial_external_provider_snapshot(
+    cfg: &OverlayConfig,
+    kind: ProviderKind,
+) -> ExternalProviderSnapshot {
+    let status = if !cfg.is_provider_enabled(kind) {
+        ExternalProviderStatus::Disabled
+    } else {
+        let installed = match kind {
+            ProviderKind::Codex => {
+                cli_providers::resolve_codex_binary(cfg.codex_cli_path.as_deref())
+                    .filter(|p| p.is_file())
+                    .is_some()
+            }
+            ProviderKind::Claude => {
+                cli_providers::resolve_claude_binary(cfg.claude_cli_path.as_deref())
+                    .filter(|p| p.is_file())
+                    .is_some()
+            }
+            ProviderKind::Antigravity => false,
+        };
+        if installed {
+            ExternalProviderStatus::Loading
+        } else {
+            ExternalProviderStatus::NotInstalled
+        }
+    };
+    ExternalProviderSnapshot::empty(kind, status, None)
+}
+
 fn monitor_device_at_cursor(pt: POINT) -> Option<String> {
     let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     if hmon.is_null() {
@@ -1275,4 +1528,192 @@ unsafe extern "system" fn host_wnd_proc(
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{QuotaWindow, SessionSurfaceKind};
+
+    #[test]
+    fn widget_sections_render_all_enabled_providers_or_placeholder() {
+        let ag_snap = OverlaySnapshot {
+            state: ConnectionState::Connected,
+            server_version: Some("1.0.0".into()),
+            status_message: None,
+            last_synced_at: None,
+            active_account: Some(AccountQuotaState {
+                id: "ag-1".into(),
+                email: "ag@example.com".into(),
+                name: None,
+                is_current: true,
+                disabled: false,
+                subscription_tier: Some("ULTRA".into()),
+                quota_status: "ok".into(),
+                updated_at: None,
+                is_stale: false,
+                is_forbidden: false,
+                five_hour: Some(QuotaWindow {
+                    id: "gemini-5h".into(),
+                    label: "5h".into(),
+                    percentage: 95,
+                    reset_at: None,
+                    is_exhausted: false,
+                }),
+                weekly: None,
+                extra_windows: vec![],
+            }),
+            other_accounts: vec![],
+        };
+        let ctx = ActiveSessionContext {
+            conversation_id: "c1".into(),
+            title: "Task".into(),
+            model_display_name: "Gemini".into(),
+            provider_name: "Google".into(),
+            surface: SessionSurfaceKind::VsCode,
+            context_tokens: 1000,
+            max_context_tokens: 100000,
+            fill_percent: 1.0,
+            updated_at: "2026-12-09T10:00:00Z".into(),
+        };
+
+        let loading_codex = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Loading,
+            None,
+        );
+        let mut ready_claude = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::Ready,
+            None,
+        );
+        ready_claude.five_hour = Some(QuotaWindow {
+            id: "claude-5h".into(),
+            label: "5h".into(),
+            percentage: 88,
+            reset_at: None,
+            is_exhausted: false,
+        });
+
+        // 1. All 3 active providers -> 3 sections in order Antigravity, Codex, Claude; context only on Antigravity.
+        let three = build_widget_sections(
+            true,
+            &ag_snap,
+            Some(&ctx),
+            &[ready_claude.clone(), loading_codex.clone()],
+            WidgetProviderVisibility::all(),
+        );
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0].provider, ProviderKind::Antigravity);
+        assert_eq!(three[0].session_context, Some(ctx.clone()));
+        assert!(!three[0].is_placeholder);
+        assert_eq!(three[1].provider, ProviderKind::Codex);
+        assert_eq!(three[1].snapshot.state, ConnectionState::Connecting);
+        assert_eq!(three[1].session_context, None);
+        assert_eq!(three[2].provider, ProviderKind::Claude);
+        assert_eq!(three[2].snapshot.state, ConnectionState::Connected);
+        assert_eq!(
+            three[2]
+                .snapshot
+                .active_account
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .percentage,
+            88
+        );
+        assert_eq!(three[2].session_context, None);
+
+        // 2. Codex tracked for popup, hidden from taskbar widget -> 2 sections (Antigravity, Claude).
+        let hide_codex_in_widget = WidgetProviderVisibility {
+            antigravity: true,
+            codex: false,
+            claude: true,
+        };
+        let two_filtered = build_widget_sections(
+            true,
+            &ag_snap,
+            Some(&ctx),
+            &[loading_codex.clone(), ready_claude.clone()],
+            hide_codex_in_widget,
+        );
+        assert_eq!(two_filtered.len(), 2);
+        assert_eq!(two_filtered[0].provider, ProviderKind::Antigravity);
+        assert_eq!(two_filtered[1].provider, ProviderKind::Claude);
+
+        // 3. Antigravity disabled -> 2 sections (Codex, Claude).
+        let two = build_widget_sections(
+            false,
+            &ag_snap,
+            Some(&ctx),
+            &[loading_codex.clone(), ready_claude.clone()],
+            WidgetProviderVisibility::all(),
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].provider, ProviderKind::Codex);
+        assert_eq!(two[1].provider, ProviderKind::Claude);
+
+        // 4. Single external provider (Codex disabled, Claude Unsupported) -> 1 section with "no limits".
+        let disabled_codex = ExternalProviderSnapshot::empty(
+            ProviderKind::Codex,
+            ExternalProviderStatus::Disabled,
+            None,
+        );
+        let unsupported_claude = ExternalProviderSnapshot::empty(
+            ProviderKind::Claude,
+            ExternalProviderStatus::Unsupported,
+            None,
+        );
+        let one = build_widget_sections(
+            false,
+            &ag_snap,
+            Some(&ctx),
+            &[disabled_codex.clone(), unsupported_claude],
+            WidgetProviderVisibility::all(),
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].provider, ProviderKind::Claude);
+        assert_eq!(one[0].title, "Claude");
+        assert_eq!(one[0].snapshot.status_message.as_deref(), Some("no limits"));
+        assert!(!one[0].is_placeholder);
+
+        // 5. Providers tracked (e.g. Antigravity + Codex), all hidden from widget -> 1 placeholder "Quotas / popup only".
+        let hide_all_in_widget = WidgetProviderVisibility {
+            antigravity: false,
+            codex: false,
+            claude: false,
+        };
+        let popup_only = build_widget_sections(
+            true,
+            &ag_snap,
+            Some(&ctx),
+            &[loading_codex, ready_claude],
+            hide_all_in_widget,
+        );
+        assert_eq!(popup_only.len(), 1);
+        assert!(popup_only[0].is_placeholder);
+        assert_eq!(popup_only[0].title, "Quotas");
+        assert_eq!(
+            popup_only[0].snapshot.status_message.as_deref(),
+            Some("popup only")
+        );
+
+        // 6. All providers disabled in Providers -> 1 placeholder section Quotas / disabled.
+        let placeholder = build_widget_sections(
+            false,
+            &ag_snap,
+            Some(&ctx),
+            &[disabled_codex],
+            WidgetProviderVisibility::all(),
+        );
+        assert_eq!(placeholder.len(), 1);
+        assert!(placeholder[0].is_placeholder);
+        assert_eq!(placeholder[0].title, "Quotas");
+        assert_eq!(
+            placeholder[0].snapshot.status_message.as_deref(),
+            Some("disabled")
+        );
+    }
 }

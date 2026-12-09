@@ -8,6 +8,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ,
 };
 
+use crate::ipc::ProviderKind;
 use crate::protocol::ANTIGRAVITY_IDE_PLATFORM;
 
 pub const MIN_POLL_INTERVAL_SECONDS: i32 = 5;
@@ -92,8 +93,12 @@ pub struct OverlayConfig {
     pub dashboard_zoom: f64,
     pub popup_blur_mode: String,
     pub popup_opacity: i32,
+    pub antigravity_enabled: bool,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
+    pub widget_antigravity_enabled: bool,
+    pub widget_codex_enabled: bool,
+    pub widget_claude_enabled: bool,
     pub codex_poll_interval_seconds: i32,
     pub claude_poll_interval_seconds: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,8 +138,12 @@ impl Default for OverlayConfig {
             dashboard_zoom: 1.0,
             popup_blur_mode: POPUP_BLUR_ACRYLIC.to_string(),
             popup_opacity: DEFAULT_POPUP_OPACITY,
+            antigravity_enabled: true,
             codex_enabled: true,
             claude_enabled: true,
+            widget_antigravity_enabled: true,
+            widget_codex_enabled: true,
+            widget_claude_enabled: true,
             codex_poll_interval_seconds: DEFAULT_CODEX_POLL_INTERVAL_SECONDS,
             claude_poll_interval_seconds: DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS,
             codex_cli_path: None,
@@ -395,6 +404,38 @@ impl OverlayConfig {
             .find(|k| k.eq_ignore_ascii_case(trimmed))
             .cloned();
         offsets.insert(existing_key.unwrap_or_else(|| trimmed.to_string()), clamped);
+    }
+
+    pub fn is_provider_enabled(&self, provider: ProviderKind) -> bool {
+        match provider {
+            ProviderKind::Codex => self.codex_enabled,
+            ProviderKind::Claude => self.claude_enabled,
+            ProviderKind::Antigravity => self.antigravity_enabled,
+        }
+    }
+
+    pub fn set_provider_enabled(&mut self, provider: ProviderKind, enabled: bool) {
+        match provider {
+            ProviderKind::Codex => self.codex_enabled = enabled,
+            ProviderKind::Claude => self.claude_enabled = enabled,
+            ProviderKind::Antigravity => self.antigravity_enabled = enabled,
+        }
+    }
+
+    pub fn is_widget_provider_enabled(&self, provider: ProviderKind) -> bool {
+        match provider {
+            ProviderKind::Codex => self.widget_codex_enabled,
+            ProviderKind::Claude => self.widget_claude_enabled,
+            ProviderKind::Antigravity => self.widget_antigravity_enabled,
+        }
+    }
+
+    pub fn set_widget_provider_enabled(&mut self, provider: ProviderKind, enabled: bool) {
+        match provider {
+            ProviderKind::Codex => self.widget_codex_enabled = enabled,
+            ProviderKind::Claude => self.widget_claude_enabled = enabled,
+            ProviderKind::Antigravity => self.widget_antigravity_enabled = enabled,
+        }
     }
 
     pub fn reset_widget_appearance(&mut self) {
@@ -741,8 +782,10 @@ mod tests {
             "colorLevels": false,
             "popupBlurMode": "BLUR",
             "popupOpacity": 5,
+            "antigravityEnabled": false,
             "codexEnabled": false,
             "claudeEnabled": true,
+            "widgetCodexEnabled": false,
             "codexPollIntervalSeconds": 5,
             "claudePollIntervalSeconds": 99999,
             "codexCliPath": "  C:\\bin\\codex.exe  ",
@@ -768,8 +811,12 @@ mod tests {
         assert!(!cfg.color_levels);
         assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_SIMPLE);
         assert_eq!(cfg.popup_opacity, MIN_POPUP_OPACITY);
+        assert!(!cfg.antigravity_enabled);
         assert!(!cfg.codex_enabled);
         assert!(cfg.claude_enabled);
+        assert!(cfg.widget_antigravity_enabled);
+        assert!(!cfg.widget_codex_enabled);
+        assert!(cfg.widget_claude_enabled);
         assert_eq!(cfg.codex_poll_interval_seconds, MIN_CODEX_POLL_INTERVAL_SECONDS);
         assert_eq!(cfg.claude_poll_interval_seconds, MAX_CLAUDE_POLL_INTERVAL_SECONDS);
         assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
@@ -780,13 +827,19 @@ mod tests {
         assert!(cfg.widget_fixed_position);
         assert_eq!(cfg.popup_blur_mode, POPUP_BLUR_ACRYLIC);
         assert_eq!(cfg.popup_opacity, DEFAULT_POPUP_OPACITY);
+        assert!(!cfg.antigravity_enabled);
         assert!(!cfg.codex_enabled);
+        assert!(!cfg.widget_codex_enabled);
         assert_eq!(cfg.codex_poll_interval_seconds, MIN_CODEX_POLL_INTERVAL_SECONDS);
         assert_eq!(cfg.codex_cli_path.as_deref(), Some(r"C:\bin\codex.exe"));
 
         let def_cfg = OverlayConfig::default();
+        assert!(def_cfg.antigravity_enabled);
         assert!(def_cfg.codex_enabled);
         assert!(def_cfg.claude_enabled);
+        assert!(def_cfg.widget_antigravity_enabled);
+        assert!(def_cfg.widget_codex_enabled);
+        assert!(def_cfg.widget_claude_enabled);
         assert_eq!(def_cfg.codex_poll_interval_seconds, DEFAULT_CODEX_POLL_INTERVAL_SECONDS);
         assert_eq!(def_cfg.claude_poll_interval_seconds, DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS);
 
@@ -836,5 +889,58 @@ mod tests {
             Some(r"C:\Tools\CockpitOverlay.exe"),
         ));
         assert!(!matches_autostart_value(None, Some(r"C:\Tools\a.exe")));
+    }
+
+    #[test]
+    fn provider_enabled_toggle_helpers() {
+        let mut cfg = OverlayConfig::default();
+        assert!(cfg.is_provider_enabled(ProviderKind::Codex));
+        assert!(cfg.is_provider_enabled(ProviderKind::Claude));
+        assert!(cfg.is_provider_enabled(ProviderKind::Antigravity));
+
+        cfg.set_provider_enabled(ProviderKind::Claude, false);
+        assert!(!cfg.is_provider_enabled(ProviderKind::Claude));
+        assert!(!cfg.claude_enabled);
+        assert!(cfg.is_provider_enabled(ProviderKind::Codex));
+
+        cfg.set_provider_enabled(ProviderKind::Codex, false);
+        assert!(!cfg.is_provider_enabled(ProviderKind::Codex));
+        assert!(!cfg.codex_enabled);
+
+        cfg.set_provider_enabled(ProviderKind::Antigravity, false);
+        assert!(!cfg.is_provider_enabled(ProviderKind::Antigravity));
+        assert!(!cfg.antigravity_enabled);
+
+        cfg.set_provider_enabled(ProviderKind::Antigravity, true);
+        assert!(cfg.is_provider_enabled(ProviderKind::Antigravity));
+        assert!(cfg.antigravity_enabled);
+
+        cfg.set_provider_enabled(ProviderKind::Claude, true);
+        assert!(cfg.is_provider_enabled(ProviderKind::Claude));
+
+        // Widget visibility toggles stay independent of tracking toggles.
+        assert!(cfg.is_widget_provider_enabled(ProviderKind::Antigravity));
+        assert!(cfg.is_widget_provider_enabled(ProviderKind::Codex));
+        assert!(cfg.is_widget_provider_enabled(ProviderKind::Claude));
+
+        cfg.set_widget_provider_enabled(ProviderKind::Codex, false);
+        assert!(!cfg.is_widget_provider_enabled(ProviderKind::Codex));
+        assert!(!cfg.widget_codex_enabled);
+        assert!(!cfg.is_provider_enabled(ProviderKind::Codex));
+
+        cfg.set_provider_enabled(ProviderKind::Codex, true);
+        assert!(cfg.is_provider_enabled(ProviderKind::Codex));
+        assert!(!cfg.is_widget_provider_enabled(ProviderKind::Codex));
+
+        cfg.set_widget_provider_enabled(ProviderKind::Antigravity, false);
+        assert!(!cfg.is_widget_provider_enabled(ProviderKind::Antigravity));
+        assert!(cfg.is_provider_enabled(ProviderKind::Antigravity));
+
+        cfg.set_widget_provider_enabled(ProviderKind::Claude, false);
+        assert!(!cfg.is_widget_provider_enabled(ProviderKind::Claude));
+        assert!(cfg.is_provider_enabled(ProviderKind::Claude));
+
+        cfg.set_widget_provider_enabled(ProviderKind::Codex, true);
+        assert!(cfg.is_widget_provider_enabled(ProviderKind::Codex));
     }
 }

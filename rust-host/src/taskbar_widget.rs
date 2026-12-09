@@ -32,7 +32,7 @@ use crate::config::{
     MIN_WIDGET_GAP, MIN_WIDGET_ICON_SIZE, MIN_WIDGET_PADDING_X, WIDGET_STYLE_BARS,
 };
 use crate::d2d_renderer::{D2dRenderer, DrawCtx, Rgba};
-use crate::ipc::{ActiveSessionContext, ConnectionState, OverlaySnapshot};
+use crate::ipc::{ActiveSessionContext, ConnectionState, OverlaySnapshot, ProviderKind};
 use crate::reset_time::{format_compact, now_utc_ms, parse_reset_time};
 use crate::taskbar_discovery::{TaskbarTarget, WinRect};
 
@@ -111,6 +111,52 @@ fn light_taskbar() -> bool {
     is_light
 }
 
+#[derive(Debug, Clone)]
+pub struct WidgetProviderSection {
+    pub provider: ProviderKind,
+    pub title: String,
+    pub snapshot: OverlaySnapshot,
+    pub session_context: Option<ActiveSessionContext>,
+    pub is_placeholder: bool,
+}
+
+impl WidgetProviderSection {
+    fn starting_antigravity() -> Self {
+        Self {
+            provider: ProviderKind::Antigravity,
+            title: "Antigravity".to_string(),
+            snapshot: OverlaySnapshot {
+                state: ConnectionState::Connecting,
+                server_version: None,
+                status_message: None,
+                last_synced_at: None,
+                active_account: None,
+                other_accounts: Vec::new(),
+            },
+            session_context: None,
+            is_placeholder: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SectionRenderKey {
+    provider: ProviderKind,
+    is_placeholder: bool,
+    show_icon: bool,
+    show_quota: bool,
+    five_hour_pct: Option<i32>,
+    five_hour_text: String,
+    weekly_pct: Option<i32>,
+    weekly_text: String,
+    is_stale: bool,
+    show_context_bar: bool,
+    context_fill_permille: i32,
+    offline_title: String,
+    offline_subtitle: String,
+    offline_sub_argb: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RenderStateKey {
     scale_milli: i32,
@@ -129,17 +175,7 @@ struct RenderStateKey {
     bar_width: i32,
     bar_height_deci: i32,
     icon_size: i32,
-    show_quota: bool,
-    five_hour_pct: Option<i32>,
-    five_hour_text: String,
-    weekly_pct: Option<i32>,
-    weekly_text: String,
-    is_stale: bool,
-    show_context_bar: bool,
-    context_fill_permille: i32,
-    offline_title: String,
-    offline_subtitle: String,
-    offline_sub_argb: u32,
+    sections: Vec<SectionRenderKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,8 +237,7 @@ struct WidgetInner {
     child: bool,
     offset: i32,
     appearance: WidgetAppearance,
-    snapshot: Option<OverlaySnapshot>,
-    session_context: Option<ActiveSessionContext>,
+    sections: Vec<WidgetProviderSection>,
     hover: bool,
     pressed: bool,
     dragging: bool,
@@ -243,8 +278,7 @@ impl TaskbarWidget {
             child: false,
             offset: offset.max(0),
             appearance,
-            snapshot: None,
-            session_context: None,
+            sections: Vec::new(),
             hover: false,
             pressed: false,
             dragging: false,
@@ -356,15 +390,10 @@ impl TaskbarWidget {
         }
     }
 
-    pub fn update(
-        &self,
-        snapshot: Option<OverlaySnapshot>,
-        session_context: Option<ActiveSessionContext>,
-    ) {
+    pub fn update(&self, sections: Vec<WidgetProviderSection>) {
         {
             let mut inner = self.inner.borrow_mut();
-            inner.snapshot = snapshot;
-            inner.session_context = session_context;
+            inner.sections = sections;
             if inner.dragging {
                 return;
             }
@@ -638,118 +667,125 @@ impl WidgetInner {
             .filter(|v| !v.is_empty())
             .map(|v| v.to_string());
 
-        let show_quota = self
-            .snapshot
-            .as_ref()
-            .map(|sn| sn.state == ConnectionState::Connected && sn.active_account.is_some())
-            .unwrap_or(false);
+        let is_starting = self.sections.is_empty();
+        let raw_sections: Vec<WidgetProviderSection> = if is_starting {
+            vec![WidgetProviderSection::starting_antigravity()]
+        } else {
+            self.sections.clone()
+        };
+        let section_count = raw_sections.len();
 
         let now_ms = now_utc_ms();
-        let mut t5 = String::new();
-        let mut tw = String::new();
-        let mut offline_title = String::new();
-        let mut offline_sub = String::new();
-        let mut offline_sub_color = muted;
+        let mut section_keys = Vec::with_capacity(section_count);
+        for sec in &raw_sections {
+            let sec_show_icon =
+                effective_show_icon(self.appearance.show_icon, section_count, sec.is_placeholder);
+            let show_quota = !is_starting
+                && !sec.is_placeholder
+                && sec.snapshot.state == ConnectionState::Connected
+                && sec.snapshot.active_account.is_some();
 
-        let state_key = if show_quota {
-            let active = self.snapshot.as_ref().unwrap().active_account.as_ref().unwrap();
-            t5 = active
-                .five_hour
-                .as_ref()
-                .map(|w| format_compact(parse_reset_time(w.reset_at.as_deref()), now_ms))
-                .unwrap_or_else(|| "—".to_string());
-            tw = active
-                .weekly
-                .as_ref()
-                .map(|w| format_compact(parse_reset_time(w.reset_at.as_deref()), now_ms))
-                .unwrap_or_else(|| "—".to_string());
+            if show_quota {
+                let active = sec.snapshot.active_account.as_ref().unwrap();
+                let t5 = active
+                    .five_hour
+                    .as_ref()
+                    .map(|w| format_compact(parse_reset_time(w.reset_at.as_deref()), now_ms))
+                    .unwrap_or_else(|| "—".to_string());
+                let tw = active
+                    .weekly
+                    .as_ref()
+                    .map(|w| format_compact(parse_reset_time(w.reset_at.as_deref()), now_ms))
+                    .unwrap_or_else(|| "—".to_string());
 
-            let draw_ctx = self.appearance.show_context_bar
-                && self
-                    .session_context
-                    .as_ref()
-                    .map(|c| c.context_tokens > 0)
-                    .unwrap_or(false);
-            let ctx_permille = if draw_ctx {
-                (self
-                    .session_context
-                    .as_ref()
-                    .unwrap()
-                    .fill_percent
-                    .clamp(0.0, 100.0)
-                    * 10.0)
-                    .round() as i32
+                let draw_ctx = sec.provider == ProviderKind::Antigravity
+                    && self.appearance.show_context_bar
+                    && sec
+                        .session_context
+                        .as_ref()
+                        .map(|c| c.context_tokens > 0)
+                        .unwrap_or(false);
+                let ctx_permille = if draw_ctx {
+                    (sec.session_context
+                        .as_ref()
+                        .unwrap()
+                        .fill_percent
+                        .clamp(0.0, 100.0)
+                        * 10.0)
+                        .round() as i32
+                } else {
+                    0
+                };
+
+                section_keys.push(SectionRenderKey {
+                    provider: sec.provider,
+                    is_placeholder: false,
+                    show_icon: sec_show_icon,
+                    show_quota: true,
+                    five_hour_pct: active.five_hour.as_ref().map(|w| w.percentage),
+                    five_hour_text: t5,
+                    weekly_pct: active.weekly.as_ref().map(|w| w.percentage),
+                    weekly_text: tw,
+                    is_stale: active.is_stale,
+                    show_context_bar: draw_ctx,
+                    context_fill_permille: ctx_permille,
+                    offline_title: String::new(),
+                    offline_subtitle: String::new(),
+                    offline_sub_argb: 0,
+                });
             } else {
-                0
-            };
+                let (ot, os, oc) = offline_lines_for_section(
+                    if is_starting {
+                        None
+                    } else {
+                        Some(&sec.snapshot)
+                    },
+                    Some(&sec.title),
+                    light,
+                    secondary,
+                    muted,
+                );
+                let argb = ((oc.a as u32) << 24)
+                    | ((oc.r as u32) << 16)
+                    | ((oc.g as u32) << 8)
+                    | (oc.b as u32);
+                section_keys.push(SectionRenderKey {
+                    provider: sec.provider,
+                    is_placeholder: sec.is_placeholder,
+                    show_icon: sec_show_icon,
+                    show_quota: false,
+                    five_hour_pct: None,
+                    five_hour_text: String::new(),
+                    weekly_pct: None,
+                    weekly_text: String::new(),
+                    is_stale: false,
+                    show_context_bar: false,
+                    context_fill_permille: 0,
+                    offline_title: ot,
+                    offline_subtitle: os,
+                    offline_sub_argb: argb,
+                });
+            }
+        }
 
-            RenderStateKey {
-                scale_milli: (s * 1000.0).round() as i32,
-                light,
-                hover: self.hover,
-                color_levels: self.appearance.color_levels,
-                widget_style: style_norm.clone(),
-                show_icon: self.appearance.show_icon,
-                show_bar_labels: self.appearance.show_bar_labels,
-                show_bar_percent: self.appearance.show_bar_percent,
-                bar_time_align: align_norm.clone(),
-                widget_font: font_norm.clone().unwrap_or_default().to_ascii_lowercase(),
-                font_scale_centi: (fs * 100.0).round() as i32,
-                padding_x: pad_x,
-                element_gap: gap,
-                bar_width: bar_w_cfg,
-                bar_height_deci: (bar_h_cfg * 10.0).round() as i32,
-                icon_size: icon_sz_cfg,
-                show_quota: true,
-                five_hour_pct: active.five_hour.as_ref().map(|w| w.percentage),
-                five_hour_text: t5.clone(),
-                weekly_pct: active.weekly.as_ref().map(|w| w.percentage),
-                weekly_text: tw.clone(),
-                is_stale: active.is_stale,
-                show_context_bar: draw_ctx,
-                context_fill_permille: ctx_permille,
-                offline_title: String::new(),
-                offline_subtitle: String::new(),
-                offline_sub_argb: 0,
-            }
-        } else {
-            let (ot, os, oc) = offline_lines(self.snapshot.as_ref(), light, secondary, muted);
-            offline_title = ot;
-            offline_sub = os;
-            offline_sub_color = oc;
-            let argb = ((oc.a as u32) << 24)
-                | ((oc.r as u32) << 16)
-                | ((oc.g as u32) << 8)
-                | (oc.b as u32);
-            RenderStateKey {
-                scale_milli: (s * 1000.0).round() as i32,
-                light,
-                hover: self.hover,
-                color_levels: self.appearance.color_levels,
-                widget_style: style_norm.clone(),
-                show_icon: self.appearance.show_icon,
-                show_bar_labels: self.appearance.show_bar_labels,
-                show_bar_percent: self.appearance.show_bar_percent,
-                bar_time_align: align_norm.clone(),
-                widget_font: font_norm.clone().unwrap_or_default().to_ascii_lowercase(),
-                font_scale_centi: (fs * 100.0).round() as i32,
-                padding_x: pad_x,
-                element_gap: gap,
-                bar_width: bar_w_cfg,
-                bar_height_deci: (bar_h_cfg * 10.0).round() as i32,
-                icon_size: icon_sz_cfg,
-                show_quota: false,
-                five_hour_pct: None,
-                five_hour_text: String::new(),
-                weekly_pct: None,
-                weekly_text: String::new(),
-                is_stale: false,
-                show_context_bar: false,
-                context_fill_permille: 0,
-                offline_title: offline_title.clone(),
-                offline_subtitle: offline_sub.clone(),
-                offline_sub_argb: argb,
-            }
+        let state_key = RenderStateKey {
+            scale_milli: (s * 1000.0).round() as i32,
+            light,
+            hover: self.hover,
+            color_levels: self.appearance.color_levels,
+            widget_style: style_norm.clone(),
+            show_icon: self.appearance.show_icon,
+            show_bar_labels: self.appearance.show_bar_labels,
+            show_bar_percent: self.appearance.show_bar_percent,
+            bar_time_align: align_norm.clone(),
+            widget_font: font_norm.clone().unwrap_or_default().to_ascii_lowercase(),
+            font_scale_centi: (fs * 100.0).round() as i32,
+            padding_x: pad_x,
+            element_gap: gap,
+            bar_width: bar_w_cfg,
+            bar_height_deci: (bar_h_cfg * 10.0).round() as i32,
+            icon_size: icon_sz_cfg,
+            sections: section_keys.clone(),
         };
 
         if self.last_render_state.as_ref() == Some(&state_key) && self.last_content_w > 0 {
@@ -809,422 +845,505 @@ impl WidgetInner {
         let pad_x_px = (pad_x as f64 * s) as f32;
         let icon_size = (icon_sz_cfg as f64 * s).round() as f32;
         let icon_gap = (gap as f64 * 0.7 * s) as f32;
-        let icon_block_w = if self.appearance.show_icon {
-            icon_size + icon_gap
-        } else {
-            0.0
+        let show_labels = self.appearance.show_bar_labels;
+        let show_pct = self.appearance.show_bar_percent;
+        let label_sz = (11.0 * s * fs) as f32;
+        let bar_pct_sz = (11.5 * s * fs) as f32;
+        let bar_time_sz = (11.5 * s * fs) as f32;
+        let classic_pct_sz = (15.0 * s * fs) as f32;
+        let classic_time_sz = (12.0 * s * fs) as f32;
+        let offline_title_sz = (13.0 * s * fs) as f32;
+        let offline_sub_sz = (11.5 * s * fs) as f32;
+
+        let prepared: Vec<PreparedSection> = {
+            let mut r = self.renderer.borrow_mut();
+            let mut out = Vec::with_capacity(section_count);
+
+            for (sec, sk) in raw_sections.iter().zip(section_keys.iter()) {
+                let icon_block_w = if sk.show_icon {
+                    icon_size + icon_gap
+                } else {
+                    0.0
+                };
+
+                if sk.show_quota {
+                    let ctx_fill = sec
+                        .session_context
+                        .as_ref()
+                        .map(|c| c.fill_percent)
+                        .unwrap_or(0.0);
+                    if style_norm == WIDGET_STYLE_BARS {
+                        let label_w = if show_labels {
+                            r.measure_text(font_opt, false, label_sz, "5h", None)
+                                .0
+                                .max(r.measure_text(font_opt, false, label_sz, "7d", None).0)
+                        } else {
+                            0.0
+                        };
+                        let label_to_bar_gap = if show_labels {
+                            (gap as f64 * 0.6 * s) as f32
+                        } else {
+                            0.0
+                        };
+                        let bar_w = (bar_w_cfg as f64 * s).round() as f32;
+                        let bar_h = (bar_h_cfg * s).round().max(3.0) as f32;
+                        let bar_to_time_gap = (gap as f64 * 0.7 * s) as f32;
+                        let pct_w = if show_pct {
+                            r.measure_text(font_opt, true, bar_pct_sz, "100%", None).0
+                        } else {
+                            0.0
+                        };
+                        let pct_to_time_gap = if show_pct {
+                            (gap as f64 * 0.6 * s) as f32
+                        } else {
+                            0.0
+                        };
+                        let time_w = r
+                            .measure_text(font_opt, false, bar_time_sz, "6d23h", None)
+                            .0
+                            .max(
+                                r.measure_text(font_opt, false, bar_time_sz, &sk.five_hour_text, None)
+                                    .0,
+                            )
+                            .max(
+                                r.measure_text(font_opt, false, bar_time_sz, &sk.weekly_text, None)
+                                    .0,
+                            );
+
+                        let width = icon_block_w
+                            + label_w
+                            + label_to_bar_gap
+                            + bar_w
+                            + bar_to_time_gap
+                            + pct_w
+                            + pct_to_time_gap
+                            + time_w;
+
+                        out.push(PreparedSection {
+                            provider: sec.provider,
+                            show_icon: sk.show_icon,
+                            width,
+                            kind: PreparedKind::Bars {
+                                fh_pct: sk.five_hour_pct,
+                                t5: sk.five_hour_text.clone(),
+                                wk_pct: sk.weekly_pct,
+                                tw: sk.weekly_text.clone(),
+                                is_stale: sk.is_stale,
+                                draw_ctx_bar: sk.show_context_bar,
+                                ctx_fill,
+                                metric: PreparedBarMetric {
+                                    label_w,
+                                    label_to_bar_gap,
+                                    bar_w,
+                                    bar_h,
+                                    bar_to_time_gap,
+                                    pct_w,
+                                    pct_to_time_gap,
+                                    time_w,
+                                },
+                            },
+                        });
+                    } else {
+                        let col_gap = (gap as f64 * s) as f32;
+                        let inner_sep_w = (s.round()).max(1.0) as f32;
+                        let pct_res = r.measure_text(font_opt, true, classic_pct_sz, "100%", None).0;
+                        let col1_w = pct_res
+                            .max(
+                                r.measure_text(font_opt, false, classic_time_sz, "23h59m", None)
+                                    .0,
+                            )
+                            .max(
+                                r.measure_text(
+                                    font_opt,
+                                    false,
+                                    classic_time_sz,
+                                    &sk.five_hour_text,
+                                    None,
+                                )
+                                .0,
+                            );
+                        let col2_w = pct_res
+                            .max(
+                                r.measure_text(font_opt, false, classic_time_sz, "6d23h", None)
+                                    .0,
+                            )
+                            .max(
+                                r.measure_text(
+                                    font_opt,
+                                    false,
+                                    classic_time_sz,
+                                    &sk.weekly_text,
+                                    None,
+                                )
+                                .0,
+                            );
+
+                        let width =
+                            icon_block_w + col1_w + col_gap + inner_sep_w + col_gap + col2_w;
+
+                        out.push(PreparedSection {
+                            provider: sec.provider,
+                            show_icon: sk.show_icon,
+                            width,
+                            kind: PreparedKind::Classic {
+                                fh_pct: sk.five_hour_pct,
+                                t5: sk.five_hour_text.clone(),
+                                wk_pct: sk.weekly_pct,
+                                tw: sk.weekly_text.clone(),
+                                is_stale: sk.is_stale,
+                                draw_ctx_bar: sk.show_context_bar,
+                                ctx_fill,
+                                metric: PreparedClassicMetric {
+                                    col1_w,
+                                    col2_w,
+                                    col_gap,
+                                    sep_w: inner_sep_w,
+                                },
+                            },
+                        });
+                    }
+                } else {
+                    let w1 = r
+                        .measure_text(font_opt, true, offline_title_sz, &sk.offline_title, None)
+                        .0;
+                    let w2 = r
+                        .measure_text(font_opt, false, offline_sub_sz, &sk.offline_subtitle, None)
+                        .0;
+                    let min_text_w = if section_count > 1 {
+                        64.0 * s as f32
+                    } else {
+                        (92.0 * s as f32 - pad_x_px * 2.0).max(64.0 * s as f32)
+                    };
+                    let width = icon_block_w + w1.max(w2).max(min_text_w);
+                    let a = ((sk.offline_sub_argb >> 24) & 0xFF) as u8;
+                    let cr = ((sk.offline_sub_argb >> 16) & 0xFF) as u8;
+                    let cg = ((sk.offline_sub_argb >> 8) & 0xFF) as u8;
+                    let cb = (sk.offline_sub_argb & 0xFF) as u8;
+                    out.push(PreparedSection {
+                        provider: sec.provider,
+                        show_icon: sk.show_icon,
+                        width,
+                        kind: PreparedKind::Offline {
+                            title: sk.offline_title.clone(),
+                            subtitle: sk.offline_subtitle.clone(),
+                            sub_color: Rgba::rgba(a, cr, cg, cb),
+                        },
+                    });
+                }
+            }
+            out
         };
 
-        if show_quota {
-            let snap_ref = self.snapshot.clone().unwrap();
-            let active = snap_ref.active_account.as_ref().unwrap();
-            let fh_pct = active.five_hour.as_ref().map(|w| w.percentage);
-            let wk_pct = active.weekly.as_ref().map(|w| w.percentage);
-            let is_stale = active.is_stale;
+        let section_widths: Vec<f32> = prepared.iter().map(|sec| sec.width).collect();
+        let section_gap = (gap as f64 * 1.15 * s).round() as f32;
+        let strip_sep_w = (s.round()).max(1.0) as f32;
+        let strip = compute_strip_layout(&section_widths, pad_x_px, section_gap, strip_sep_w);
+        let content_w = strip.total_w;
+        let (x, y, w, h) = self.bounds(content_w);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        self.last_w = w;
+        self.screen_rect = WinRect {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
 
-            if style_norm == WIDGET_STYLE_BARS {
-                let label_sz = (11.0 * s * fs) as f32;
-                let pct_sz = (11.5 * s * fs) as f32;
-                let time_sz = (11.5 * s * fs) as f32;
-                let show_labels = self.appearance.show_bar_labels;
-                let show_pct = self.appearance.show_bar_percent;
+        let hover = self.hover;
+        let color_levels = self.appearance.color_levels;
+        let res = self.renderer.borrow_mut().render_and_commit(
+            self.hwnd,
+            self.taskbar,
+            self.child,
+            x,
+            y,
+            w,
+            h,
+            |ctx| {
+                draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
 
-                let (label_w, label_to_bar_gap, bar_w, bar_h, bar_to_time_gap, pct_w, pct_to_time_gap, time_w) = {
-                    let mut r = self.renderer.borrow_mut();
-                    let lw = if show_labels {
-                        r.measure_text(font_opt, false, label_sz, "5h", None)
-                            .0
-                            .max(r.measure_text(font_opt, false, label_sz, "7d", None).0)
+                for (sec, &sec_x) in prepared.iter().zip(strip.section_xs.iter()) {
+                    let icon_block_w = if sec.show_icon {
+                        icon_size + icon_gap
                     } else {
                         0.0
                     };
-                    let l2b = if show_labels {
-                        (gap as f64 * 0.6 * s) as f32
-                    } else {
-                        0.0
-                    };
-                    let bw = (bar_w_cfg as f64 * s).round() as f32;
-                    let bh = (bar_h_cfg * s).round().max(3.0) as f32;
-                    let b2t = (gap as f64 * 0.7 * s) as f32;
-                    let pw = if show_pct {
-                        r.measure_text(font_opt, true, pct_sz, "100%", None).0
-                    } else {
-                        0.0
-                    };
-                    let p2t = if show_pct {
-                        (gap as f64 * 0.6 * s) as f32
-                    } else {
-                        0.0
-                    };
-                    let tw_max = r
-                        .measure_text(font_opt, false, time_sz, "6d23h", None)
-                        .0
-                        .max(r.measure_text(font_opt, false, time_sz, &t5, None).0)
-                        .max(r.measure_text(font_opt, false, time_sz, &tw, None).0);
-                    (lw, l2b, bw, bh, b2t, pw, p2t, tw_max)
-                };
-
-                let content_w = (pad_x_px * 2.0
-                    + icon_block_w
-                    + label_w
-                    + label_to_bar_gap
-                    + bar_w
-                    + bar_to_time_gap
-                    + pct_w
-                    + pct_to_time_gap
-                    + time_w)
-                    .ceil() as i32;
-                let (x, y, w, h) = self.bounds(content_w);
-                if w <= 0 || h <= 0 {
-                    return;
-                }
-                self.last_w = w;
-                self.screen_rect = WinRect {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                };
-
-                let draw_ctx_bar = self.appearance.show_context_bar
-                    && self
-                        .session_context
-                        .as_ref()
-                        .map(|c| c.context_tokens > 0)
-                        .unwrap_or(false);
-                let ctx_fill = self
-                    .session_context
-                    .as_ref()
-                    .map(|c| c.fill_percent)
-                    .unwrap_or(0.0);
-                let hover = self.hover;
-                let color_levels = self.appearance.color_levels;
-                let show_icon = self.appearance.show_icon;
-
-                let res = self.renderer.borrow_mut().render_and_commit(
-                    self.hwnd,
-                    self.taskbar,
-                    self.child,
-                    x,
-                    y,
-                    w,
-                    h,
-                    |ctx| {
-                        draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
-                        if show_icon {
-                            let ctx_reserve = if draw_ctx_bar {
-                                (5.0 * s).max(4.5) as f32
-                            } else {
-                                0.0
-                            };
-                            let icon_y = (((h as f32 - ctx_reserve) - icon_size) / 2.0).round();
-                            ctx.draw_antigravity_icon(pad_x_px, icon_y, icon_size, fg);
-                        }
-
-                        let mid1 = h as f32 * if draw_ctx_bar { 0.27 } else { 0.30 };
-                        let mid2 = h as f32 * if draw_ctx_bar { 0.65 } else { 0.72 };
-                        let label_x = (pad_x_px + icon_block_w).round();
-                        let bar_x = (label_x + label_w + label_to_bar_gap).round();
-                        let pct_x = (bar_x + bar_w + bar_to_time_gap).round();
-                        let time_x = (pct_x + pct_w + pct_to_time_gap).round();
-
-                        draw_quota_bar_row(
-                            ctx,
-                            font_opt,
-                            label_x,
-                            bar_x,
-                            bar_w,
-                            bar_h,
-                            pct_x,
-                            pct_w,
-                            time_x,
-                            time_w,
-                            mid1,
-                            label_sz,
-                            pct_sz,
-                            time_sz,
-                            light,
-                            color_levels,
-                            show_labels,
-                            show_pct,
-                            &align_norm,
-                            fg,
-                            secondary,
-                            muted,
-                            "5h",
+                    match &sec.kind {
+                        PreparedKind::Bars {
                             fh_pct,
-                            &t5,
-                            is_stale,
-                        );
-                        draw_quota_bar_row(
-                            ctx,
-                            font_opt,
-                            label_x,
-                            bar_x,
-                            bar_w,
-                            bar_h,
-                            pct_x,
-                            pct_w,
-                            time_x,
-                            time_w,
-                            mid2,
-                            label_sz,
-                            pct_sz,
-                            time_sz,
-                            light,
-                            color_levels,
-                            show_labels,
-                            show_pct,
-                            &align_norm,
-                            fg,
-                            secondary,
-                            muted,
-                            "7d",
+                            t5,
                             wk_pct,
-                            &tw,
+                            tw,
                             is_stale,
-                        );
+                            draw_ctx_bar,
+                            ctx_fill,
+                            metric,
+                        } => {
+                            if sec.show_icon {
+                                let ctx_reserve = if *draw_ctx_bar {
+                                    (5.0 * s).max(4.5) as f32
+                                } else {
+                                    0.0
+                                };
+                                let icon_y = (((h as f32 - ctx_reserve) - icon_size) / 2.0).round();
+                                ctx.draw_provider_icon(
+                                    sec.provider,
+                                    sec_x.round(),
+                                    icon_y,
+                                    icon_size,
+                                    fg,
+                                );
+                            }
 
-                        if draw_ctx_bar {
-                            draw_context_progress_bar(
+                            let mid1 = h as f32 * if *draw_ctx_bar { 0.27 } else { 0.30 };
+                            let mid2 = h as f32 * if *draw_ctx_bar { 0.65 } else { 0.72 };
+                            let label_x = (sec_x + icon_block_w).round();
+                            let bar_x = (label_x + metric.label_w + metric.label_to_bar_gap).round();
+                            let pct_x = (bar_x + metric.bar_w + metric.bar_to_time_gap).round();
+                            let time_x = (pct_x + metric.pct_w + metric.pct_to_time_gap).round();
+
+                            draw_quota_bar_row(
                                 ctx,
-                                s as f32,
+                                font_opt,
+                                label_x,
+                                bar_x,
+                                metric.bar_w,
+                                metric.bar_h,
+                                pct_x,
+                                metric.pct_w,
+                                time_x,
+                                metric.time_w,
+                                mid1,
+                                label_sz,
+                                bar_pct_sz,
+                                bar_time_sz,
                                 light,
                                 color_levels,
-                                w as f32,
-                                h as f32,
-                                pad_x_px,
-                                ctx_fill,
+                                show_labels,
+                                show_pct,
+                                &align_norm,
+                                fg,
+                                secondary,
+                                muted,
+                                "5h",
+                                *fh_pct,
+                                t5,
+                                *is_stale,
                             );
-                        }
-                        Ok(())
-                    },
-                );
-                if res.is_ok() {
-                    self.record_rendered(state_key, content_w, x, y, w, h);
-                }
-            } else {
-                // Classic two-column quota
-                let col_gap = (gap as f64 * s) as f32;
-                let sep_w = (s.round()).max(1.0) as f32;
-                let pct_sz = (15.0 * s * fs) as f32;
-                let time_sz = (12.0 * s * fs) as f32;
-
-                let (col1_w, col2_w) = {
-                    let mut r = self.renderer.borrow_mut();
-                    let pct_res = r.measure_text(font_opt, true, pct_sz, "100%", None).0;
-                    let c1 = pct_res
-                        .max(r.measure_text(font_opt, false, time_sz, "23h59m", None).0)
-                        .max(r.measure_text(font_opt, false, time_sz, &t5, None).0);
-                    let c2 = pct_res
-                        .max(r.measure_text(font_opt, false, time_sz, "6d23h", None).0)
-                        .max(r.measure_text(font_opt, false, time_sz, &tw, None).0);
-                    (c1, c2)
-                };
-
-                let content_w = (pad_x_px * 2.0
-                    + icon_block_w
-                    + col1_w
-                    + col_gap
-                    + sep_w
-                    + col_gap
-                    + col2_w)
-                    .ceil() as i32;
-                let (x, y, w, h) = self.bounds(content_w);
-                if w <= 0 || h <= 0 {
-                    return;
-                }
-                self.last_w = w;
-                self.screen_rect = WinRect {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                };
-
-                let draw_ctx_bar = self.appearance.show_context_bar
-                    && self
-                        .session_context
-                        .as_ref()
-                        .map(|c| c.context_tokens > 0)
-                        .unwrap_or(false);
-                let ctx_fill = self
-                    .session_context
-                    .as_ref()
-                    .map(|c| c.fill_percent)
-                    .unwrap_or(0.0);
-                let hover = self.hover;
-                let color_levels = self.appearance.color_levels;
-                let show_icon = self.appearance.show_icon;
-
-                let res = self.renderer.borrow_mut().render_and_commit(
-                    self.hwnd,
-                    self.taskbar,
-                    self.child,
-                    x,
-                    y,
-                    w,
-                    h,
-                    |ctx| {
-                        draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
-                        if show_icon {
-                            let ctx_reserve = if draw_ctx_bar {
-                                (5.0 * s).max(4.5) as f32
-                            } else {
-                                0.0
-                            };
-                            let icon_y = (((h as f32 - ctx_reserve) - icon_size) / 2.0).round();
-                            ctx.draw_antigravity_icon(pad_x_px, icon_y, icon_size, fg);
-                        }
-
-                        let mid1 = h as f32 * if draw_ctx_bar { 0.27 } else { 0.30 };
-                        let mid2 = h as f32 * if draw_ctx_bar { 0.67 } else { 0.74 };
-                        let col1_x = pad_x_px + icon_block_w;
-                        draw_column_block(
-                            ctx,
-                            font_opt,
-                            col1_x,
-                            col1_w,
-                            mid1,
-                            mid2,
-                            pct_sz,
-                            time_sz,
-                            color_levels,
-                            light,
-                            fg,
-                            secondary,
-                            muted,
-                            fh_pct,
-                            &t5,
-                            is_stale,
-                        );
-
-                        let sep_x = (col1_x + col1_w + col_gap).round();
-                        let sep_color = Rgba::rgba(
-                            if light { 45 } else { 55 },
-                            secondary.r,
-                            secondary.g,
-                            secondary.b,
-                        );
-                        let sep_top =
-                            (h as f32 * if draw_ctx_bar { 0.19 } else { 0.23 }).round();
-                        let sep_h =
-                            (h as f32 * if draw_ctx_bar { 0.50 } else { 0.54 }).round();
-                        ctx.fill_rect(sep_x, sep_top, sep_w, sep_h, sep_color);
-
-                        let col2_x = sep_x + sep_w + col_gap;
-                        draw_column_block(
-                            ctx,
-                            font_opt,
-                            col2_x,
-                            col2_w,
-                            mid1,
-                            mid2,
-                            pct_sz,
-                            time_sz,
-                            color_levels,
-                            light,
-                            fg,
-                            secondary,
-                            muted,
-                            wk_pct,
-                            &tw,
-                            is_stale,
-                        );
-
-                        if draw_ctx_bar {
-                            draw_context_progress_bar(
+                            draw_quota_bar_row(
                                 ctx,
-                                s as f32,
+                                font_opt,
+                                label_x,
+                                bar_x,
+                                metric.bar_w,
+                                metric.bar_h,
+                                pct_x,
+                                metric.pct_w,
+                                time_x,
+                                metric.time_w,
+                                mid2,
+                                label_sz,
+                                bar_pct_sz,
+                                bar_time_sz,
                                 light,
                                 color_levels,
-                                w as f32,
-                                h as f32,
-                                pad_x_px,
-                                ctx_fill,
+                                show_labels,
+                                show_pct,
+                                &align_norm,
+                                fg,
+                                secondary,
+                                muted,
+                                "7d",
+                                *wk_pct,
+                                tw,
+                                *is_stale,
+                            );
+
+                            if *draw_ctx_bar {
+                                draw_context_progress_bar(
+                                    ctx,
+                                    s as f32,
+                                    light,
+                                    color_levels,
+                                    h as f32,
+                                    sec_x,
+                                    sec.width,
+                                    *ctx_fill,
+                                );
+                            }
+                        }
+                        PreparedKind::Classic {
+                            fh_pct,
+                            t5,
+                            wk_pct,
+                            tw,
+                            is_stale,
+                            draw_ctx_bar,
+                            ctx_fill,
+                            metric,
+                        } => {
+                            if sec.show_icon {
+                                let ctx_reserve = if *draw_ctx_bar {
+                                    (5.0 * s).max(4.5) as f32
+                                } else {
+                                    0.0
+                                };
+                                let icon_y = (((h as f32 - ctx_reserve) - icon_size) / 2.0).round();
+                                ctx.draw_provider_icon(
+                                    sec.provider,
+                                    sec_x.round(),
+                                    icon_y,
+                                    icon_size,
+                                    fg,
+                                );
+                            }
+
+                            let mid1 = h as f32 * if *draw_ctx_bar { 0.27 } else { 0.30 };
+                            let mid2 = h as f32 * if *draw_ctx_bar { 0.67 } else { 0.74 };
+                            let col1_x = sec_x + icon_block_w;
+                            draw_column_block(
+                                ctx,
+                                font_opt,
+                                col1_x,
+                                metric.col1_w,
+                                mid1,
+                                mid2,
+                                classic_pct_sz,
+                                classic_time_sz,
+                                color_levels,
+                                light,
+                                fg,
+                                secondary,
+                                muted,
+                                *fh_pct,
+                                t5,
+                                *is_stale,
+                            );
+
+                            let sep_x = (col1_x + metric.col1_w + metric.col_gap).round();
+                            let sep_color = Rgba::rgba(
+                                if light { 45 } else { 55 },
+                                secondary.r,
+                                secondary.g,
+                                secondary.b,
+                            );
+                            let sep_top =
+                                (h as f32 * if *draw_ctx_bar { 0.19 } else { 0.23 }).round();
+                            let sep_h =
+                                (h as f32 * if *draw_ctx_bar { 0.50 } else { 0.54 }).round();
+                            ctx.fill_rect(sep_x, sep_top, metric.sep_w, sep_h, sep_color);
+
+                            let col2_x = sep_x + metric.sep_w + metric.col_gap;
+                            draw_column_block(
+                                ctx,
+                                font_opt,
+                                col2_x,
+                                metric.col2_w,
+                                mid1,
+                                mid2,
+                                classic_pct_sz,
+                                classic_time_sz,
+                                color_levels,
+                                light,
+                                fg,
+                                secondary,
+                                muted,
+                                *wk_pct,
+                                tw,
+                                *is_stale,
+                            );
+
+                            if *draw_ctx_bar {
+                                draw_context_progress_bar(
+                                    ctx,
+                                    s as f32,
+                                    light,
+                                    color_levels,
+                                    h as f32,
+                                    sec_x,
+                                    sec.width,
+                                    *ctx_fill,
+                                );
+                            }
+                        }
+                        PreparedKind::Offline {
+                            title,
+                            subtitle,
+                            sub_color,
+                        } => {
+                            if sec.show_icon {
+                                let icon_y = ((h as f32 - icon_size) / 2.0).round();
+                                ctx.draw_provider_icon(
+                                    sec.provider,
+                                    sec_x.round(),
+                                    icon_y,
+                                    icon_size,
+                                    fg,
+                                );
+                            }
+                            let mid1 = h as f32 * 0.30;
+                            let mid2 = h as f32 * 0.72;
+                            let area_left = sec_x + icon_block_w;
+                            let area_w = (sec.width - icon_block_w).max(1.0);
+                            let (t1_w, t1_h) = ctx.measure(
+                                font_opt,
+                                true,
+                                offline_title_sz,
+                                title,
+                                Some(area_w),
+                            );
+                            let (t2_w, t2_h) = ctx.measure(
+                                font_opt,
+                                false,
+                                offline_sub_sz,
+                                subtitle,
+                                Some(area_w),
+                            );
+                            ctx.draw_text(
+                                font_opt,
+                                true,
+                                offline_title_sz,
+                                title,
+                                (area_left + (area_w - t1_w) / 2.0).round(),
+                                (mid1 - t1_h / 2.0).round(),
+                                fg,
+                                Some(area_w),
+                            );
+                            ctx.draw_text(
+                                font_opt,
+                                false,
+                                offline_sub_sz,
+                                subtitle,
+                                (area_left + (area_w - t2_w) / 2.0).round(),
+                                (mid2 - t2_h / 2.0).round(),
+                                *sub_color,
+                                Some(area_w),
                             );
                         }
-                        Ok(())
-                    },
-                );
-                if res.is_ok() {
-                    self.record_rendered(state_key, content_w, x, y, w, h);
-                }
-            }
-        } else {
-            let title_sz = (13.0 * s * fs) as f32;
-            let sub_sz = (11.5 * s * fs) as f32;
-            let (w1, w2) = {
-                let mut r = self.renderer.borrow_mut();
-                (
-                    r.measure_text(font_opt, true, title_sz, &offline_title, None).0,
-                    r.measure_text(font_opt, false, sub_sz, &offline_sub, None).0,
-                )
-            };
-            let content_w = ((pad_x_px * 2.0 + icon_block_w + w1.max(w2)).ceil() as i32)
-                .max(((92.0 * s) + icon_block_w as f64).ceil() as i32);
-            let (x, y, w, h) = self.bounds(content_w);
-            if w <= 0 || h <= 0 {
-                return;
-            }
-            self.last_w = w;
-            self.screen_rect = WinRect {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            };
-
-            let hover = self.hover;
-            let show_icon = self.appearance.show_icon;
-            let res = self.renderer.borrow_mut().render_and_commit(
-                self.hwnd,
-                self.taskbar,
-                self.child,
-                x,
-                y,
-                w,
-                h,
-                |ctx| {
-                    draw_frame_background(ctx, s as f32, light, hover, w as f32, h as f32);
-                    if show_icon {
-                        let icon_y = ((h as f32 - icon_size) / 2.0).round();
-                        ctx.draw_antigravity_icon(pad_x_px, icon_y, icon_size, fg);
                     }
-                    let mid1 = h as f32 * 0.30;
-                    let mid2 = h as f32 * 0.72;
-                    let area_left = pad_x_px + icon_block_w;
-                    let area_w = (w as f32 - area_left - pad_x_px).max(1.0);
-                    let (t1_w, t1_h) =
-                        ctx.measure(font_opt, true, title_sz, &offline_title, Some(area_w));
-                    let (t2_w, t2_h) =
-                        ctx.measure(font_opt, false, sub_sz, &offline_sub, Some(area_w));
-                    ctx.draw_text(
-                        font_opt,
-                        true,
-                        title_sz,
-                        &offline_title,
-                        (area_left + (area_w - t1_w) / 2.0).round(),
-                        (mid1 - t1_h / 2.0).round(),
-                        fg,
-                        Some(area_w),
+                }
+
+                if !strip.separator_xs.is_empty() {
+                    let divider_color = Rgba::rgba(
+                        if light { 72 } else { 88 },
+                        secondary.r,
+                        secondary.g,
+                        secondary.b,
                     );
-                    ctx.draw_text(
-                        font_opt,
-                        false,
-                        sub_sz,
-                        &offline_sub,
-                        (area_left + (area_w - t2_w) / 2.0).round(),
-                        (mid2 - t2_h / 2.0).round(),
-                        offline_sub_color,
-                        Some(area_w),
-                    );
-                    Ok(())
-                },
-            );
-            if res.is_ok() {
-                self.record_rendered(state_key, content_w, x, y, w, h);
-            }
+                    let div_top = (h as f32 * 0.19).round();
+                    let div_h = (h as f32 * 0.62).round().max(1.0);
+                    for &div_x in &strip.separator_xs {
+                        ctx.fill_rect(div_x, div_top, strip_sep_w, div_h, divider_color);
+                    }
+                }
+
+                Ok(())
+            },
+        );
+        if res.is_ok() {
+            self.record_rendered(state_key, content_w, x, y, w, h);
         }
     }
 
@@ -1516,20 +1635,128 @@ fn draw_quota_bar_row(
     );
 }
 
+struct PreparedBarMetric {
+    label_w: f32,
+    label_to_bar_gap: f32,
+    bar_w: f32,
+    bar_h: f32,
+    bar_to_time_gap: f32,
+    pct_w: f32,
+    pct_to_time_gap: f32,
+    time_w: f32,
+}
+
+struct PreparedClassicMetric {
+    col1_w: f32,
+    col2_w: f32,
+    col_gap: f32,
+    sep_w: f32,
+}
+
+enum PreparedKind {
+    Bars {
+        fh_pct: Option<i32>,
+        t5: String,
+        wk_pct: Option<i32>,
+        tw: String,
+        is_stale: bool,
+        draw_ctx_bar: bool,
+        ctx_fill: f64,
+        metric: PreparedBarMetric,
+    },
+    Classic {
+        fh_pct: Option<i32>,
+        t5: String,
+        wk_pct: Option<i32>,
+        tw: String,
+        is_stale: bool,
+        draw_ctx_bar: bool,
+        ctx_fill: f64,
+        metric: PreparedClassicMetric,
+    },
+    Offline {
+        title: String,
+        subtitle: String,
+        sub_color: Rgba,
+    },
+}
+
+struct PreparedSection {
+    provider: ProviderKind,
+    show_icon: bool,
+    width: f32,
+    kind: PreparedKind,
+}
+
+pub(crate) fn effective_show_icon(
+    show_icon_setting: bool,
+    section_count: usize,
+    is_placeholder: bool,
+) -> bool {
+    if is_placeholder {
+        false
+    } else if section_count > 1 {
+        true
+    } else {
+        show_icon_setting
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StripLayout {
+    pub total_w: i32,
+    pub section_xs: Vec<f32>,
+    pub separator_xs: Vec<f32>,
+}
+
+pub(crate) fn compute_strip_layout(
+    section_widths: &[f32],
+    pad_x: f32,
+    section_gap: f32,
+    sep_w: f32,
+) -> StripLayout {
+    if section_widths.is_empty() {
+        return StripLayout {
+            total_w: 0,
+            section_xs: Vec::new(),
+            separator_xs: Vec::new(),
+        };
+    }
+
+    let mut section_xs = Vec::with_capacity(section_widths.len());
+    let mut separator_xs = Vec::with_capacity(section_widths.len().saturating_sub(1));
+    let mut cur_x = pad_x;
+    for (idx, &sec_w) in section_widths.iter().enumerate() {
+        if idx > 0 {
+            cur_x += section_gap;
+            separator_xs.push(cur_x.round());
+            cur_x += sep_w + section_gap;
+        }
+        section_xs.push(cur_x);
+        cur_x += sec_w;
+    }
+
+    StripLayout {
+        total_w: (cur_x + pad_x).ceil() as i32,
+        section_xs,
+        separator_xs,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_context_progress_bar(
     ctx: &DrawCtx<'_>,
     s: f32,
     light: bool,
     color_levels: bool,
-    w: f32,
     h: f32,
-    pad_x: f32,
+    sec_x: f32,
+    sec_w: f32,
     fill_percent: f64,
 ) {
     let bar_h = (2.5 * s).round().max(2.5);
-    let bar_x = pad_x.round();
-    let bar_w = (w - bar_x * 2.0).max(12.0);
+    let bar_x = sec_x.round();
+    let bar_w = sec_w.max(12.0);
     let bar_y = (h - bar_h - (2.5 * s).max(2.0)).round();
     let radius = bar_h / 2.0;
 
@@ -1641,12 +1868,18 @@ fn context_bar_color(fill_percent: f64, color_levels: bool, light: bool) -> Rgba
     }
 }
 
-fn offline_lines(
+fn offline_lines_for_section(
     snap: Option<&OverlaySnapshot>,
+    title_override: Option<&str>,
     light: bool,
     secondary: Rgba,
     muted: Rgba,
 ) -> (String, String, Rgba) {
+    let title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Antigravity")
+        .to_string();
     let warn = if light {
         Rgba::rgb(0xB4, 0x53, 0x09)
     } else {
@@ -1659,18 +1892,23 @@ fn offline_lines(
     };
 
     let Some(snap) = snap else {
-        return ("Antigravity".into(), "starting…".into(), warn);
+        return (title, "starting…".into(), warn);
     };
 
     match snap.state {
-        ConnectionState::Connecting => ("Antigravity".into(), "connecting…".into(), warn),
-        ConnectionState::IncompatibleVersion => ("Antigravity".into(), "update req.".into(), err),
-        ConnectionState::Unauthorized => ("Antigravity".into(), "auth error".into(), err),
-        ConnectionState::Error => ("Antigravity".into(), "API error".into(), err),
+        ConnectionState::Connecting => (title, "connecting…".into(), warn),
+        ConnectionState::IncompatibleVersion => (title, "update req.".into(), err),
+        ConnectionState::Unauthorized => (title, "auth error".into(), err),
+        ConnectionState::Error => (title, "API error".into(), err),
         ConnectionState::Connected if snap.active_account.is_none() => {
-            ("Antigravity".into(), "no accounts".into(), secondary)
+            (title, "no accounts".into(), secondary)
         }
-        _ => ("Antigravity".into(), "offline".into(), muted),
+        _ => match snap.status_message.as_deref() {
+            Some("disabled") => (title, "disabled".into(), muted),
+            Some("popup only") => (title, "popup only".into(), secondary),
+            Some("no limits") => (title, "no limits".into(), muted),
+            _ => (title, "offline".into(), muted),
+        },
     }
 }
 
@@ -1969,6 +2207,89 @@ mod tests {
         assert_eq!(
             compute_widget_x(-2560, 0, -100, 160, sec_off, 1.25, true),
             -1360
+        );
+    }
+
+    #[test]
+    fn effective_show_icon_respects_count_and_placeholder() {
+        assert!(!effective_show_icon(true, 1, true));
+        assert!(!effective_show_icon(true, 2, true));
+        assert!(!effective_show_icon(false, 1, false));
+        assert!(effective_show_icon(true, 1, false));
+        assert!(effective_show_icon(false, 2, false));
+        assert!(effective_show_icon(false, 3, false));
+    }
+
+    #[test]
+    fn compute_strip_layout_positions_sections_and_dividers() {
+        let single = compute_strip_layout(&[100.0], 10.0, 12.0, 1.0);
+        assert_eq!(single.total_w, 120);
+        assert_eq!(single.section_xs, vec![10.0]);
+        assert!(single.separator_xs.is_empty());
+
+        let three = compute_strip_layout(&[100.0, 90.0, 80.0], 10.0, 12.0, 1.0);
+        // x0 = 10; sep0 = 10 + 100 + 12 = 122; x1 = 122 + 1 + 12 = 135;
+        // sep1 = 135 + 90 + 12 = 237; x2 = 237 + 1 + 12 = 250; end = 250 + 80 + 10 = 340
+        assert_eq!(three.section_xs, vec![10.0, 135.0, 250.0]);
+        assert_eq!(three.separator_xs, vec![122.0, 237.0]);
+        assert_eq!(three.total_w, 340);
+    }
+
+    #[test]
+    fn offline_lines_for_section_respect_custom_title_and_disabled_or_no_limits() {
+        let sec = Rgba::rgb(1, 2, 3);
+        let mut_col = Rgba::rgb(4, 5, 6);
+
+        let disabled_snap = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: Some("disabled".into()),
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: vec![],
+        };
+        assert_eq!(
+            offline_lines_for_section(Some(&disabled_snap), Some("Quotas"), false, sec, mut_col),
+            ("Quotas".into(), "disabled".into(), mut_col)
+        );
+
+        let popup_only_snap = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: Some("popup only".into()),
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: vec![],
+        };
+        assert_eq!(
+            offline_lines_for_section(Some(&popup_only_snap), Some("Quotas"), false, sec, mut_col),
+            ("Quotas".into(), "popup only".into(), sec)
+        );
+
+        let no_limits_snap = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: Some("no limits".into()),
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: vec![],
+        };
+        assert_eq!(
+            offline_lines_for_section(Some(&no_limits_snap), Some("Claude"), false, sec, mut_col),
+            ("Claude".into(), "no limits".into(), mut_col)
+        );
+
+        let default_snap = OverlaySnapshot {
+            state: ConnectionState::Disconnected,
+            server_version: None,
+            status_message: None,
+            last_synced_at: None,
+            active_account: None,
+            other_accounts: vec![],
+        };
+        assert_eq!(
+            offline_lines_for_section(Some(&default_snap), None, false, sec, mut_col),
+            ("Antigravity".into(), "offline".into(), mut_col)
         );
     }
 }

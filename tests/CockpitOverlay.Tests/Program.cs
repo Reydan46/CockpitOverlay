@@ -446,7 +446,9 @@ internal static class Program
                   "dashboardZoom": 2.5,
                   "popupBlurMode": "unknown",
                   "popupOpacity": 5,
+                  "antigravityEnabled": false,
                   "codexEnabled": false,
+                  "widgetCodexEnabled": false,
                   "codexPollIntervalSeconds": 5,
                   "claudePollIntervalSeconds": 99999,
                   "codexCliPath": "  C:\\bin\\codex.exe  ",
@@ -478,8 +480,12 @@ internal static class Program
             AssertEqual(cfg.DashboardZoom, OverlayConfig.MaxDashboardZoom, "DashboardZoom clamped to max");
             AssertEqual(cfg.PopupBlurMode, OverlayConfig.PopupBlurAcrylic, "Invalid PopupBlurMode normalized to acrylic");
             AssertEqual(cfg.PopupOpacity, OverlayConfig.MinPopupOpacity, "PopupOpacity clamped to min");
+            AssertEqual(cfg.AntigravityEnabled, false, "AntigravityEnabled loaded");
             AssertEqual(cfg.CodexEnabled, false, "CodexEnabled loaded");
             AssertEqual(cfg.ClaudeEnabled, true, "ClaudeEnabled default");
+            AssertEqual(cfg.WidgetAntigravityEnabled, true, "WidgetAntigravityEnabled default");
+            AssertEqual(cfg.WidgetCodexEnabled, false, "WidgetCodexEnabled loaded");
+            AssertEqual(cfg.WidgetClaudeEnabled, true, "WidgetClaudeEnabled default");
             AssertEqual(cfg.CodexPollIntervalSeconds, OverlayConfig.MinCodexPollIntervalSeconds, "CodexPollIntervalSeconds clamped to min");
             AssertEqual(cfg.ClaudePollIntervalSeconds, OverlayConfig.MaxClaudePollIntervalSeconds, "ClaudePollIntervalSeconds clamped to max");
             AssertEqual(cfg.CodexCliPath, @"C:\bin\codex.exe", "CodexCliPath trimmed");
@@ -502,8 +508,12 @@ internal static class Program
             cfg.ColorLevels = false;
             cfg.SwitchPlatform = "antigravity";
             cfg.DashboardZoom = 1.2;
+            cfg.AntigravityEnabled = true;
             cfg.CodexEnabled = true;
             cfg.ClaudeEnabled = false;
+            cfg.WidgetAntigravityEnabled = false;
+            cfg.WidgetCodexEnabled = true;
+            cfg.WidgetClaudeEnabled = false;
             cfg.CodexPollIntervalSeconds = 180;
             cfg.ClaudePollIntervalSeconds = 420;
             cfg.ClaudeCliPath = "  C:\\bin\\claude.exe  ";
@@ -527,8 +537,12 @@ internal static class Program
             AssertEqual(reloaded.ColorLevels, false, "Saved ColorLevels");
             AssertEqual(reloaded.SwitchPlatform, "antigravity", "Saved SwitchPlatform");
             AssertEqual(reloaded.DashboardZoom, 1.2, "Saved DashboardZoom");
+            AssertEqual(reloaded.AntigravityEnabled, true, "Saved AntigravityEnabled");
             AssertEqual(reloaded.CodexEnabled, true, "Saved CodexEnabled");
             AssertEqual(reloaded.ClaudeEnabled, false, "Saved ClaudeEnabled");
+            AssertEqual(reloaded.WidgetAntigravityEnabled, false, "Saved WidgetAntigravityEnabled");
+            AssertEqual(reloaded.WidgetCodexEnabled, true, "Saved WidgetCodexEnabled");
+            AssertEqual(reloaded.WidgetClaudeEnabled, false, "Saved WidgetClaudeEnabled");
             AssertEqual(reloaded.CodexPollIntervalSeconds, 180, "Saved CodexPollIntervalSeconds");
             AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "Saved ClaudePollIntervalSeconds");
             AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "Saved CodexCliPath");
@@ -553,8 +567,14 @@ internal static class Program
             AssertEqual(reloaded.WidgetBarWidth, OverlayConfig.DefaultWidgetBarWidth, "ResetWidgetAppearance resets WidgetBarWidth");
             AssertEqual(reloaded.WidgetBarHeight, OverlayConfig.DefaultWidgetBarHeight, "ResetWidgetAppearance resets WidgetBarHeight");
             AssertEqual(reloaded.WidgetIconSize, OverlayConfig.DefaultWidgetIconSize, "ResetWidgetAppearance resets WidgetIconSize");
+            AssertEqual(reloaded.AntigravityEnabled, true, "ResetWidgetAppearance preserves AntigravityEnabled");
             AssertEqual(reloaded.CodexEnabled, true, "ResetWidgetAppearance preserves CodexEnabled");
+            AssertEqual(new OverlayConfig().AntigravityEnabled, true, "Default AntigravityEnabled is true");
             AssertEqual(reloaded.ClaudeEnabled, false, "ResetWidgetAppearance preserves ClaudeEnabled");
+            AssertEqual(reloaded.WidgetAntigravityEnabled, false, "ResetWidgetAppearance preserves WidgetAntigravityEnabled");
+            AssertEqual(reloaded.WidgetCodexEnabled, true, "ResetWidgetAppearance preserves WidgetCodexEnabled");
+            AssertEqual(reloaded.WidgetClaudeEnabled, false, "ResetWidgetAppearance preserves WidgetClaudeEnabled");
+            AssertEqual(new OverlayConfig().WidgetCodexEnabled, true, "Default WidgetCodexEnabled is true");
             AssertEqual(reloaded.CodexPollIntervalSeconds, 180, "ResetWidgetAppearance preserves CodexPollIntervalSeconds");
             AssertEqual(reloaded.ClaudePollIntervalSeconds, 420, "ResetWidgetAppearance preserves ClaudePollIntervalSeconds");
             AssertEqual(reloaded.CodexCliPath, @"C:\bin\codex.exe", "ResetWidgetAppearance preserves CodexCliPath");
@@ -1839,7 +1859,16 @@ internal static class Program
                 win.SelectTab(WidgetAppearanceWindow.TabWidget);
                 AssertEqual(win.ActiveTab, WidgetAppearanceWindow.TabWidget, "ActiveTab switched back to widget");
 
-                var output = new OverlayConfig();
+                var output = new OverlayConfig
+                {
+                    AntigravityEnabled = false,
+                    CodexEnabled = false,
+                    ClaudeEnabled = false,
+                    CodexPollIntervalSeconds = 180,
+                    ClaudePollIntervalSeconds = 420,
+                    CodexCliPath = @"C:\bin\codex.exe",
+                    ClaudeCliPath = @"C:\bin\claude.exe",
+                };
                 win.ApplyToConfig(output);
                 AssertEqual(output.WidgetStyle, OverlayConfig.WidgetStyleBars, "Round-trip WidgetStyle");
                 AssertEqual(output.WidgetFont, "Custom Test Font", "Round-trip custom WidgetFont");
@@ -1859,6 +1888,13 @@ internal static class Program
                 AssertEqual(output.WidgetIconSize, 21, "Round-trip WidgetIconSize");
                 AssertEqual(output.PopupBlurMode, OverlayConfig.PopupBlurSimple, "Round-trip PopupBlurMode");
                 AssertEqual(output.PopupOpacity, 40, "Round-trip PopupOpacity");
+                AssertEqual(output.AntigravityEnabled, false, "ApplyToConfig preserves AntigravityEnabled");
+                AssertEqual(output.CodexEnabled, false, "ApplyToConfig preserves CodexEnabled");
+                AssertEqual(output.ClaudeEnabled, false, "ApplyToConfig preserves ClaudeEnabled");
+                AssertEqual(output.CodexPollIntervalSeconds, 180, "ApplyToConfig preserves CodexPollIntervalSeconds");
+                AssertEqual(output.ClaudePollIntervalSeconds, 420, "ApplyToConfig preserves ClaudePollIntervalSeconds");
+                AssertEqual(output.CodexCliPath, @"C:\bin\codex.exe", "ApplyToConfig preserves CodexCliPath");
+                AssertEqual(output.ClaudeCliPath, @"C:\bin\claude.exe", "ApplyToConfig preserves ClaudeCliPath");
 
                 var classicConfig = new OverlayConfig
                 {
