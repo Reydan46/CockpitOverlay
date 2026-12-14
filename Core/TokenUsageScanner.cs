@@ -1366,7 +1366,11 @@ public sealed class TokenUsageScanner
         var probe = $"{slug} {displayName}".ToLowerInvariant();
         if (probe.Contains("claude") || probe.Contains("anthropic"))
             return "Anthropic Claude";
-        if (probe.Contains("gpt") || probe.Contains("openai") || probe.Contains("o1") || probe.Contains("o3"))
+        if (probe.Contains("gpt")
+            || probe.Contains("openai")
+            || probe.Contains("astra")
+            || probe.Contains("o1")
+            || probe.Contains("o3"))
             return "OpenAI";
         if (providerId == 24 || probe.Contains("gemini"))
             return "Google Gemini";

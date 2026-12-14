@@ -995,7 +995,7 @@ internal static class Program
         double claudeSavings = TokenPricing.EstimateCacheSavingsUsd("Claude Sonnet 4.5", "Anthropic", 1_000_000);
         Assert(Math.Abs(claudeSavings - 2.70) < 0.001, $"Claude Sonnet 1M cache savings = $2.70, got {claudeSavings}");
         double openaiSavings = TokenPricing.EstimateCacheSavingsUsd("GPT-5", "OpenAI", 2_000_000);
-        Assert(Math.Abs(openaiSavings - 2.50) < 0.001, $"OpenAI 2M cache savings = $2.50, got {openaiSavings}");
+        Assert(Math.Abs(openaiSavings - 2.25) < 0.001, $"OpenAI GPT-5 2M cache savings = $2.25, got {openaiSavings}");
         AssertEqual(TokenPricing.EstimateCacheSavingsUsd("Gemini 4 Neon", "Google", 0), 0.0, "Zero cache read -> 0 savings");
 
         var (comboCostH, comboSavH) = TokenPricing.EstimateCostAndSavingsUsd(
@@ -1086,7 +1086,57 @@ internal static class Program
         AssertEqual(TokenPricing.GetRate("Gemini 3.1 Flash-Lite", "Google Gemini"), new TokenPricing.ModelRate(0.25, 1.50, 0.025, 0.25), "Gemini 3.1 Flash-Lite");
         AssertEqual(TokenPricing.GetRate("gpt-oss-120b", "OpenAI"), new TokenPricing.ModelRate(0.15, 0.60, 0.075, 0.15), "gpt-oss-120b");
         AssertEqual(TokenPricing.GetRate("GPT-OSS 120B", "Other"), new TokenPricing.ModelRate(0.15, 0.60, 0.075, 0.15), "GPT-OSS 120B");
-        AssertEqual(TokenPricing.GetRate("GPT-5", "OpenAI"), new TokenPricing.ModelRate(2.50, 10.00, 1.25, 2.50), "Codex GPT-5");
+        AssertEqual(TokenPricing.GetRate("GPT-5", "OpenAI"), new TokenPricing.ModelRate(1.25, 10.00, 0.125, 1.25), "Codex GPT-5");
+        AssertEqual(TokenPricing.GetRate("GPT-5.1", "OpenAI"), new TokenPricing.ModelRate(1.25, 10.00, 0.125, 1.25), "GPT-5.1");
+        AssertEqual(TokenPricing.GetRate("gpt-5.1-codex", "OpenAI"), new TokenPricing.ModelRate(1.25, 10.00, 0.125, 1.25), "gpt-5.1-codex");
+        AssertEqual(TokenPricing.GetRate("GPT-5 Mini", "OpenAI"), new TokenPricing.ModelRate(0.25, 2.00, 0.025, 0.25), "GPT-5 Mini");
+        AssertEqual(TokenPricing.GetRate("gpt-5.1-codex-mini", "OpenAI"), new TokenPricing.ModelRate(0.25, 2.00, 0.025, 0.25), "gpt-5.1-codex-mini");
+        AssertEqual(TokenPricing.GetRate("GPT-5 Nano", "OpenAI"), new TokenPricing.ModelRate(0.05, 0.40, 0.005, 0.05), "GPT-5 Nano");
+        AssertEqual(TokenPricing.GetRate("GPT-5.3 Codex", "OpenAI"), new TokenPricing.ModelRate(1.75, 14.00, 0.175, 1.75), "GPT-5.3 Codex");
+        AssertEqual(TokenPricing.GetRate("GPT-5.2", "OpenAI"), new TokenPricing.ModelRate(1.75, 14.00, 0.175, 1.75), "GPT-5.2");
+        AssertEqual(TokenPricing.GetRate("GPT-5.4", "OpenAI"), new TokenPricing.ModelRate(2.50, 15.00, 0.25, 2.50), "GPT-5.4");
+        AssertEqual(TokenPricing.GetRate("gpt-5.4-codex", "OpenAI"), new TokenPricing.ModelRate(2.50, 15.00, 0.25, 2.50), "gpt-5.4-codex");
+        AssertEqual(TokenPricing.GetRate("GPT-5.4 Pro", "OpenAI"), new TokenPricing.ModelRate(30.00, 180.00, 30.00, 30.00), "GPT-5.4 Pro");
+        AssertEqual(TokenPricing.EstimateCacheSavingsUsd("GPT-5.4 Pro", "OpenAI", 1_000_000), 0.0, "GPT-5.4 Pro has no cached input discount");
+        AssertEqual(TokenPricing.GetRate("GPT-5.4 Mini", "OpenAI"), new TokenPricing.ModelRate(0.75, 4.50, 0.075, 0.75), "GPT-5.4 Mini");
+        AssertEqual(TokenPricing.GetRate("GPT-5.4 Nano", "OpenAI"), new TokenPricing.ModelRate(0.20, 1.25, 0.02, 0.20), "GPT-5.4 Nano");
+        AssertEqual(TokenPricing.GetRate("GPT-4o", "OpenAI"), new TokenPricing.ModelRate(2.50, 10.00, 1.25, 2.50), "GPT-4o OpenAI default");
+        AssertEqual(TokenPricing.GetRate("codex-auto-review", "OpenAI"), new TokenPricing.ModelRate(2.50, 10.00, 1.25, 2.50), "codex-auto-review OpenAI default");
+        AssertEqual(TokenPricing.GetRate("o4-mini", "OpenAI"), new TokenPricing.ModelRate(0.15, 0.60, 0.075, 0.15), "o4-mini OpenAI mini");
+
+        var astra63Rate = new TokenPricing.ModelRate(8.00, 40.00, 0.40, 10.00);
+        AssertEqual(TokenPricing.GetRate("GPT-6.3 Astra", "OpenAI"), astra63Rate, "GPT-6.3 Astra");
+        AssertEqual(TokenPricing.GetRate("gpt-6.3-astra", "OpenAI"), astra63Rate, "gpt-6.3-astra slug");
+        AssertEqual(TokenPricing.GetRate("gpt-6.3-astra-2026-12-11", "OpenAI"), astra63Rate, "gpt-6.3-astra dated slug");
+        AssertEqual(TokenPricing.GetRate("Astra 6.3", null), astra63Rate, "Astra 6.3 with null provider");
+        AssertEqual(TokenPricing.GetRate("Astra 6.3", "Other"), astra63Rate, "Astra 6.3 with Other provider");
+        AssertEqual(TokenPricing.GetRate("GPT-6.2 Astra", "OpenAI"), astra63Rate, "GPT-6.2 Astra");
+        AssertEqual(TokenPricing.GetRate("GPT-6.3 Astra", "Pi · Local"), new TokenPricing.ModelRate(0.0, 0.0, 0.0, 0.0), "Local Pi guard overrides Astra rate");
+
+        var astra60Rate = new TokenPricing.ModelRate(10.00, 50.00, 1.00, 12.50);
+        AssertEqual(TokenPricing.GetRate("GPT-6 Astra", "OpenAI"), astra60Rate, "GPT-6 Astra initial");
+        AssertEqual(TokenPricing.GetRate("gpt-6-astra", "OpenAI"), astra60Rate, "gpt-6-astra initial slug");
+        AssertEqual(TokenPricing.GetRate("gpt-6.0-astra", "OpenAI"), astra60Rate, "gpt-6.0-astra initial slug");
+        AssertEqual(TokenPricing.GetRate("Astra 6", "Other"), astra60Rate, "Astra 6 initial");
+        AssertEqual(TokenPricing.GetRate("Astra 6.0", "Other"), astra60Rate, "Astra 6.0 initial");
+
+        AssertEqual(TokenPricing.GetRate("GPT-6.2 Sol", "OpenAI"), new TokenPricing.ModelRate(2.00, 10.00, 0.10, 2.50), "GPT-6.2 Sol");
+        AssertEqual(TokenPricing.GetRate("gpt-6-sol", "OpenAI"), new TokenPricing.ModelRate(2.00, 10.00, 0.10, 2.50), "gpt-6-sol");
+        AssertEqual(TokenPricing.GetRate("GPT-6.1 Terra", "OpenAI"), new TokenPricing.ModelRate(1.00, 5.00, 0.05, 1.25), "GPT-6.1 Terra");
+        AssertEqual(TokenPricing.GetRate("gpt-6-terra", "OpenAI"), new TokenPricing.ModelRate(1.00, 5.00, 0.05, 1.25), "gpt-6-terra");
+        AssertEqual(TokenPricing.GetRate("GPT-6 Luna", "OpenAI"), new TokenPricing.ModelRate(0.10, 0.50, 0.01, 0.125), "GPT-6 Luna");
+        AssertEqual(TokenPricing.GetRate("gpt-6-luna", "OpenAI"), new TokenPricing.ModelRate(0.10, 0.50, 0.01, 0.125), "gpt-6-luna");
+
+        AssertEqual(CodexTokenUsageScanner.FormatCodexModelDisplayName("gpt-6.3-astra"), "GPT-6.3 Astra", "Codex formats gpt-6.3-astra");
+        var (astraCost, astraSavings) = TokenPricing.EstimateCostAndSavingsUsd(
+            "GPT-6.3 Astra", "OpenAI",
+            inputTokens: 500_000,
+            thinkingTokens: 100_000,
+            outputTokens: 150_000,
+            cacheReadTokens: 2_000_000,
+            cacheWriteTokens: 100_000);
+        Assert(Math.Abs(astraCost - 15.80) < 1e-9, $"GPT-6.3 Astra cost expected $15.80, got {astraCost}");
+        Assert(Math.Abs(astraSavings - 15.20) < 1e-9, $"GPT-6.3 Astra cache savings expected $15.20, got {astraSavings}");
 
         // End-to-end aggregator check across Dec 1, 2026 transition
         var nov30Ms = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
@@ -1633,6 +1683,19 @@ internal static class Program
         AssertEqual(TokenPricing.GetContextWindowTokens("Gemini 4 Neon (Medium)", "Google Gemini"), 1_000_000L, "Gemini 1M window");
         AssertEqual(TokenPricing.GetContextWindowTokens("Claude Sonnet 4.5", "Anthropic Claude"), 200_000L, "Claude 200K window");
         AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5", "OpenAI"), 400_000L, "OpenAI 400K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5.2", "OpenAI"), 400_000L, "GPT-5.2 400K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5.3 Codex", "OpenAI"), 400_000L, "GPT-5.3 Codex 400K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5.4 Mini", "OpenAI"), 400_000L, "GPT-5.4 Mini 400K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5.4 Nano", "OpenAI"), 400_000L, "GPT-5.4 Nano 400K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("o4-mini", "OpenAI"), 400_000L, "o4-mini 400K window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5.4", "OpenAI"), 1_050_000L, "GPT-5.4 1.05M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-5.4 Pro", "OpenAI"), 1_050_000L, "GPT-5.4 Pro 1.05M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-6.3 Astra", "OpenAI"), 1_050_000L, "GPT-6.3 Astra 1.05M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("Astra 6.3", null), 1_050_000L, "Astra 6.3 1.05M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("GPT-6.2 Sol", "OpenAI"), 1_050_000L, "GPT-6.2 Sol 1.05M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("gpt-6.1-terra", "OpenAI"), 1_050_000L, "gpt-6.1-terra 1.05M window");
+        AssertEqual(TokenPricing.GetContextWindowTokens("gpt-6-luna", "OpenAI"), 1_050_000L, "gpt-6-luna 1.05M window");
+        AssertEqual(TokenUsageScanner.ResolveProviderName(0, "astra-6.3", "Astra 6.3"), "OpenAI", "Astra 6.3 resolves provider OpenAI");
 
         var cfgPath = Path.Combine(Path.GetTempPath(), $"cockpit-ctx-cfg-{Guid.NewGuid():N}.json");
         try
@@ -2133,8 +2196,8 @@ internal static class Program
 
         var allSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = null }, nowOverride: now);
         AssertEqual(allSnap.MatchingSessionCount, 2, "Provider=null includes both sessions");
-        // Gemini Neon 2M cache = $5.70 savings + OpenAI 1M cache = $1.25 savings => $6.95
-        Assert(Math.Abs(allSnap.CacheSavingsUsd - 6.95) < 0.005, $"Combined CacheSavingsUsd expected 6.95, got {allSnap.CacheSavingsUsd}");
+        // Gemini Neon 2M cache = $5.70 savings + OpenAI GPT-5 1M cache = $1.125 savings => $6.825
+        Assert(Math.Abs(allSnap.CacheSavingsUsd - 6.825) < 0.005, $"Combined CacheSavingsUsd expected 6.825, got {allSnap.CacheSavingsUsd}");
 
         var agSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Antigravity }, nowOverride: now);
         AssertEqual(agSnap.MatchingSessionCount, 1, "Provider=Antigravity filters to 1 session");
@@ -2145,7 +2208,7 @@ internal static class Program
         var cxSnap = TokenUsageAggregator.Build(report, new TokenDashboardFilter { PeriodDays = 30, Provider = TokenProviderKind.Codex }, nowOverride: now);
         AssertEqual(cxSnap.MatchingSessionCount, 1, "Provider=Codex filters to 1 session");
         AssertEqual(cxSnap.Sessions[0].Provider, TokenProviderKind.Codex, "SessionUsageRow carries Provider");
-        Assert(Math.Abs(cxSnap.CacheSavingsUsd - 1.25) < 0.005, $"Codex CacheSavingsUsd expected 1.25, got {cxSnap.CacheSavingsUsd}");
+        Assert(Math.Abs(cxSnap.CacheSavingsUsd - 1.125) < 0.005, $"Codex CacheSavingsUsd expected 1.125, got {cxSnap.CacheSavingsUsd}");
 
         // Model & Workspace CacheHitPercent, FormatWorkspaceDisplay, SliceHeatmap
         double expectedAgHit = 2_000_000 * 100.0 / 2_100_000;

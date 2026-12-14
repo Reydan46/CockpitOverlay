@@ -42,7 +42,20 @@ public static class TokenPricing
     private static readonly ModelRate Gemini3FlashRate = new(0.50, 3.00, 0.05, 0.50);
     private static readonly ModelRate GeminiDefaultRate = new(0.30, 2.50, 0.03, 0.30);
 
-    // OpenAI / Codex reference API rates
+    // OpenAI / Codex reference API rates (standard context <=272K; 30m cache write for GPT-6)
+    private static readonly ModelRate OpenAiGpt6AstraRate = new(8.00, 40.00, 0.40, 10.00);
+    private static readonly ModelRate OpenAiGpt60AstraRate = new(10.00, 50.00, 1.00, 12.50);
+    private static readonly ModelRate OpenAiGpt6SolRate = new(2.00, 10.00, 0.10, 2.50);
+    private static readonly ModelRate OpenAiGpt6TerraRate = new(1.00, 5.00, 0.05, 1.25);
+    private static readonly ModelRate OpenAiGpt6LunaRate = new(0.10, 0.50, 0.01, 0.125);
+    private static readonly ModelRate OpenAiGpt54ProRate = new(30.00, 180.00, 30.00, 30.00);
+    private static readonly ModelRate OpenAiGpt54Rate = new(2.50, 15.00, 0.25, 2.50);
+    private static readonly ModelRate OpenAiGpt54MiniRate = new(0.75, 4.50, 0.075, 0.75);
+    private static readonly ModelRate OpenAiGpt54NanoRate = new(0.20, 1.25, 0.02, 0.20);
+    private static readonly ModelRate OpenAiGpt52Rate = new(1.75, 14.00, 0.175, 1.75);
+    private static readonly ModelRate OpenAiGpt5Rate = new(1.25, 10.00, 0.125, 1.25);
+    private static readonly ModelRate OpenAiGpt5MiniRate = new(0.25, 2.00, 0.025, 0.25);
+    private static readonly ModelRate OpenAiGpt5NanoRate = new(0.05, 0.40, 0.005, 0.05);
     private static readonly ModelRate OpenAiDefaultRate = new(2.50, 10.00, 1.25, 2.50);
     private static readonly ModelRate OpenAiMiniRate = new(0.15, 0.60, 0.075, 0.15);
     private static readonly ModelRate ZeroRate = new(0.0, 0.0, 0.0, 0.0);
@@ -54,10 +67,6 @@ public static class TokenPricing
         nfi.NumberGroupSeparator = " ";
         return NumberFormatInfo.ReadOnly(nfi);
     }
-
-    private static bool ContainsIgnoreCase(string? a, string? b, string needle) =>
-        (a is not null && a.Contains(needle, StringComparison.OrdinalIgnoreCase)) ||
-        (b is not null && b.Contains(needle, StringComparison.OrdinalIgnoreCase));
 
     private static string NormalizeForMatch(string? raw)
     {
@@ -195,8 +204,57 @@ public static class TokenPricing
             || HasAnyToken(modelNorm, providerNorm, " codex ")
             || HasAnyToken(modelNorm, providerNorm, " o1 ")
             || HasAnyToken(modelNorm, providerNorm, " o3 ")
-            || HasAnyToken(modelNorm, providerNorm, " o4 "))
+            || HasAnyToken(modelNorm, providerNorm, " o4 ")
+            || HasToken(modelNorm, " astra "))
         {
+            if (HasToken(modelNorm, " astra "))
+            {
+                if (HasToken(modelNorm, " 6 3 ") || HasToken(modelNorm, " 6 2 "))
+                    return OpenAiGpt6AstraRate;
+                if (HasToken(modelNorm, " 6 astra ")
+                    || HasToken(modelNorm, " 6 0 astra ")
+                    || HasToken(modelNorm, " astra 6 0 ")
+                    || modelNorm.EndsWith(" astra 6 ", StringComparison.Ordinal))
+                    return OpenAiGpt60AstraRate;
+                return OpenAiGpt6AstraRate;
+            }
+
+            if (HasToken(modelNorm, " sol "))
+                return OpenAiGpt6SolRate;
+
+            if (HasToken(modelNorm, " terra "))
+                return OpenAiGpt6TerraRate;
+
+            if (HasToken(modelNorm, " luna "))
+                return OpenAiGpt6LunaRate;
+
+            if (HasToken(modelNorm, " 5 4 "))
+            {
+                if (HasToken(modelNorm, " pro "))
+                    return OpenAiGpt54ProRate;
+                if (HasToken(modelNorm, " nano "))
+                    return OpenAiGpt54NanoRate;
+                if (HasToken(modelNorm, " mini "))
+                    return OpenAiGpt54MiniRate;
+                return OpenAiGpt54Rate;
+            }
+
+            if ((HasToken(modelNorm, " 5 3 ") || HasToken(modelNorm, " 5 2 "))
+                && !HasToken(modelNorm, " mini ")
+                && !HasToken(modelNorm, " nano "))
+            {
+                return OpenAiGpt52Rate;
+            }
+
+            if (HasToken(modelNorm, " gpt 5 ") || HasToken(modelNorm, " 5 1 "))
+            {
+                if (HasToken(modelNorm, " nano "))
+                    return OpenAiGpt5NanoRate;
+                if (HasToken(modelNorm, " mini "))
+                    return OpenAiGpt5MiniRate;
+                return OpenAiGpt5Rate;
+            }
+
             if (HasToken(modelNorm, " gpt oss 120b ")
                 || HasToken(modelNorm, " mini ")
                 || HasToken(modelNorm, " nano "))
@@ -219,20 +277,35 @@ public static class TokenPricing
     public const long GeminiContextWindowTokens = 1_000_000;
     public const long ClaudeContextWindowTokens = 200_000;
     public const long OpenAiContextWindowTokens = 400_000;
+    public const long OpenAiLongContextWindowTokens = 1_050_000;
 
     public static long GetContextWindowTokens(string? modelDisplayName, string? providerName = null)
     {
-        if (ContainsIgnoreCase(modelDisplayName, providerName, "claude")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "anthropic"))
+        string modelNorm = NormalizeForMatch(modelDisplayName);
+        string providerNorm = NormalizeForMatch(providerName);
+
+        if (HasAnyToken(modelNorm, providerNorm, " claude ")
+            || HasAnyToken(modelNorm, providerNorm, " anthropic "))
             return ClaudeContextWindowTokens;
 
-        if (ContainsIgnoreCase(modelDisplayName, providerName, "gpt")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "openai")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "codex")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "o1")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "o3")
-            || ContainsIgnoreCase(modelDisplayName, providerName, "o4"))
+        if (HasAnyToken(modelNorm, providerNorm, " gpt ")
+            || HasAnyToken(modelNorm, providerNorm, " openai ")
+            || HasAnyToken(modelNorm, providerNorm, " codex ")
+            || HasAnyToken(modelNorm, providerNorm, " o1 ")
+            || HasAnyToken(modelNorm, providerNorm, " o3 ")
+            || HasAnyToken(modelNorm, providerNorm, " o4 ")
+            || HasToken(modelNorm, " astra "))
+        {
+            if (HasToken(modelNorm, " astra ")
+                || HasToken(modelNorm, " gpt 6 ")
+                || HasToken(modelNorm, " sol ")
+                || HasToken(modelNorm, " terra ")
+                || HasToken(modelNorm, " luna ")
+                || (HasToken(modelNorm, " 5 4 ") && !HasToken(modelNorm, " mini ") && !HasToken(modelNorm, " nano ")))
+                return OpenAiLongContextWindowTokens;
+
             return OpenAiContextWindowTokens;
+        }
 
         return GeminiContextWindowTokens;
     }
