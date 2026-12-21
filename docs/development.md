@@ -11,7 +11,7 @@ Technical reference for the architecture, Cockpit Tools integration protocol, bu
 - `Native/Win32.cs` — P/Invoke wrappers for layered taskbar child windows, `Shell_TrayWnd`, DPI helpers, `WS_EX_NOACTIVATE`, dark title bar (`DwmSetWindowAttribute`), and scoped 1 ms multimedia timer (`winmm.dll` `timeBeginPeriod`/`timeEndPeriod`) for smooth 144 Hz+ scrolling.
 - `Native/WinSqlite3.cs` — P/Invoke wrapper over Windows built-in `winsqlite3.dll` (read-only SQLite + `-wal` access without external dependencies).
 - `Core/`:
-  - `AppVersion.cs` — exposes `DisplayVersion` (`0.23.1`) and `FullInformationalVersion`.
+  - `AppVersion.cs` — exposes `DisplayVersion` (`0.23.2`) and `FullInformationalVersion`.
   - `OverlayConfig.cs` — JSONC config reader/writer (`cockpit-overlay.json` next to the executable), parameter normalization (including `DashboardPreferences` with `quotaCalibrationSinceMs`, `popupOthersExpanded`, `piDataDir`, and `update*` settings), and Windows autostart management (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). Must stay field-for-field compatible with `rust-host/src/config.rs`.
   - `ProtobufReader.cs` — zero-allocation `ref struct` Protocol Buffers reader over `ReadOnlySpan<byte>`.
   - `TokenUsageModels.cs` / `TokenUsageProviderRegistry.cs` / `TokenUsageScanner.cs` / `CodexTokenUsageScanner.cs` / `ClaudeTokenUsageScanner.cs` / `PiTokenUsageScanner.cs` — multi-provider `ITokenUsageProvider` scanners (`Antigravity`, `Codex`, `Claude`, and conditional `Pi` when installed):
