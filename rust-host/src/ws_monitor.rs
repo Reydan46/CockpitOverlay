@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -8,9 +10,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tungstenite::{client, Message, WebSocket};
 
+use crate::cli_providers;
 use crate::config::{MAX_POLL_INTERVAL_SECONDS, MIN_POLL_INTERVAL_SECONDS};
 use crate::discovery::{self, ServerStatus};
-use crate::ipc::{AccountQuotaState, ConnectionState, OverlaySnapshot};
+use crate::ipc::{AccountQuotaState, ConnectionState, OverlaySnapshot, QuotaWindow};
 use crate::protocol::{
     self, AccountDescriptor, AutomationError, QuotaSnapshotPayload, WsEventKind,
     ANTIGRAVITY_IDE_PLATFORM, ANTIGRAVITY_PLATFORM, AUTOMATION_VERSION,
@@ -24,6 +27,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const DATA_CHANGED_DEBOUNCE: Duration = Duration::from_millis(500);
 const RECONNECT_DELAYS_SECS: [u64; 5] = [3, 5, 10, 15, 30];
 const APP_PATH_NOT_FOUND_CODE: &str = "APP_PATH_NOT_FOUND";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub enum MonitorCommand {
@@ -207,6 +211,22 @@ impl MonitorRunner {
         self.emit();
     }
 
+    fn try_agy_cli_fallback(&mut self) -> bool {
+        let Some(account) = try_poll_antigravity_via_agy_cli() else {
+            return false;
+        };
+        let now = format_rfc3339_utc(now_utc_ms());
+        self.current.state = ConnectionState::Connected;
+        self.current.server_version = Some("agy-cli".to_string());
+        self.current.status_message = None;
+        self.current.last_synced_at = Some(now);
+        self.current.active_account = Some(account);
+        self.current.other_accounts.clear();
+        self.last_error_message = None;
+        self.emit();
+        true
+    }
+
     fn run(&mut self) {
         let mut fail_count = 0usize;
 
@@ -223,6 +243,11 @@ impl MonitorRunner {
             }
 
             let Some(discovered) = discovery::discover_default(self.override_dir.as_deref()) else {
+                if self.try_agy_cli_fallback() {
+                    fail_count = 0;
+                    self.sleep_with_commands(Duration::from_secs(self.poll_interval_secs));
+                    continue;
+                }
                 self.publish_state(
                     ConnectionState::Disconnected,
                     Some("Cockpit Tools is not running".to_string()),
@@ -266,6 +291,11 @@ impl MonitorRunner {
             let stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
                 Ok(s) => s,
                 Err(e) => {
+                    if self.try_agy_cli_fallback() {
+                        fail_count = 0;
+                        self.sleep_with_commands(Duration::from_secs(self.poll_interval_secs));
+                        continue;
+                    }
                     self.publish_state(
                         ConnectionState::Disconnected,
                         Some(format!("Connection lost: {e}")),
@@ -1062,6 +1092,118 @@ fn empty_account_state(
     }
 }
 
+fn try_poll_antigravity_via_agy_cli() -> Option<AccountQuotaState> {
+    let exe = cli_providers::resolve_antigravity_binary()?;
+    let output = Command::new(&exe)
+        .args(["usage", "--json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_agy_usage_json(&stdout, &format_rfc3339_utc(now_utc_ms()))
+}
+
+fn parse_agy_usage_json(raw: &str, updated_at: &str) -> Option<AccountQuotaState> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    if value.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        return None;
+    }
+    let groups = value
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)?;
+
+    let mut five_hour: Option<QuotaWindow> = None;
+    let mut weekly: Option<QuotaWindow> = None;
+    let mut extra_windows: Vec<QuotaWindow> = Vec::new();
+
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for bucket in buckets {
+            let id = bucket
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let window_kind = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let fraction = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)?;
+            let percentage = (fraction * 100.0).round().clamp(0.0, 100.0) as i32;
+            let reset_at = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let label = bucket
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let qw = QuotaWindow {
+                id: id.clone(),
+                label,
+                percentage,
+                reset_at,
+                is_exhausted: percentage <= 0,
+            };
+
+            let id_lower = id.to_ascii_lowercase();
+            if window_kind == "five_hour"
+                || window_kind == "5h"
+                || id_lower.ends_with("-5h")
+                || id_lower.ends_with(":5h")
+            {
+                if five_hour.is_none() {
+                    five_hour = Some(qw);
+                } else {
+                    extra_windows.push(qw);
+                }
+            } else if window_kind == "weekly"
+                || id_lower.ends_with("-weekly")
+                || id_lower.ends_with(":weekly")
+            {
+                if weekly.is_none() {
+                    weekly = Some(qw);
+                } else {
+                    extra_windows.push(qw);
+                }
+            } else {
+                extra_windows.push(qw);
+            }
+        }
+    }
+
+    if five_hour.is_none() && weekly.is_none() && extra_windows.is_empty() {
+        return None;
+    }
+
+    Some(AccountQuotaState {
+        id: "agy-cli".to_string(),
+        email: "Antigravity (CLI)".to_string(),
+        name: Some("agy usage".to_string()),
+        is_current: true,
+        disabled: false,
+        subscription_tier: None,
+        quota_status: "ready".to_string(),
+        updated_at: Some(updated_at.to_string()),
+        is_stale: false,
+        is_forbidden: false,
+        five_hour,
+        weekly,
+        extra_windows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1511,5 +1653,21 @@ mod tests {
         handle.shutdown();
         let _ = srv_thread.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_agy_usage_json_into_quota_windows() {
+        let raw = r#"{"status":"SUCCESS","command":{"data":{"groups":[
+            {"name":"Gemini","buckets":[
+                {"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-22T13:04:50Z"},
+                {"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":1,"reset_time":"2026-12-21T22:54:28Z"}]},
+            {"name":"3p","buckets":[
+                {"id":"3p-5h","name":"5h","window":"5h","remaining_fraction":0.0}]}]}}}"#;
+        let account = parse_agy_usage_json(raw, "2026-12-21T00:00:00Z").expect("parsed");
+        assert_eq!(account.weekly.as_ref().unwrap().percentage, 50);
+        assert_eq!(account.five_hour.as_ref().unwrap().percentage, 100);
+        assert_eq!(account.extra_windows.len(), 1);
+        assert!(account.extra_windows[0].is_exhausted);
+        assert!(parse_agy_usage_json(r#"{"status":"ERROR"}"#, "x").is_none());
     }
 }
